@@ -1,0 +1,13 @@
+{
+  "name": "短剧分镜脚本",
+  "installedAt": 1792652063150,
+  "source": "marketplace",
+  "version": "3.0.0",
+  "skillId": "skill_2103325358624256000",
+  "pay_mode": 0,
+  "description_zh": "短剧分镜脚本输出引擎。把剧本、场次大纲或一句话需求，转成剧组各工种可直接使用的规范分镜脚本：21 字段标准表头、三段式镜号编排、九级景别与六类机位、十种运镜、时长三因子核算、竖屏 9:16 安全区与钩子卡点专项、导演／摄影／美术／剪辑／演员五工种交付视图；交付前强制通过 176 维评分门禁（469 分制，门禁线 92%）、可拍摄性门禁与内容合规门禁。Use when 用户需要写短剧分镜、分镜脚本、分镜表、镜头脚本、拍摄分镜、故事板文字稿、镜号编排、景别与运镜标注、机位与轴线校正、分镜时长核算、分镜可拍摄性检查、分镜诊断与定点改法、多工种视图拆分、平台分镜规格适配、竖屏短剧节奏编排时。",
+  "description_en": "Short drama storyboard engine that turns a script, scene outline, or one-line brief into a crew-ready shot list with a 21-field standard header, three-part shot numbering, nine shot sizes, six camera positions, ten camera moves, a three-factor duration model, vertical 9:16 safe-area and hook or cut-point rules, and five crew views for director, cinematography, art, editing, and cast. Delivery is gated by a 128-dimension score gate with a 352-point scale and a 92 percent pass line, plus a shootability gate and a content compliance gate. Use when the user asks for short drama storyboard, shot list, storyboard script, shot numbering, shot size and camera movement annotation, camera axis correction, duration calculation, shootability check, storyboard diagnosis, crew view variants, platform storyboard spec adaptation, or vertical drama pacing design.",
+  "iconSource": "https://openplatform-cdn.codebuddy.cn/public/common/capability_cover/ac3a66c3-1445-49e5-9585-f1976110f96e/4694188b-af6a-4550-9448-64ad6227e8f5.jpg",
+  "iconLocalPath": "C:\\Users\\HP\\.workbuddy\\skills\\short-drama-storyboard\\_icon.jpg",
+  "iconDownloadedFrom": "https://openplatform-cdn.codebuddy.cn/public/common/capability_cover/ac3a66c3-1445-49e5-9585-f1976110f96e/4694188b-af6a-4550-9448-64ad6227e8f5.jpg"
+}
