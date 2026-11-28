@@ -1,0 +1,33 @@
+# 剪辑决策清单格式（示例，非真实剧集）
+
+将下列示例替换成实际经逐词转写和画面审核过的选段，保存为项目 `edit/edl.json`。`source` 使用该项目真实视频的绝对路径；不要复制本示例中的路径或时间码。
+
+```json
+[
+  {
+    "episode": "001",
+    "index": 1,
+    "source": "C:/project/episodes/001.mp4",
+    "start": 12.4,
+    "end": 15.8,
+    "beat": "主角质问禁闭原因",
+    "dialogue": "Why did you lock her in there?"
+  },
+  {
+    "episode": "001",
+    "index": 2,
+    "source": "C:/project/episodes/001.mp4",
+    "start": 47.2,
+    "end": 50.6,
+    "beat": "女儿呼救、父亲冲向门口",
+    "dialogue": "Help me, Dad!"
+  }
+]
+```
+
+- `episode`：通常三位集号，便于成片按集排序。
+- `index`：该集内部顺序号，从 1 开始，禁止重复。
+- `start` / `end`：原片秒数，跨度不能超过用户规定的短素材上限；不截断单词。
+- `beat`：这条素材的具体剧情冲突/动作理由。
+- `dialogue`：核查用真实对白，可为空（纯画面动作）。
+- 口播音频、用户视频、字幕内容、项目绝对路径均不应保存在技能包中。
