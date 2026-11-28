@@ -1,0 +1,8 @@
+Approved CTA voice asset
+Text: Watch the next episodes for free!
+Voice: en-US-GuyNeural (Passion)
+Synth settings: rate +9%, volume +8%, pitch +4Hz
+Length: approximately 2.69 seconds
+User approval: 2026-11-28, Father's anger short-drama promotional edit
+Filename: approved-cta-voice.mp3
+Reuse this file rather than synthesizing a new voice unless the user requests a change.
