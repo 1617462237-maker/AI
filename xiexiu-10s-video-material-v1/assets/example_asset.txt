@@ -1,0 +1,32 @@
+# 200槽位JSON示意（仅示意字段，不是完整输入）
+
+调用：`python scripts/example.py <完整200槽位JSON路径>`。实际文件必须包含名次1至200的全部对象，每条有`rank/clip_id/source/start/end/style`，并满足奇偶、50/50/100和跨型复用约束。示意：
+
+```json
+[
+  {
+    "rank": 1,
+    "clip_id": "001-06",
+    "source": "D:/project/001.mp4",
+    "start": 12.34,
+    "end": 17.68,
+    "style": "dynamic",
+    "beat": "女主当面反击",
+    "dialogue": "此处填写源片实际台词",
+    "content_status": "未审"
+  },
+  {
+    "rank": 2,
+    "clip_id": "001-06",
+    "source": "D:/project/001.mp4",
+    "start": 12.34,
+    "end": 17.68,
+    "style": "pause",
+    "beat": "同一高光跨型复用",
+    "dialogue": "此处填写源片实际台词",
+    "content_status": "未审"
+  }
+]
+```
+
+上面的两条仅用于展示合法的复用关系；不得当成完整的200条数据。校验器不负责读取视频或证明看点质量。
