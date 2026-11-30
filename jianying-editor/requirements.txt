@@ -1,0 +1,10 @@
+# 必需：aoguai 分支（PyPI 上的 pyJianYingDraft 即该分支），支持剪映 6+ 加密草稿
+# 官方原版不支持加密，生成的草稿剪映 6+ 读不出来
+pyJianYingDraft>=0.3.0
+
+# 若 PyPI 装不上（网络/版本问题），改用 git 源：
+# pyJianYingDraft @ git+https://github.com/aoguai/pyJianYingDraft.git
+
+# 可选：解说 TTS 与音频真实时长检测
+# edge-tts>=6.1
+# mutagen>=1.47
