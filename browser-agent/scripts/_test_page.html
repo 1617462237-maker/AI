@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>Browser-Agent 冒烟测试页</title></head>
+<body>
+  <h1>冒烟测试</h1>
+  <form id="f" onsubmit="return false;">
+    <label for="q">搜索词：</label>
+    <input id="q" name="q" type="text" placeholder="输入关键词" />
+    <select id="city" name="city">
+      <option value="bj">北京</option>
+      <option value="sh">上海</option>
+      <option value="gz">广州</option>
+    </select>
+    <button id="go" type="button" onclick="document.getElementById('result').textContent='已提交: '+document.getElementById('q').value+' / '+document.getElementById('city').value;">提交</button>
+  </form>
+  <p><a href="#section">跳转链接</a></p>
+  <div id="result">尚未提交</div>
+  <ul>
+    <li class="item">项一</li>
+    <li class="item">项二</li>
+  </ul>
+</body>
+</html>
