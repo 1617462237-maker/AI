@@ -1,0 +1,8 @@
+{
+  "managedBy": "@openmotion/installer",
+  "installHome": "C:\\Users\\HP\\AppData\\Local\\openmotion",
+  "runtimeRoot": "C:\\Users\\HP\\AppData\\Local\\openmotion\\apps\\0.2.1-cb890dd00f9de235",
+  "version": "0.2.1",
+  "dataDirectory": "C:\\Users\\HP\\AppData\\Local\\openmotion\\data",
+  "host": "workbuddy"
+}
