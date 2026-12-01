@@ -1,11 +1,79 @@
 ---
 name: short-drama-ad-editor
-description: v2.2 五轨并发管道——轨道A(素材分析主线)、B(片尾母版预生成/并行)、C(AI封面视频/并行)、D(渲染拼接/高并发)、E(审计交付)。先读全素材做剧情总览与题材诊断，以题材判据+钩子三要素引导选点；排名后奇偶分流，200条≤15秒+可选10条AI封面=210条。智能CTA文字避让（TikTok安全框）。
+description: v2.5 五轨并发短剧广告管道；强制交付200条高光成片加10条真实AI封面视频共210条；根据素材文件夹语言标注同步本地化CTA文字与男声，未标注默认英语；支持语言隔离缓存、全量审计与缺项阻断。保留v2.4题材诊断、并发制作与技能协作。
 agent_created: true
-version: 2.2
+version: 2.5
 ---
 
-# 短剧广告五轨并发管道 (v2.2)
+# 短剧广告五轨并发管道 (v2.5)
+
+## v2.5 强制规则：210条完整交付与多语言CTA
+
+- 基于v2.4增量迭代，不回退旧版本。每批固定输出 **210条**：动态片尾100（001–200内奇数）+暂停键50+旋转加载圈50（偶数槽位）+额外AI封面视频10（201–210）。不以200条宣称全部完成，不用复制高光冒充封面。
+- 轨道C必须走完规格、10张封面图、10条动态视频、本地化CTA、逐条验收。仅有spec为`spec_ready`，不等于`done`；缺任意封面或生成失败，保留断点并阻断完整交付。成本或授权不足要如实说明，不静默省略10条。
+- 汇集210条至源项目`edit/`的待交付目录，逐条验收通过后才复制到唯一`<输出父目录>/<原素材文件夹名>-导出/`。编号001–210连续，媒体目录不放脚本/口播/报告；中间文件与审计记录留`edit/`。
+- 先读素材文件夹的语言标注；支持`剧名[泰语]`、`剧名-印尼语`、`剧名[th]`、`剧名[id-ID]`等，或专门语言父文件夹。无标注默认英语，不根据英文剧名或中文译名改变语言。`--language`显式配置优先；未知明确语种标注或同层冲突标注先阻断，不能悄悄套英语。
+- CTA **字幕与口播同步切换同一目标语种**，适用于100条动态片尾及10条封面；暂停/旋转尾仍无CTA、静音，不擅自翻译原剧对白或烧录字幕。英文默认保持已确认男声；泰语/印尼语等准备对应本地语言的有感染力男声，不能把英语音频换文件名当翻译。
+- 共用`scripts/cta_localization.py`。首批内置英语、泰语、印尼语，另有越南语、马来语、西语、葡语、日语、韩语的可扩展文案配置。新增其他语种先配置译文、口播语言与字体，校验后再渲染。文案为本地化初始稿，首批实际制作需复核读音、用词、声线、响度及可读性，不把自动识别语种声明当成已听审。
+- 文案示例：英语`Watch the next episodes for free!`；泰语`ดูตอนต่อไปฟรี!`（ดูตอนต่อไป / ฟรี）；印尼语`Tonton episode selanjutnya gratis!`（Tonton episode selanjutnya / GRATIS）。按本地语自然分行，不硬塞英文三行结构；当地“免费”用黄色放大黑描边，其余白字黑描边，无矩形黑底。
+- 字幕和口播从片尾/封面第0.5秒同步进入。先测量**本语言实际口播时长**，不能沿用英语2.69秒假设；封面10秒，高光成片≤15秒。口播过长先改自然短句/重配音/调整片尾，不截词、不暴力加速。泰文字体与组合字形需验证，适配安全区与行宽，不拉伸画面。
+- 传入纯口播素材（不预埋0.5秒延迟），由后期统一加延迟，避免二次延迟；动态背景必须是真实无CTA背景，避免二次叠字。口播制作顺序：按识别语言生成本地化短句与男声任务→核实可用语音能力及授权→实际配音→首批试听→登记语种/文案/声线/实测时长及音频哈希→轨道B/C共用；不能把“待配音”状态说成已经生成音频。
+- 缓存按语种、文案、声线/音频内容、字体及源背景分离；复用前核对语种，非英语禁止回退英语口播。没有对应口播/动态背景时记录blocked，不生产假黑底母版或无声版本冒充完成。
+- 保留所有高光内容门禁：约5秒且严格<8秒、台词完整，优先200段不同高光；不足时同源至多动态1条+暂停两型择一1条，不能两种暂停都用；不得因闪白直接丢掉同镜后续看点。
+- 用户要求“只优化、不输出视频”时，仅更新技能、脚本、规则与无媒体回归；不调用图片/音频/视频生成或渲染，不改动既有成片及项目生产状态。
+
+
+## MoHub 模型路由（统一定义，所有轨道使用）
+
+**API 端点**：`https://nxxt.adsl.cn/v1`（OpenAI 兼容）
+
+所有 ImageGen / VideoGen / video-fx 调用**必须**从以下 MoHub 模型池中选择，不可使用其他来源模型。
+
+### 🎨 图片生成（轨道C — ImageGen）
+
+| 场景 | 推荐模型 | 备选 |
+|------|---------|------|
+| 封面图（高质量海报） | `doubao-seedream-5-0-pro` | `qwen-image-3.0-pro` |
+| 封面图（快速出图） | `doubao-seedream-5-0-flash` | `doubao-seedream-5-0-lite` |
+| 通用生图 | `doubao-seedream-4-0` | `gpt-image-2` |
+
+> **ImageGen 调用参数**：`model="doubao-seedream-5-0-pro"`, `size="720x1280"`, `quality="high"`
+
+### 🎬 视频生成（轨道C — VideoGen / video-fx）
+
+| 场景 | 推荐模型 | 备选 |
+|------|---------|------|
+| 图生视频（封面素材） | `doubao-seedance-2-5` | `wan3.0-video` |
+| 图生视频（快速） | `doubao-seedance-2-0-fast` | `happyhorse-1.0-i2v` |
+| 文生视频 | `doubao-seedance-2-5` | `wan2.7-t2v` |
+| 视频编辑/动画 | `happyhorse-1.0-video-edit` | `wan2.7-videoedit` |
+
+> **VideoGen 调用参数**：`model="doubao-seedance-2-5"`, `seconds=10`, `resolution="720p"`
+
+### 🔄 模型超时切换
+
+任何生成任务超过 **15 分钟** 未完成 → 自动切换备选模型（如 `doubao-seedance-2-5` → `wan3.0-video` → `happyhorse-1.0-i2v`），反复超时的模型本次会话不再尝试。
+
+---
+
+## 关联技能生态（v2.4 新增）
+
+本技能是短剧广告生产线的**总编排器**，以下技能各司其职，在特定环节被引用或可替代本技能内的子流程：
+
+| 技能 | 角色 | 接入位置 |
+|------|------|----------|
+| **`xiexiu-10s-video-material-v1`** | 题材深度模板仓库 | 轨道A-1d：题材诊断后加载对应 `references/genres/` 详细模板，获得更精准的高光判据与 hook_type 标签 |
+| **`short-video-freeze-ui`** | 批量暂停/旋转片尾 | 轨道D-D2：用 `freeze_ui.js --mode balanced` 替代手动定格制作，自动交替分配暂停键/旋转圈 |
+| **`short-drama-cover-cta`** | CTA口播/混音规范 | 轨道B：CTA文字布局、口播同步、音频闪避（-10~-14dB）、30ms淡入淡出 |
+| **`short-drama-folders`** | 项目文件夹创建 | 阶段0（前置）：批量创建 `EnglishTitle中文Title` 格式文件夹 |
+| **`short-drama-copy`** | 网络共享素材拷贝 | 阶段0（前置）：从 `\\192.168.10.205\e\漫剧管理` 拷贝压缩后MP4 |
+| **`video-use`** | 转写/剪辑基础框架 | 轨道A-1a：逐词转写、剪点确认、EDL拼接 |
+| **`jianying-editor`** | 剪映草稿输出（可选） | 轨道E-可选：导出剪映草稿供人工微调 |
+| **`video-generator`** | 封面视频逐镜复刻（可选） | 轨道C-替代：以参考视频为模板逐镜生成封面素材 |
+
+> **原则**：本技能是编排者，不是唯一执行者。当子任务有更专业的技能时，引用而非重新发明。
+
+---
 
 ## 管道总览
 
@@ -19,17 +87,17 @@ version: 2.2
 轨道E(审计)                                              █审计∥SHA256▌  ← D后启动
 ```
 
-**关键并发收益**：轨道C完全与轨道A重叠（节省~15分钟）；轨道B与轨道A的1b-1e重叠（节省~5分钟）；轨道D使用8+ worker并行渲染（节省~3分钟）。总计从约65分钟降至约42分钟（**提速约35%**）。
+**并发原则**：轨道C与轨道A重叠；轨道B与A的剧情分析/选点并行；D并发渲染高光。沿用v2.4的并发架构，不承诺固定耗时或未经实测的提速百分比。最终交付必须等C与D都通过验收。
 
 ### 五轨依赖关系
 
 | 轨道 | 内容 | 依赖 | 可并行 |
 |------|------|------|--------|
 | **A** 素材分析 | 1a清点→转写→1b总览→1c诊断→1d选点→1e排名 | 无 | —（关键路径） |
-| **B** 片尾母版 | CTA动态母版、暂停图标、旋转加载圈 | 1a完成（仅需知道720×1280） | ✅ 与A的1b-1e并行 |
+| **B** 片尾母版 | 同语种CTA动态母版、暂停/旋转模板登记 | 已识别语种、同语种口播、真实无CTA动态背景 | 与A的1b-1e并行；缺依赖则blocked |
 | **C** AI封面 | ImageGen×10→video-fx×10→CTA避让 | 无（仅需剧名+口播） | ✅ 与全流程并行 |
 | **D** 渲染拼接 | 1f高光渲染→暂停片尾→拼接200条 | A完成(1e排名) + B完成 | 内部高并发(8-16 workers) |
-| **E** 审计交付 | 审计→SHA-256→复制导出 | D完成 | — |
+| **E** 审计交付 | C的10条+D的200条汇集合并→210条全量审计→SHA-256→复制导出 | C与D均完成 | 可与其余轨道重叠预检，但缺一不可完整交付 |
 
 ### 前置配置（所有轨道共享，流程开始一次性收集）
 
@@ -38,10 +106,13 @@ version: 2.2
 - **输出父目录**（导出目标）
 - **交付日期** `YYYY.MM.DD`
 - **人名缩写**（默认 `SYY`）
-- **CTA口播音轨路径**（复用已有AAC/MP3）
+- **CTA语种**（按素材文件夹标注识别，未标注默认英语；可用`--language`明确覆盖）
+- **CTA口播音轨路径及已核实的语种**（同语种复用；缺语种音轨则准备本地化口播并试听，不套英语）
 - **并发worker数**（默认8，CPU密集型可到16）
 
-> 初始化命令：`python scripts/pipeline_orchestrator.py init --source "C:/path/to/drama" --output "C:/path/to/export" --date 2026.12.01 --voiceover "C:/path/to/cta_voiceover.aac"`
+> 初始化命令：`python scripts/pipeline_orchestrator.py init --source "C:/path/to/drama[泰语]" --output "C:/path/to/export" --date 2026.12.01 --voiceover "C:/path/to/cta_th_voiceover.aac" --voiceover-language th`
+>
+> 如未标注语种则默认英语；已核实的英语口播传`--voiceover-language en`。初始化后在`artifacts.cta_background`登记已准备的真实无CTA动态背景，在`freeze_tails_by_slot`登记已验收的暂停/旋转片尾；缺依赖则对应轨道blocked，不造假完成状态。
 
 ---
 
@@ -59,7 +130,7 @@ version: 2.2
 清点全部源视频（MP4/MOV/MKV/AVI，排除 `edit/` 和 `-导出/`），逐条检查白屏。同时启动三件事：
 
 1. **转写后台启动**：对全部源视频调用 `video-use` 逐词转写，使用缓存避免重复。转写结果供 1b 剧情总览使用。
-2. **轨道B后台启动**：`python scripts/pipeline_orchestrator.py launch-background --edit <edit_dir>` ——这会预生成 CTA 动态母版（720×1280，复用已有口播音轨）和暂停图标/旋转加载圈模板素材。
+2. **轨道B后台启动**：`python scripts/pipeline_orchestrator.py launch-background --edit <edit_dir>` ——校验同语言口播与真实无CTA动态背景后预生成CTA母版（720×1280），登记已有暂停/旋转模板；图标或静态圆圈不等于合格片尾。
 3. **轨道C后台启动**：在对话中并行调用 ImageGen ×10（10组不同风格的封面图 prompt），每组独立无依赖，可同时发起。
 
 > **检查点A1**：转写完成且1a清点完毕 → 进入1b。轨道B/C在后台继续。
@@ -81,11 +152,13 @@ version: 2.2
 ### 1d. 题材引导高光选点
 
 三层过滤：
-1. **题材专项判据** → 指引start位置
+1. **题材专项判据** → 指引start位置。**若题材已判定为非00，加载 `xiexiu-10s-video-material-v1` 的 `references/genres/` 对应题材详细模板**，获取本类专属判据、细分路径和常见踩坑提示（该技能包含29个题材各约200行的深度判据文件）。
 2. **钩子三要素**（触发已发生/答案未给出/利害清楚）→ 确定end截断
 3. **一句话可点击问题**测试 → 写不出具体问题则降级/剔除
 
-技术约束：约5秒参考、3-8秒范围；200条优先不同看点；不足200才按复用规则补齐（同源高光最多一奇一偶）。
+技术约束：目标约5秒，严格小于8秒且保全台词；200条优先不同看点；不足200才按复用规则补齐（同源至多动态1条+暂停键或旋转圈择一1条）。
+
+**hook_type 标签**（v2.4 新增）：每条高光标注 4-8 字开头标签和结尾标签各一（如 `身份曝光`、`契约被撕`、`被迫摊牌`、`实力验证`），同一素材集内开头/结尾标签不重复，用于追踪内容多样性和避免整批同一类钩子。
 
 ### 1e. 排名（1→200）
 
@@ -100,15 +173,22 @@ version: 2.2
 ## 轨道B：片尾母版预生成（与轨道A并行）
 
 ### 触发时机
-**1a 素材清点完成后立即启动**，与1b-1e完全并行。仅需知道目标尺寸720×1280，不依赖任何剧情分析结果。
+**1a素材清点完成且语种明确后启动**，与1b-1e并行。字幕/口播需已核实同语种，CTA背景为真实动态无CTA视频；不依赖高光末帧。缺少口播或背景只推进不受影响的轨道，B保持blocked。
 
 ### 内容
 
 | 产物 | 说明 | 耗时 |
 |------|------|------|
 | CTA动态母版 | 720×1280, 30fps, 5秒, 三行文字+口播0.5秒同步进入 | ~1 min |
-| 暂停图标模板 | 白色半透明双竖线, 居中, 透明背景PNG | ~5 sec |
-| 旋转加载圈模板 | 4帧序列PNG, 居中 | ~10 sec |
+| 暂停图标模板 | 白色半透明双竖线, 居中, 透明背景PNG（可复用 `short-video-freeze-ui` 的 `assets/ui_pause.png`） | ~5 sec |
+| 旋转加载圈模板 | 登记可复用模板；正式片尾必须是真实旋转动画，不能四张相同静态圆圈冒充旋转 | 以实测为准 |
+
+**CTA 混音规范**（引用 `short-drama-cover-cta`）：
+- 口播与文字从片尾 **0.5 秒**同步进入；按目标语言实测口播时长，完整保留，不按英语约2.69秒截断其他语言
+- 口播默认资产仅用于英语：美式男声 en-US-GuyNeural；非英语准备同语种自然男声，记录语种并首批试听，不静默混用英语
+- CTA 叠加时原高光音频压低 **-10 ~ -14 dB**（`volume=0.2~0.3`），口播保持清晰
+- 所有音频剪点做 **30ms 淡入淡出**（`afade=t=in:st=0:d=0.03,afade=t=out:st={dur-0.03}:d=0.03`）
+- 口播复用和声线选择遵循v2.5多语言规则；生成前核实音频语种与CTA语言一致
 
 这三个产物完全独立，可并行生成。轨道B完成后更新 `pipeline_state.json`。
 
@@ -127,19 +207,28 @@ version: 2.2
 #### C1. 封面规格生成（秒级）
 `python scripts/generate_cover_videos.py spec --drama "剧名"` → 输出10组 ImageGen prompt + video-fx 模板到 `edit/cover_video_spec.json`
 
-#### C2. 并行图生图（10次 ImageGen，互不依赖）
-**同时发起 10 次 ImageGen 调用**（10种不同风格），无需等待前一个完成：
+#### C2. 并行图生图（10次 ImageGen，互不依赖，统一走 MoHub）
+
+**必须使用 MoHub 图片模型**（见顶部「MoHub 模型路由」），不可使用其他来源模型。
+
+**同时发起 10 次 ImageGen 调用**（10种不同风格），每次显式传 `model="doubao-seedream-5-0-pro"`，无需等待前一个完成：
 - 电影海报风 / 暗黑悬疑风 / 浪漫唯美风 / 宫廷奢华风 / 现代都市风
 - 手绘插画风 / 科幻炫光风 / 复古胶片风 / 极简剪影风 / 漫画分镜风
 
-#### C3. 并行视频动态（10次 video-fx，依赖对应图片但互不依赖）
-每张封面图就绪后立即对该图应用 video-fx（10种不同模板互不重复）：
-`picmotion` / `zoomin` / `zoomout` / `animelive` / `cartoonlive` / `fuzzy` / `cyber` / `onestory` / `livephoto` / `windonface`
+> 10 次调用全部在一条消息中并行发起；时间超 15 分钟的单次调用自动切换 `qwen-image-3.0-pro`。
 
-> **并行策略**：C2完成后，C3的10次 video-fx 也可同时发起（各有独立输入图片）。
+#### C3. 并行视频动态（10次 VideoGen，依赖对应图片，统一走 MoHub）
 
-#### C4. 智能CTA避让 + 命名
-对每条生成视频调用 `scripts/smart_cta_placement.py` → 三态决策 → 叠加CTA → 命名 `剧名-YYYY.MM.DD-10秒封面素材-SYY-{201..210}.mp4`
+每张封面图就绪后立即对该图生成视频动态。**必须使用 MoHub 视频模型**（见「模型路由」）：
+- 默认模型 `doubao-seedance-2-5`，10 秒，720p
+- 超时自动切 `wan3.0-video` → `happyhorse-1.0-i2v`
+
+10 种动态 prompt 各不相同互不重复（悬疑紧张 / 浪漫唯美 / 奢华推镜 / 城市夜景 / 水彩流动 / 霓虹闪烁 / 胶片刮擦 / 剪影浮现 / 漫画转场 / 粒子消散）。
+
+> **并行策略**：C2 全部完成后，C3 的 10 次 VideoGen 也同时在一条消息中并行发起。
+
+#### C4. 智能CTA避让 + 本地化口播 + 命名
+对每条生成视频检测避让并叠加共享语种CTA；同语种口播须明确声明，按`--voiceover-language th`等传入。无源音轨也正确输出口播，检测失败默认blocked；明确选择仅口播时跳过文字但不能生成非法空滤镜。10条全部完成预检才渲染，通过尺寸/帧率/时长/音轨/完整解码后填写`final_output`及语言/哈希，不把失败项计为完成。命名`剧名-YYYY.MM.DD-10秒封面素材-SYY-{201..210}.mp4`。
 
 ### ⚡ 检查点C
 轨道C的10条封面视频应在轨道A的1e完成之前全部就绪。若1e完成时C尚未结束，C继续在后台运行，不影响轨道D（200条高光）启动——只需在最终交付前合并。
@@ -163,6 +252,20 @@ version: 2.2
 ### D2. 暂停片尾制作（与D1部分重叠）
 D1开始后，排名靠前的动态槽位可以先渲染；同时开始为暂停槽位制作定格片尾——从对应高光末帧提取画面，叠加暂停图标/旋转加载圈。
 
+**批量制作方案**（v2.4 新增）：优先使用 `short-video-freeze-ui` 的 `freeze_ui.js`：
+```bash
+# 预览分配方案
+node "<short-video-freeze-ui>/scripts/freeze_ui.js" \
+  --input "<edit>/render/" --output "<edit>/freeze_output/" \
+  --mode balanced --duration 10 --dry-run
+
+# 实际执行（自动按文件名奇偶交替分配暂停键/旋转圈）
+node "<short-video-freeze-ui>/scripts/freeze_ui.js" \
+  --input "<edit>/render/" --output "<edit>/freeze_output/" \
+  --mode balanced --duration 10 --jobs 4 --skip-existing
+```
+参数：`--mode balanced` 按字典序交替分配暂停/旋转；`--mode both` 每条出两个版本；`--skip-existing` 仅跳过已通过校验的既有文件。
+
 ### D3. 拼接200条（并行）
 `一段高光 + 一个对应片尾 → 一条成片`，每条≤15秒。
 - 使用 `ThreadPoolExecutor` with 8 workers
@@ -176,16 +279,22 @@ D1开始后，排名靠前的动态槽位可以先渲染；同时开始为暂停
 
 ## 轨道E：审计与交付（D完成后）
 
-### E1. 审计
-`python scripts/pipeline_orchestrator.py audit --render-dir <render_dir> --count 200`
-抽样16条（前8+均匀8）核验尺寸/帧率/时长/解码。
+### E1. 阶段审计与210条全量验收
+D可先以`audit --count 200`做阶段验收，但不能标记完整交付。最终逐条核验210条的类型分布、编号、命名、尺寸、帧率、时长、音轨、完整解码及CTA语种/口播一致；不再使用抽样16条代替全量审计。
 
-### E2. SHA-256逐条交付
-`python scripts/pipeline_orchestrator.py deliver --render-dir <render_dir> --export <导出目录>`
-逐条复制并核验哈希，零不匹配。
+### E2. 强制汇集合并轨道C产物
+调用`python scripts/pipeline_orchestrator.py finalize --edit <edit_dir>`；先使用`--dry-run`检查缺项。只有10条封面201–210实际生成、本地化CTA完成且审计通过，才与高光200条组成完整交付。封面spec或空cover_videos列表不能作为轨道完成凭据。
 
-### E3. 合并轨道C产物
-若轨道C（AI封面视频）已完成，将其10条（201-210）一同复制到导出目录，总交付210条。
+### E3. SHA-256逐条交付
+门禁通过后逐条复制到唯一导出目录并核对哈希，全部210条零不匹配才标记E完成。遇到目标同名不同内容或额外文件时停止，不自动覆盖。只交付200条须明确标记部分完成，不冒充210条。
+
+### E4. 复盘沉淀（v2.4 新增）
+每次完成一批素材后，将以下内容写入该剧 `edit/project.md`：
+- 题材判定结果及依据
+- 实际使用的高光数量、复用次数、分流统计
+- 本批次发现的新规则或边界情况
+- 仍待优化的系统性问题（如字幕定格、听感偏差）
+- 若发现新的有效选点模式，回写到 `xiexiu-10s-video-material-v1` 对应题材的 `references/genres/` 文件
 
 ---
 
@@ -196,7 +305,7 @@ D1开始后，排名靠前的动态槽位可以先渲染；同时开始为暂停
 - 中间产物在源素材文件夹的 `edit/`；最终成片在 `<输出父目录>/<素材文件夹名>-导出/` 单一目录。
 - 目标目录已有文件时停止并请用户决定。
 - 优先复用 `video-use` 逐词转写缓存。
-- 对新素材核实200条目标、原声与烧录字幕、画幅、片尾来源、CTA口播、姓名缩写、日期口径和输出父目录。
+- 对新素材核实210条总目标（200高光+10封面）、文件夹语言标注、原声与烧录字幕、画幅、片尾来源、同语言CTA口播、姓名缩写、日期口径和输出父目录。
 
 ---
 
@@ -236,7 +345,7 @@ D1开始后，排名靠前的动态槽位可以先渲染；同时开始为暂停
 ## 阶段二：分流及片尾母版
 
 1. **排名先于分类**：按 1-200 名原序号，单数→动态(100条)，双数→暂停(100条)；双数再分为暂停键50 + 旋转加载圈50。
-2. 动态槽位使用轨道B预生成的CTA母版；CTA三行居中 `Watch the next episodes` / `for` / 黄色 `FREE`，白/黄字黑描边、无矩形黑底，已确认男声与文字从片尾0.5秒同步进入。**AI图生视频（轨道C）CTA追加前须用 `smart_cta_placement.py` 检测避让（附录C）。** 暂停尾段不加CTA、静音。
+2. 动态槽位使用轨道B预生成的同语言CTA母版；英语三行居中`Watch the next episodes` / `for` / 黄色`FREE`，其他语种使用共享本地化配置自然分行；白/黄字黑描边、无矩形黑底，同语言男声与文字从片尾0.5秒同步进入。**AI图生视频（轨道C）CTA追加前须用`smart_cta_placement.py`检测避让（附录C）。** 暂停尾段不加CTA、静音。
 3. 分集并行检查、候选渲染与独立母版制作时限制并发；按稳定ID缓存，仅重做变化片段。
 
 ---
@@ -269,14 +378,13 @@ python scripts/pipeline_orchestrator.py render-batch \
     --edit "C:/path/to/drama/edit" --clips ranked_slots.json \
     --workers 12
 
-# 轨道E：审计
-python scripts/pipeline_orchestrator.py audit \
-    --render-dir "C:/path/to/drama/edit/render" --count 200
+# 轨道E：210条最终汇集合并与严格验收（先预检）
+python scripts/pipeline_orchestrator.py finalize --edit "C:/path/to/drama/edit" --dry-run
+python scripts/pipeline_orchestrator.py finalize --edit "C:/path/to/drama/edit"
 
-# 轨道E：交付
-python scripts/pipeline_orchestrator.py deliver \
-    --render-dir "C:/path/to/drama/edit/render" \
-    --export "C:/path/to/export/drama-导出"
+# 仅做200条阶段审计时不会完成整个交付
+python scripts/pipeline_orchestrator.py audit \
+    --render-dir "C:/path/to/drama/edit/render/final" --count 200
 
 # 智能CTA避让检测（单文件）
 python scripts/smart_cta_placement.py <视频或图片路径>
@@ -287,12 +395,20 @@ python scripts/generate_cover_videos.py spec --drama "剧名"
 
 ---
 
-## 工具与旧版脚本适用范围
+## 工具与外部引用
 
-现有 `scripts/example.py` 支持旧式 `render/append/validate`，**禁止直接用旧脚本声称实现本流程**。
-- `pipeline_orchestrator.py`：v2.2 五轨并发编排器，管理全流程状态和并行渲染
+本技能脚本：
+- `pipeline_orchestrator.py`：v2.5 五轨并发编排器，管理200+10数量门禁、多语言状态、拼接与全量验收交付
+- `cta_localization.py`：文件夹语种识别、默认英语、共享CTA译文、口播语种校验与字体/安全区布局
 - `smart_cta_placement.py`：智能CTA避让检测（cv2边缘分析，零OCR依赖）
-- `generate_cover_videos.py`：AI封面视频协调器（spec生成 + CTA叠加）
+- `generate_cover_videos.py`：v1.2 AI封面视频协调器，10条完整性预检、共享本地化CTA、正确无音轨混音与验收后登记
+- `test_pipeline_v25.py`：无媒体回归测试；只做逻辑/模拟，不调用媒体生成及真实渲染
+- `scripts/example.py`：旧流程参考，不支持v2.5的210条和多语言门禁；不得作为新版总管道或非英语批次执行入口
+
+外部技能工具（按需调用）：
+- `short-video-freeze-ui/scripts/freeze_ui.js`：批量暂停/旋转片尾制作
+- `xiexiu-10s-video-material-v1/references/genres/`：29题材深度判据模板
+- `video-use/helpers/transcribe.py`：逐词转写（已有缓存优先）
 
 EDL格式见 `assets/example_asset.txt`；质检要点见 `references/api_reference.md`。
 
@@ -375,7 +491,7 @@ end优先停在：揭示 → 抉择 → 反转 → 威胁。冲突已化解的�
 
 | 检测结果 | CTA处理 | 口播 |
 |----------|---------|------|
-| 底部无文字 | 默认底部 y≈1050px，居中 | 保留 |
+| 底部无文字 | 安全区内下部中心y≈780px，居中，按本地化行高预留 | 保留 |
 | 底部有文字、顶部无 | CTA移至顶部 y≈250px | 保留 |
 | 底部和顶部都有文字 | **不叠加CTA文字** | 保留（纯配音） |
 

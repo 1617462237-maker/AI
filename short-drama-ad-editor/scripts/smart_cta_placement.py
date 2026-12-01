@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-智能 CTA 文字避让检测模块 (v1.0)
+智能 CTA 文字避让检测模块 (v1.1)
 
 用途：检测图生视频关键帧底部/顶部区域的文字，返回 CTA 放置决策。
 原理：基于 cv2 边缘检测 + 形态学分析识别叠加文字区域，无需外部 OCR 引擎。
+v1.1 新增: --batch 批量扫描目录模式。
 
 TikTok 安全框参考 (720×1280):
   来源: TikTok Creator Portal / 各主流竖屏视频平台安全区建议
@@ -17,7 +18,7 @@ TikTok 安全框参考 (720×1280):
 决策规则:
   - 底部(下 25%)有文字 → CTA 放顶部安全区内 (y≈250px)
   - 上下都有文字    → 不添加 CTA 文字，但保留口播配音
-  - 底部无文字      → 默认底部 (y≈1050px)，居中
+  - 底部无文字      → 默认安全区内下部 (y≈780px)，居中
 """
 
 import cv2
@@ -38,7 +39,7 @@ SAFE_ZONE = {
     "left_danger_x_max": 43,       # 左侧危险区右边界
     "cta_safe_x_start": 130,       # CTA 安全放置左边界
     "cta_safe_x_end": 590,         # CTA 安全放置右边界
-    "default_bottom_y": 1050,      # 默认底部 CTA 位置
+    "default_bottom_y": 780,       # 安全区内下部中心，多语言行高预留
     "fallback_top_y": 250,         # 底部有文字时的顶部备用位置
 }
 
@@ -206,30 +207,138 @@ def check_video(video_path: str) -> dict:
                 pass
 
 
+def batch_check(directory: str, output_report: str = None) -> list:
+    """
+    批量扫描目录下所有视频，输出 CTA 放置决策报告。
+    返回 [{path, decision, reason}, ...]。
+    """
+    d = Path(directory)
+    video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+    videos = sorted([f for f in d.glob("*") if f.suffix.lower() in video_exts])
+
+    if not videos:
+        print(f"⚠️ 目录 {directory} 中无视频文件")
+        return []
+
+    results = []
+    stats = {"bottom": 0, "top": 0, "skip_text": 0, "error": 0}
+
+    print(f"🔍 批量扫描 {len(videos)} 个视频...")
+    for i, v in enumerate(videos, 1):
+        try:
+            frame_path = extract_keyframe(str(v))
+            result = analyze_frame(frame_path)
+            decision = result["decision"]
+            results.append({
+                "path": str(v),
+                "name": v.name,
+                "placement": decision["placement"],
+                "cta_y_px": decision["cta_y_px"],
+                "reason": decision["reason"],
+            })
+            stats[decision["placement"]] = stats.get(decision["placement"], 0) + 1
+            if i % 10 == 0 or i == len(videos):
+                print(f"   [{i}/{len(videos)}] {v.name}: {decision['placement']}")
+            # 清理临时帧
+            if os.path.exists(frame_path):
+                try:
+                    os.unlink(frame_path)
+                except OSError:
+                    pass
+        except Exception as e:
+            results.append({
+                "path": str(v),
+                "name": v.name,
+                "placement": "error",
+                "cta_y_px": None,
+                "reason": str(e),
+            })
+            stats["error"] += 1
+            print(f"   [{i}/{len(videos)}] {v.name}: ❌ {e}")
+
+    report = {
+        "scanned": len(videos),
+        "stats": stats,
+        "results": results,
+    }
+
+    if output_report:
+        report_path = Path(output_report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        if report_path.suffix == ".csv":
+            import csv
+            with open(report_path, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=["name", "placement", "cta_y_px", "reason"])
+                writer.writeheader()
+                for r in results:
+                    writer.writerow({k: r[k] for k in ["name", "placement", "cta_y_px", "reason"]})
+        else:
+            with open(report_path, "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
+        print(f"\n✅ 报告已保存: {report_path}")
+
+    return results
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("用法: python smart_cta_placement.py <video_or_image_path>")
-        print("      输出 JSON 检测结果与 CTA 放置决策")
-        sys.exit(1)
+    import argparse
 
-    input_path = sys.argv[1]
-    input_path = Path(input_path)
+    parser = argparse.ArgumentParser(description="智能CTA文字避让检测 v1.1")
+    subparsers = parser.add_subparsers(dest="mode")
 
-    if not input_path.exists():
-        print(json.dumps({"error": f"文件不存在: {input_path}"}, ensure_ascii=False))
-        sys.exit(2)
+    # 单文件模式
+    p_single = subparsers.add_parser("single", help="检测单个视频/图片")
+    p_single.add_argument("path", help="视频或图片路径")
 
-    ext = input_path.suffix.lower()
-    video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+    # 批量模式
+    p_batch = subparsers.add_parser("batch", help="批量扫描目录下所有视频")
+    p_batch.add_argument("directory", help="视频目录路径")
+    p_batch.add_argument("--output", "-o", help="输出报告路径 (.json 或 .csv)")
 
-    try:
-        if ext in video_exts:
-            result = check_video(str(input_path))
+    args = parser.parse_args()
+
+    if args.mode == "single":
+        input_path = Path(args.path)
+        if not input_path.exists():
+            print(json.dumps({"error": f"文件不存在: {input_path}"}, ensure_ascii=False))
+            sys.exit(2)
+
+        ext = input_path.suffix.lower()
+        video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+        try:
+            if ext in video_exts:
+                result = check_video(str(input_path))
+            else:
+                result = analyze_frame(str(input_path))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        except Exception as e:
+            print(json.dumps({"error": str(e)}, ensure_ascii=False))
+            sys.exit(3)
+
+    elif args.mode == "batch":
+        results = batch_check(args.directory, args.output)
+        if not results:
+            sys.exit(1)
+
+    else:
+        # 兼容旧用法: 直接传路径 = single模式
+        if len(sys.argv) >= 2:
+            input_path = Path(sys.argv[1])
+            if input_path.exists():
+                ext = input_path.suffix.lower()
+                video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+                try:
+                    if ext in video_exts:
+                        result = check_video(str(input_path))
+                    else:
+                        result = analyze_frame(str(input_path))
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                except Exception as e:
+                    print(json.dumps({"error": str(e)}, ensure_ascii=False))
+                    sys.exit(3)
+            else:
+                print(json.dumps({"error": f"文件不存在: {input_path}"}, ensure_ascii=False))
+                sys.exit(2)
         else:
-            result = analyze_frame(str(input_path))
-
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    except Exception as e:
-        print(json.dumps({"error": str(e)}, ensure_ascii=False))
-        sys.exit(3)
+            parser.print_help()

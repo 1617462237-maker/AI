@@ -1,772 +1,931 @@
 #!/usr/bin/env python3
-"""
-短剧广告并发管道编排器 (v2.2)
-=================================
-管理五轨并发执行，最大化吞吐效率。
+"""短剧广告五轨并发编排器 v2.5。
 
-管道架构:
-  TRACK A (主线)    : 1a→转写→1b→1c→1d→1e   [关键路径, 不可跳过]
-  TRACK B (片尾母版) : CTA母版 | 暂停模板        [1a完成后启动, 与A并行]
-  TRACK C (AI封面)   : ImgGen×10→vfx×10→CTA   [零依赖, 立即启动]
-  TRACK D (渲染拼接) : 1f→暂停片尾→拼接200条   [1e完成后启动]
-  TRACK E (审计交付) : 审计→SHA256→复制        [D完成后启动]
-
-用法:
-  # 1. 生成项目配置
-  python pipeline_orchestrator.py init \
-      --source "C:/path/to/drama" \
-      --output "C:/path/to/export" \
-      --date 2026.12.01 --abbr SYY
-
-  # 2. 启动所有可并行的后台任务
-  python pipeline_orchestrator.py launch-background
-
-  # 3. 检查各轨道状态
-  python pipeline_orchestrator.py status
-
-  # 4. 轨道D: 并行渲染 (1e排名完成后调用)
-  python pipeline_orchestrator.py render-batch --batch-size 50 --workers 8
-
-  # 5. 轨道E: 审计交付
-  python pipeline_orchestrator.py audit
-  python pipeline_orchestrator.py deliver
+高光渲染不是轨道D完成；封面规格不是轨道C完成。
+finalize（别名 assemble）仅在200条高光和10条真实封面通过全量门禁后交付。
 """
 
-import json
-import sys
-import subprocess
-import shutil
-import time
-import os
+import argparse
+import copy
 import hashlib
-from pathlib import Path
-from datetime import datetime
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Optional
+from datetime import datetime
+from pathlib import Path
 
-# ── 常量 ──────────────────────────────────────────────────────────────────
 SCRIPT_DIR = Path(__file__).parent
 STATE_FILE_NAME = "pipeline_state.json"
-
-# 轨道状态
 TRACK_PENDING = "pending"
 TRACK_RUNNING = "running"
 TRACK_DONE = "done"
 TRACK_FAILED = "failed"
+TRACK_BLOCKED = "blocked"
 TRACK_SKIPPED = "skipped"
-
-# 轨道定义
 TRACKS = {
-    "A_analysis":    "素材分析与排名",
-    "B_masters":     "片尾母版预生成",
-    "C_covers":      "AI封面视频",
-    "D_render":      "渲染与拼接",
-    "E_deliver":     "审计与交付",
+    "A_analysis": "素材分析与排名", "B_masters": "片尾母版预生成",
+    "C_covers": "AI封面视频", "D_render": "渲染与拼接", "E_deliver": "审计与交付",
 }
+STYLE_NAMES = {"dynamic": "动态片尾类型", "pause": "暂停键类型", "spinner": "旋转加载圈类型"}
+NAME_PATTERN = re.compile(r"^(.+)-(\d{4}\.\d{2}\.\d{2})-(动态片尾类型|暂停键类型|旋转加载圈类型|10秒封面素材)-(.+)-(\d{3})\.mp4$")
 
-# ── 工具函数 ──────────────────────────────────────────────────────────────
 
-def ffmpeg():     return shutil.which("ffmpeg") or "ffmpeg"
-def ffprobe():    return shutil.which("ffprobe") or "ffprobe"
+def ffmpeg():
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def ffprobe():
+    return shutil.which("ffprobe") or "ffprobe"
+
 
 def run_quiet(cmd, timeout=600):
-    """静默执行命令，返回 (returncode, stdout, stderr)。"""
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     return p.returncode, p.stdout, p.stderr
 
+
 def probe_video(path):
-    """快速探测视频规格。"""
-    rc, out, err = run_quiet([ffprobe(), "-v", "quiet", "-print_format", "json",
-                               "-show_entries", "stream=width,height,r_frame_rate,codec_name",
-                               "-show_entries", "format=duration", str(path)])
-    if rc != 0:
+    """探测视频规格及音轨，不以容器可读代替完整解码。"""
+    try:
+        rc, out, _ = run_quiet([
+            ffprobe(), "-v", "error", "-of", "json", "-show_streams", "-show_format", str(path),
+        ])
+        if rc:
+            return None
+        data = json.loads(out)
+        streams = data.get("streams", [])
+        v = next((s for s in streams if s.get("codec_type") == "video"), None)
+        if not v:
+            return None
+        rate = v.get("avg_frame_rate") or v.get("r_frame_rate", "0/1")
+        num, den = rate.split("/")
+        fps = float(num) / float(den) if float(den) else 0
+        duration = float(data.get("format", {}).get("duration", v.get("duration", 0)))
+        if not math.isfinite(fps) or not math.isfinite(duration):
+            return None
+        return {"width": int(v["width"]), "height": int(v["height"]), "fps": fps,
+                "duration": duration, "codec": v.get("codec_name", "unknown"),
+                "has_audio": any(s.get("codec_type") == "audio" for s in streams)}
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
         return None
+
+
+def probe_audio_duration(path):
+    rc, out, err = run_quiet([
+        ffprobe(), "-v", "error", "-of", "json", "-show_streams", "-show_format", str(path),
+    ])
+    if rc:
+        raise ValueError(f"口播无法探测: {err[-200:]}")
     data = json.loads(out)
-    video = next((s for s in data.get("streams", []) if "width" in s), None)
-    if not video:
-        return None
-    fps_str = video.get("r_frame_rate", "30/1")
-    num, den = fps_str.split("/")
-    fps = float(num) / float(den) if den != "0" else 30
-    dur = float(data.get("format", {}).get("duration", 0))
-    return {
-        "width": int(video["width"]),
-        "height": int(video["height"]),
-        "fps": round(fps, 2),
-        "duration": round(dur, 3),
-        "codec": video.get("codec_name", "unknown"),
-    }
+    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
+    if not audio:
+        raise ValueError("口播文件没有音轨")
+    duration = float(audio.get("duration") or data.get("format", {}).get("duration", 0))
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("口播时长无效")
+    return duration
+
 
 def sha256_file(path):
-    """计算文件 SHA-256。"""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
 
+
 def count_mp4s(directory):
-    """统计目录下 MP4 数量。"""
-    d = Path(directory)
-    if not d.exists():
-        return 0
-    return len(list(d.glob("*.mp4")))
+    return len(list(Path(directory).glob("*.mp4"))) if Path(directory).is_dir() else 0
 
 
-# ── 配置管理 ──────────────────────────────────────────────────────────────
-
-def init_config(source_dir, output_dir, date_str, abbr="SYY",
-                voiceover_path=None, workers=8):
-    """生成项目配置文件 pipeline_state.json。"""
-    source = Path(source_dir).resolve()
-    output = Path(output_dir).resolve()
-    edit = source / "edit"
-    export = output / f"{source.name}-导出"
-
-    if not source.exists():
-        print(f"❌ 源文件夹不存在: {source}")
-        sys.exit(1)
-
-    # 扫描源视频
-    video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-    videos = sorted([
-        f for f in source.iterdir()
-        if f.suffix.lower() in video_exts and f.is_file()
-        and "edit" not in f.parts and "导出" not in f.name
-    ])
-
-    if not videos:
-        print(f"❌ 源文件夹内未找到视频文件: {source}")
-        sys.exit(1)
-
-    config = {
-        "version": "2.2",
-        "created_at": datetime.now().isoformat(),
-        "project": {
-            "drama_name": source.name,
-            "source_dir": str(source),
-            "output_dir": str(output),
-            "edit_dir": str(edit),
-            "export_dir": str(export),
-            "date": date_str,
-            "abbr": abbr,
-            "workers": workers,
-        },
-        "sources": [],
-        "tracks": {t: TRACK_PENDING for t in TRACKS},
-        "artifacts": {
-            "transcriptions": None,    # 转写缓存目录
-            "story_summary": None,     # 1b 输出
-            "genre_diagnosis": None,   # 1c 输出
-            "highlights_json": None,   # 1d 输出
-            "ranked_slots": None,      # 1e 输出
-            "cta_master": None,        # 轨道B 输出
-            "pause_overlay": None,     # 轨道B 输出
-            "spinner_overlay": None,   # 轨道B 输出
-            "cover_spec": None,        # 轨道C 输出
-            "cover_videos": [],        # 轨道C 输出
-            "highlights_rendered": None,  # 1f 输出
-            "final_200": None,         # 轨道D 输出
-            "final_210": None,         # 轨道D+E 输出
-        },
-        "stats": {
-            "source_count": len(videos),
-            "total_duration_sec": 0,
-            "target_clips": 200,
-            "target_total": 210,  # 200 + 10 cover
-        },
-        "voiceover_path": voiceover_path,
-    }
-
-    # 探测源视频
-    for v in videos:
-        info = probe_video(v)
-        if info:
-            config["sources"].append({
-                "path": str(v),
-                "name": v.name,
-                "width": info["width"],
-                "height": info["height"],
-                "fps": info["fps"],
-                "duration": info["duration"],
-                "codec": info["codec"],
-            })
-            config["stats"]["total_duration_sec"] += info["duration"]
-        else:
-            config["sources"].append({
-                "path": str(v),
-                "name": v.name,
-                "error": "无法探测",
-            })
-
-    # 写入配置
-    state_path = edit / STATE_FILE_NAME
-    edit.mkdir(parents=True, exist_ok=True)
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
-
-    print(f"✅ 管道配置已生成: {state_path}")
-    print(f"   剧名: {source.name}")
-    print(f"   源视频: {len(videos)} 集, 总时长 {config['stats']['total_duration_sec']:.0f} 秒")
-    print(f"   导出目录: {export}")
-    print(f"\n📋 下一步: python pipeline_orchestrator.py status")
-    return config
-
-
-def load_state(edit_dir):
-    """加载管道状态文件。"""
-    state_path = Path(edit_dir) / STATE_FILE_NAME
-    if not state_path.exists():
-        print(f"❌ 状态文件不存在: {state_path}")
-        print(f"   请先运行: python pipeline_orchestrator.py init --source ... --output ...")
-        sys.exit(1)
-    with open(state_path, "r", encoding="utf-8") as f:
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
+def artifact_path(state, value):
+    if isinstance(value, dict):
+        value = value.get("path") or value.get("output") or value.get("final_output")
+    if not value:
+        raise ValueError("产物路径缺失")
+    path = Path(value)
+    return path if path.is_absolute() else Path(state["project"]["edit_dir"]) / path
+
+
+def require_in_edit(state, path):
+    path = Path(path).resolve()
+    try:
+        path.relative_to(Path(state["project"]["edit_dir"]).resolve())
+    except ValueError:
+        raise ValueError(f"交付输入必须位于edit内: {path}")
+    return path
+
+
+def ensure_cta(state):
+    """旧状态仅在内存升级，识别失败明确阻断，绝不默认英语。"""
+    try:
+        from cta_localization import build_cta_config, resolve_language
+        project = state["project"]
+        detected = resolve_language(project["source_dir"], explicit=project.get("language"))
+        if (not detected.get("code") or detected["code"] in ("unknown", "conflict", "und")
+                or detected.get("source") in ("unknown", "fallback")):
+            raise ValueError("素材语言未知或冲突；无标注才允许明确默认英语")
+        cta = state.get("cta")
+        if not cta:
+            cta = build_cta_config(project["source_dir"], explicit=project.get("language"))
+            state["cta"] = cta
+        if not cta.get("language") or not cta.get("locale") or not cta.get("text"):
+            raise ValueError("CTA语言配置不完整")
+        if cta["language"] != detected["code"] or cta["locale"] != detected["locale"]:
+            raise ValueError("已存CTA语言与素材识别冲突")
+        if float(cta.get("start_seconds", 0.5)) != 0.5:
+            raise ValueError("CTA文字必须与口播在0.5秒同步进入")
+        cta.pop("blocked_reason", None)
+        return cta
+    except (ImportError, ValueError, KeyError) as e:
+        if not isinstance(state.get("cta"), dict):
+            state["cta"] = {}
+        state["cta"]["blocked_reason"] = str(e)
+        state["cta"]["voice_status"] = TRACK_BLOCKED
+        raise ValueError(f"CTA语言阻断: {e}") from e
+
+
+def require_voice(state):
+    cta = ensure_cta(state)
+    try:
+        from cta_localization import validate_voiceover
+        declared = state.get("voiceover_language")
+        if not declared:
+            raise ValueError("缺少明确的voiceover_language声明")
+        validate_voiceover(cta, state.get("voiceover_path"), declared)
+        probe_audio_duration(state["voiceover_path"])
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        cta["voice_status"] = TRACK_BLOCKED
+        cta["blocked_reason"] = str(e)
+        raise ValueError(f"口播阻断: {e}") from e
+    cta["voice_status"] = "ready"
+    return cta
+
+
+def init_config(source_dir, output_dir, date_str, abbr="SYY", voiceover_path=None,
+                workers=8, language=None, voiceover_language=None):
+    source, output = Path(source_dir).resolve(), Path(output_dir).resolve()
+    if not source.is_dir():
+        raise ValueError(f"源文件夹不存在: {source}")
+    edit = source / "edit"
+    if (edit / STATE_FILE_NAME).exists():
+        raise ValueError("状态文件已存在，禁止初始化覆盖")
+    videos = sorted(f for f in source.iterdir() if f.is_file()
+                    and f.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+                    and "导出" not in f.name)
+    if not videos:
+        raise ValueError("源文件夹内未找到视频")
+    state = {
+        "version": "2.5", "created_at": datetime.now().isoformat(),
+        "project": {"drama_name": source.name, "source_dir": str(source), "output_dir": str(output),
+                    "edit_dir": str(edit), "export_dir": str(output / f"{source.name}-导出"),
+                    "date": date_str, "abbr": abbr, "workers": workers, "language": language},
+        "sources": [], "tracks": {t: TRACK_PENDING for t in TRACKS},
+        "artifacts": {"transcriptions": None, "story_summary": None, "genre_diagnosis": None,
+                      "highlights_json": None, "ranked_slots": None, "cta_master": None,
+                      "cta_masters": {}, "cta_background": None, "pause_overlay": None,
+                      "spinner_overlay": None, "freeze_tails_by_slot": {}, "cover_spec": None,
+                      "cover_videos": [], "highlights_rendered": None, "final_200": None,
+                      "final_210": None, "hook_type_labels": {}},
+        "stats": {"source_count": len(videos), "total_duration_sec": 0,
+                  "target_clips": 200, "target_total": 210, "hook_type_distribution": {}},
+        "voiceover_path": voiceover_path, "voiceover_language": voiceover_language, "gates": {},
+    }
+    try:
+        require_voice(state)
+    except ValueError as e:
+        state["tracks"]["B_masters"] = TRACK_BLOCKED
+        state.setdefault("blockers", {})["B_masters"] = str(e)
+    for video in videos:
+        info = probe_video(video)
+        state["sources"].append({"path": str(video), "name": video.name,
+                                 **(info or {"error": "无法探测"})})
+        state["stats"]["total_duration_sec"] += info["duration"] if info else 0
+    edit.mkdir(parents=True, exist_ok=True)
+    save_state(state)
+    print(f"配置已生成: {edit / STATE_FILE_NAME}")
+    return state
+
+
+def load_state(edit_dir):
+    state = read_json(Path(edit_dir) / STATE_FILE_NAME)
+    state.setdefault("gates", {})
+    state.setdefault("blockers", {})
+    try:
+        ensure_cta(state)
+    except ValueError as e:
+        state["tracks"]["B_masters"] = TRACK_BLOCKED
+        state["blockers"]["B_masters"] = str(e)
+    return state
+
+
 def save_state(state):
-    """保存管道状态。"""
-    state_path = Path(state["project"]["edit_dir"]) / STATE_FILE_NAME
+    state["version"] = "2.5"
     state["updated_at"] = datetime.now().isoformat()
-    with open(state_path, "w", encoding="utf-8") as f:
+    with open(Path(state["project"]["edit_dir"]) / STATE_FILE_NAME, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-# ── 状态查询 ──────────────────────────────────────────────────────────────
-
-def print_status(edit_dir):
-    """打印管道执行状态。"""
-    s = load_state(edit_dir)
-    p = s["project"]
-
-    print("=" * 62)
-    print(f"  管道状态: {p['drama_name']}")
-    print(f"  日期: {p['date']}  |  缩写: {p['abbr']}  |  并发: {p['workers']} workers")
-    print("=" * 62)
-
-    # 源素材
-    src_ok = sum(1 for v in s["sources"] if "error" not in v)
-    src_err = len(s["sources"]) - src_ok
-    print(f"\n  📁 源素材: {len(s['sources'])} 集 ({src_ok} 正常"
-          + (f", {src_err} 异常" if src_err else "") + ")")
-
-    # 五条轨道
-    icons = {TRACK_PENDING: "⏳", TRACK_RUNNING: "🔄", TRACK_DONE: "✅",
-             TRACK_FAILED: "❌", TRACK_SKIPPED: "⏭️"}
-    print(f"\n  📊 轨道状态:")
-    for tid, label in TRACKS.items():
-        status = s["tracks"].get(tid, TRACK_PENDING)
-        print(f"     {icons.get(status, '❓')} 轨道 {tid[0]}: {label} [{status}]")
-
-    # 关键产物
-    print(f"\n  📦 关键产物:")
-    for key, label in [
-        ("story_summary", "1b 剧情总览"),
-        ("genre_diagnosis", "1c 题材诊断"),
-        ("highlights_json", "1d 高光候选"),
-        ("ranked_slots", "1e 排名槽位"),
-        ("cta_master", "CTA动态母版"),
-        ("cover_videos", "AI封面视频"),
-        ("highlights_rendered", "高光渲染"),
-        ("final_200", "200条成片"),
-        ("final_210", "210条总交付"),
-    ]:
-        val = s["artifacts"].get(key)
-        if isinstance(val, list):
-            done = len(val)
-            target = 10 if key == "cover_videos" else 200
-            bar = "█" * (done * 10 // target) + "░" * (10 - done * 10 // target)
-            print(f"     [{bar}] {label}: {done}/{target}")
-        elif val and Path(str(val)).exists():
-            print(f"     ✅ {label}: {val}")
-        else:
-            print(f"     ⬜ {label}: 未生成")
-
-    # 下一步建议
-    print(f"\n  💡 下一步:")
-    pending_tracks = [tid for tid, st in s["tracks"].items() if st == TRACK_PENDING]
-    if "A_analysis" in pending_tracks:
-        print(f"     → 开始在对话中执行轨道A: 1a素材清点→转写→1b剧情总览")
-    elif "B_masters" in pending_tracks or "C_covers" in pending_tracks:
-        print(f"     → 启动并行轨道B+C: launch-background")
-    elif "D_render" in pending_tracks:
-        print(f"     → 开始轨道D渲染: render-batch")
-    elif "E_deliver" in pending_tracks:
-        print(f"     → 开始轨道E审计交付: audit → deliver")
-    else:
-        print(f"     🎉 全管道已完成!")
-    print()
+def validate_video(path, check_audio=True, cover=False, max_duration=15.0, check_format=True):
+    """逐条规格、音轨及完整音视频解码门禁；不会生成媒体。"""
+    info = probe_video(path)
+    issues = []
+    if not info:
+        return None, ["无法探测视频"]
+    if check_format and (info["width"], info["height"]) != (720, 1280):
+        issues.append("尺寸不是720x1280")
+    if check_format and abs(info["fps"] - 30) > 0.01:
+        issues.append("帧率不是30fps")
+    if info["duration"] <= 0 or info["duration"] > max_duration + 0.001:
+        issues.append(f"时长无效或超过{max_duration}秒: {info['duration']}")
+    if cover and abs(info["duration"] - 10) > 0.1:
+        issues.append("封面时长不是10秒")
+    if check_audio and not info["has_audio"]:
+        issues.append("缺少音轨")
+    rc, _, err = run_quiet([
+        ffmpeg(), "-hide_banner", "-v", "error", "-xerror", "-i", str(path),
+        "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-",
+    ])
+    if rc or err.strip():
+        issues.append(f"完整解码失败: {err[-200:]}")
+    return info, issues
 
 
-# ── 轨道B: 片尾母版预生成 ─────────────────────────────────────────────────
+def has_motion(path):
+    """只向管道输出低分辨率帧哈希，拒绝静态黑底或伪造的静态旋转尾。"""
+    rc, out, _ = run_quiet([
+        ffmpeg(), "-v", "error", "-i", str(path), "-an", "-vf", "fps=6,scale=64:114",
+        "-f", "framemd5", "-",
+    ])
+    hashes = {line.rsplit(",", 1)[-1].strip() for line in out.splitlines()
+              if line.strip() and not line.startswith("#")}
+    return rc == 0 and len(hashes) > 1
 
-def launch_cta_master(state):
-    """生成动态CTA母版（可在轨道A运行期间后台执行）。"""
-    p = state["project"]
-    edit = Path(p["edit_dir"])
 
-    # 检查是否有已有口播音轨可复用
-    vo_path = state.get("voiceover_path")
-    if not vo_path or not Path(str(vo_path)).exists():
-        print("⚠️  未找到口播音轨，跳过CTA母版预生成")
-        print("   将在轨道D渲染时使用占位音轨")
+def cta_signature(state):
+    cta = require_voice(state)
+    payload = {"language": cta["language"], "locale": cta["locale"], "text": cta["text"],
+               "lines": cta.get("lines"), "voice_sha256": sha256_file(state["voiceover_path"])}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def gate_record(paths, kind):
+    return {"passed": True, "kind": kind, "checked_at": datetime.now().isoformat(),
+            "sha256": {str(Path(p).resolve()): sha256_file(p) for p in paths}}
+
+
+def gate_current(record, paths):
+    if not isinstance(record, dict) or record.get("passed") is not True:
+        return False
+    expected = record.get("sha256", {})
+    try:
+        return len(expected) == len(paths) and all(
+            expected.get(str(Path(p).resolve())) == sha256_file(p) for p in paths)
+    except OSError:
         return False
 
-    out_dir = edit / "cta_master_pregen"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / "CTA_动态片尾_720x1280_30fps.mp4"
 
+def launch_cta_master(state):
+    """仅用已配置的真实动态无CTA背景及明确匹配语言的口播。"""
+    cta = require_voice(state)
+    from cta_localization import cta_video_filter
+    background = state["artifacts"].get("cta_background")
+    if not background:
+        raise ValueError("缺少artifacts.cta_background真实动态无CTA背景")
+    if isinstance(background, dict) and background.get("contains_cta") is True:
+        raise ValueError("CTA背景已含CTA，禁止重复叠加")
+    bg_path = artifact_path(state, background)
+    _, issues = validate_video(bg_path, check_audio=True, max_duration=float("inf"), check_format=False)
+    if issues or not has_motion(bg_path):
+        raise ValueError(f"CTA背景不是验收合格的有音轨动态视频: {issues}")
+    voice = Path(state["voiceover_path"]).resolve()
+    voice_duration = probe_audio_duration(voice)
+    duration = math.ceil(max(5.0, 0.5 + voice_duration) * 30) / 30
+    if duration > 12:
+        raise ValueError("口播过长，无法为至少3秒高光保留15秒总长预算")
+    key_data = {"cta": {k: v for k, v in cta.items() if k not in ("voice_status", "blocked_reason")},
+                "voice_path": str(voice), "voice_sha256": sha256_file(voice),
+                "voice_language": state["voiceover_language"], "background": str(bg_path.resolve()),
+                "background_sha256": sha256_file(bg_path), "duration": duration, "version": "2.5"}
+    cache_key = hashlib.sha256(json.dumps(key_data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    out_dir = Path(state["project"]["edit_dir"]) / "cta_master_pregen" / cta["locale"]
+    out_file = out_dir / f"CTA_{cache_key}.mp4"
+    metadata = {"language": cta["language"], "locale": cta["locale"], "cache_key": cache_key,
+                "voice_sha256": sha256_file(voice), "voice_path": str(voice), "text": cta["text"]}
     if out_file.exists():
-        print(f"   CTA母版已存在: {out_file}")
-        state["artifacts"]["cta_master"] = str(out_file)
-        save_state(state)
-        return True
-
-    # 生成5秒黑底CTA母版
-    script = SCRIPT_DIR / "create_cta_master.py"
-    if not script.exists():
-        # 内联FFmpeg生成
-        rc, _, err = run_quiet([
-            ffmpeg(), "-y", "-f", "lavfi",
-            "-i", "color=c=black:s=720x1280:d=5:r=30",
-            "-i", str(vo_path),
-            "-filter_complex",
-            "[0:v]drawtext=text='Watch the next episodes':fontsize=28:fontcolor=white:"
-            "borderw=2:bordercolor=black:x=(w-text_w)/2:y=960:"
-            "enable='gte(t,0.5)':fontfile=/Windows/Fonts/arial.ttf,"
-            "drawtext=text='for':fontsize=24:fontcolor=white:"
-            "borderw=2:bordercolor=black:x=(w-text_w)/2:y=1005:"
-            "enable='gte(t,0.5)':fontfile=/Windows/Fonts/arial.ttf,"
-            "drawtext=text='FREE':fontsize=36:fontcolor=yellow:"
-            "borderw=3:bordercolor=black:x=(w-text_w)/2:y=1050:"
-            "enable='gte(t,0.5)':fontfile=/Windows/Fonts/arial.ttf[v];"
-            "[1:a]adelay=500|500,apad,atrim=0:5[a]",
-            "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-            "-c:a", "aac", "-b:a", "128k", "-pix_fmt", "yuv420p",
-            str(out_file)
-        ])
-        if rc != 0:
-            print(f"❌ CTA母版生成失败: {err[-300:]}")
-            return False
-    else:
-        # 使用项目专用脚本
-        rc, _, err = run_quiet([
-            sys.executable, str(script),
-            "--voiceover", str(vo_path),
-            "--output", str(out_file),
-            "--width", "720", "--height", "1280", "--fps", "30"
-        ], timeout=120)
-        if rc != 0:
-            print(f"❌ CTA母版生成失败: {err[-300:]}")
-            return False
-
-    state["artifacts"]["cta_master"] = str(out_file)
-    save_state(state)
-    print(f"   ✅ CTA母版预生成完成: {out_file}")
-    return True
+        _, errors = validate_video(out_file)
+        if errors:
+            raise ValueError(f"已有CTA缓存未通过验收，禁止覆盖: {errors}")
+        metadata["sha256"] = sha256_file(out_file)
+        return {"cta_master": str(out_file), "cta_master_config": metadata}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vf = cta_video_filter(cta, cta_y=700, add_text=True)
+    fade_out = max(0.0, voice_duration - 0.03)
+    filters = (
+        f"[0:v]{vf},trim=duration={duration},setpts=PTS-STARTPTS[v];"
+        f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=0.25,"
+        f"apad,atrim=duration={duration},asetpts=PTS-STARTPTS[bg];"
+        f"[1:a]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,"
+        f"afade=t=in:st=0:d=0.03,afade=t=out:st={fade_out}:d=0.03,"
+        f"adelay=500|500,apad,atrim=duration={duration}[vo];"
+        "[bg][vo]amix=inputs=2:duration=longest:normalize=0[a]"
+    )
+    rc, _, err = run_quiet([
+        ffmpeg(), "-n", "-hide_banner", "-loglevel", "error", "-stream_loop", "-1", "-i", str(bg_path),
+        "-i", str(voice), "-filter_complex", filters, "-map", "[v]", "-map", "[a]",
+        "-t", str(duration), "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-c:a", "aac", "-b:a", "128k", "-pix_fmt", "yuv420p", str(out_file),
+    ])
+    _, errors = validate_video(out_file) if rc == 0 else (None, [err[-300:]])
+    if errors:
+        raise ValueError(f"CTA母版生成或验收失败: {errors}")
+    metadata["sha256"] = sha256_file(out_file)
+    return {"cta_master": str(out_file), "cta_master_config": metadata}
 
 
 def launch_pause_templates(state):
-    """预生成暂停图标和旋转加载圈模板叠加层。"""
-    p = state["project"]
-    edit = Path(p["edit_dir"])
-    tmpl_dir = edit / "overlay_templates"
-    tmpl_dir.mkdir(parents=True, exist_ok=True)
+    """只登记已有图标；图标不等于已验收片尾，更不伪造动态旋转圈。"""
+    artifacts = state["artifacts"]
+    return {key: artifacts[key] for key in ("pause_overlay", "spinner_overlay")
+            if artifacts.get(key) and artifact_path(state, artifacts[key]).exists()}
 
-    results = {}
-
-    # 暂停键图标 (透明PNG, 居中)
-    pause_png = tmpl_dir / "pause_icon.png"
-    if not pause_png.exists():
-        # 生成一个简单的暂停图标 (双竖线, 白色半透明)
-        rc, _, err = run_quiet([
-            ffmpeg(), "-y", "-f", "lavfi",
-            "-i", "color=c=white@0.0:s=720x1280:d=1:r=1",
-            "-vf", (
-                "drawbox=x=320:y=560:w=30:h=90:color=white@0.8:t=fill,"
-                "drawbox=x=370:y=560:w=30:h=90:color=white@0.8:t=fill"
-            ),
-            "-vframes", "1", str(pause_png)
-        ])
-        if rc == 0:
-            results["pause_overlay"] = str(pause_png)
-            print(f"   ✅ 暂停图标: {pause_png}")
-        else:
-            print(f"   ⚠️ 暂停图标生成失败: {err[-200:]}")
-    else:
-        results["pause_overlay"] = str(pause_png)
-
-    # 旋转加载圈 (4帧GIF风格PNG序列, 居中)
-    spinner_dir = tmpl_dir / "spinner_frames"
-    spinner_dir.mkdir(parents=True, exist_ok=True)
-    existing = list(spinner_dir.glob("*.png"))
-    if len(existing) < 4:
-        for i in range(4):
-            angle = i * 90
-            out_frame = spinner_dir / f"spinner_{i:02d}.png"
-            rc, _, err = run_quiet([
-                ffmpeg(), "-y", "-f", "lavfi",
-                "-i", f"color=c=white@0.0:s=720x1280:d=1:r=1",
-                "-vf", (
-                    f"drawtext=text='◌':fontsize=48:fontcolor=white@0.8:"
-                    f"x=(w-text_w)/2:y=(h-text_h)/2:"
-                    f"fontfile=/Windows/Fonts/segoeui.ttf"
-                ),
-                "-vframes", "1", str(out_frame)
-            ])
-            # Note: rotation via drawtext is limited; for production,
-            # use a dedicated spinner animation script
-        results["spinner_overlay"] = str(spinner_dir)
-        print(f"   ✅ 旋转加载圈帧: {spinner_dir} ({len(list(spinner_dir.glob('*.png')))} 帧)")
-    else:
-        results["spinner_overlay"] = str(spinner_dir)
-
-    state["artifacts"]["pause_overlay"] = results.get("pause_overlay")
-    state["artifacts"]["spinner_overlay"] = results.get("spinner_overlay")
-    save_state(state)
-    return len(results) > 0
-
-
-# ── 轨道C: AI封面视频 ────────────────────────────────────────────────────
 
 def launch_cover_spec(state):
-    """生成封面视频参数规格（10组 ImageGen prompt + video-fx 模板）。"""
-    p = state["project"]
-    edit = Path(p["edit_dir"])
-
-    spec_path = edit / "cover_video_spec.json"
+    ensure_cta(state)
+    spec_path = Path(state["project"]["edit_dir"]) / "cover_video_spec.json"
     if spec_path.exists():
-        print(f"   封面规格已存在: {spec_path}")
-        state["artifacts"]["cover_spec"] = str(spec_path)
-        save_state(state)
-        return str(spec_path)
+        return {"cover_spec": str(spec_path)}
+    script = SCRIPT_DIR / "generate_cover_videos.py"
+    rc, _, err = run_quiet([
+        sys.executable, str(script), "spec", "--drama", state["project"]["drama_name"],
+        "--output", str(spec_path), "--language", state["cta"]["locale"],
+    ])
+    if rc or not spec_path.exists():
+        raise ValueError(f"封面规格生成失败: {err[-300:]}")
+    return {"cover_spec": str(spec_path)}
 
-    gen_script = SCRIPT_DIR / "generate_cover_videos.py"
-    if gen_script.exists():
-        rc, out, err = run_quiet([
-            sys.executable, str(gen_script), "spec",
-            "--drama", p["drama_name"],
-            "--output", str(spec_path)
-        ])
-        if rc == 0:
-            state["artifacts"]["cover_spec"] = str(spec_path)
-            save_state(state)
-            print(f"   ✅ 封面规格: {spec_path}")
-            return str(spec_path)
-        else:
-            print(f"   ❌ 生成失败: {err[-300:]}")
-            return None
-    else:
-        print(f"   ⚠️ generate_cover_videos.py 不存在, 跳过")
-        return None
-
-
-# ── 轨道D: 并行渲染 ──────────────────────────────────────────────────────
 
 def render_highlight_batch(items, output_dir, workers=8):
-    """
-    并行渲染一批高光片段。
-    items: list of dicts with source/start/end/clip_id
-    """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    results = []
-    errors = []
+    unique = {}
+    for item in items:
+        clip_id = str(item["clip_id"])
+        if Path(clip_id).name != clip_id or clip_id in ("", ".", ".."):
+            raise ValueError("clip_id必须是安全文件名")
+        if clip_id in unique and unique[clip_id] != item:
+            raise ValueError(f"同一clip_id对应不同高光: {clip_id}")
+        unique[clip_id] = item
 
     def render_one(item):
-        src = Path(item["source"])
         dst = output_dir / f"{item['clip_id']}.mp4"
+        duration = float(item["end"]) - float(item["start"])
+        if not 3 <= duration < 8:
+            raise ValueError("高光时长必须至少3秒且严格小于8秒")
         if dst.exists():
+            _, errors = validate_video(dst)
+            if errors:
+                raise ValueError(f"已有高光未通过验收，禁止覆盖: {dst}: {errors}")
             return {"clip_id": item["clip_id"], "path": str(dst), "status": "cached"}
-
-        duration = item["end"] - item["start"]
         rc, _, err = run_quiet([
-            ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", str(item["start"]), "-i", str(src),
-            "-t", str(duration),
-            "-map", "0:v:0", "-map", "0:a:0",
-            "-vf", "fps=30,scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,format=yuv420p",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-            "-movflags", "+faststart",
-            str(dst)
-        ], timeout=60)
-        if rc == 0:
-            return {"clip_id": item["clip_id"], "path": str(dst), "status": "rendered"}
-        else:
-            return {"clip_id": item["clip_id"], "error": err[-200:], "status": "failed"}
+            ffmpeg(), "-n", "-hide_banner", "-loglevel", "error", "-ss", str(item["start"]),
+            "-i", str(item["source"]), "-t", str(duration), "-map", "0:v:0", "-map", "0:a:0",
+            "-vf", "fps=30,scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-c:a", "aac",
+            "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart", str(dst),
+        ])
+        _, errors = validate_video(dst) if not rc else (None, [err[-200:]])
+        if errors:
+            raise ValueError(str(errors))
+        return {"clip_id": item["clip_id"], "path": str(dst), "status": "rendered"}
+    return parallel_items(list(unique.values()), render_one, workers)
 
-    total = len(items)
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(render_one, item): item for item in items}
-        for i, future in enumerate(as_completed(futures), 1):
+
+def parallel_items(items, callback, workers):
+    results, errors = [], []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(callback, item): item for item in items}
+        for future in as_completed(futures):
             try:
-                r = future.result()
-                if r["status"] == "failed":
-                    errors.append(r)
-                else:
-                    results.append(r)
+                results.append(future.result())
             except Exception as e:
-                errors.append({"clip_id": futures[future].get("clip_id", "?"), "error": str(e)})
-            if i % 50 == 0 or i == total:
-                print(f"   [{i}/{total}] 渲染中... ({len(results)} 完成, {len(errors)} 失败)")
-
+                errors.append({"item": futures[future], "error": str(e)})
     return results, errors
 
 
-# ── 轨道E: 审计与交付 ────────────────────────────────────────────────────
+def standard_name(state, index, style):
+    p = state["project"]
+    label = "10秒封面素材" if style == "cover" else STYLE_NAMES[style]
+    name = f"{p['drama_name']}-{p['date']}-{label}-{p['abbr']}-{index:03d}.mp4"
+    if Path(name).name != name or "/" in name or "\\" in name or not NAME_PATTERN.fullmatch(name):
+        raise ValueError("剧名、日期或缩写不能构成安全的标准交付文件名")
+    return name
 
-def audit_clips(render_dir, expected_count=200):
-    """审计渲染目录中的所有视频。"""
-    render_dir = Path(render_dir)
-    clips = sorted(render_dir.glob("*.mp4"))
 
-    issues = []
+def load_ranked_slots(state):
+    value = state["artifacts"].get("ranked_slots")
+    data = value if isinstance(value, (list, dict)) else read_json(artifact_path(state, value))
+    slots = data.get("slots", data.get("ranked_slots")) if isinstance(data, dict) else data
+    if not isinstance(slots, list) or len(slots) != 200:
+        raise ValueError("ranked_slots必须明确列出200个槽位，不能把不同高光数当槽位数")
+    masters = data.get("masters", {}) if isinstance(data, dict) else {}
+    normalized = []
+    for slot in slots:
+        index = int(slot.get("global_index", slot.get("slot_id", slot.get("rank", slot.get("index", 0)))))
+        style = slot.get("style", slot.get("type"))
+        if style not in STYLE_NAMES:
+            raise ValueError(f"槽位{index}缺少有效style(dynamic/pause/spinner)")
+        master = slot.get("master")
+        group = masters.get(str(master), {}) if isinstance(masters, dict) else {}
+        normalized.append({**group, **slot, "index": index, "style": style})
+    if sorted(s["index"] for s in normalized) != list(range(1, 201)):
+        raise ValueError("槽位序号必须完整且唯一地覆盖001..200")
+    counts = {style: sum(s["style"] == style for s in normalized) for style in STYLE_NAMES}
+    if counts != {"dynamic": 100, "pause": 50, "spinner": 50}:
+        raise ValueError(f"槽位类型分布错误: {counts}")
+    return sorted(normalized, key=lambda s: s["index"])
+
+
+def slot_inputs(state, slot):
+    artifacts = state["artifacts"]
+    value = slot.get("render_path") or slot.get("highlight_path") or slot.get("render")
+    if not value:
+        clip_id = slot.get("clip_id", slot.get("highlight_id", slot.get("master")))
+        if clip_id is None or Path(str(clip_id)).name != str(clip_id):
+            raise ValueError(f"槽位{slot['index']}缺少有效高光引用")
+        rendered = artifacts.get("highlights_rendered")
+        render_dir = artifact_path(state, rendered) if isinstance(rendered, str) else Path(state["project"]["edit_dir"]) / "render"
+        value = render_dir / f"{clip_id}.mp4"
+    highlight = require_in_edit(state, artifact_path(state, value))
+    style = slot["style"]
+    if style == "dynamic":
+        masters = artifacts.get("cta_masters", {})
+        tail_value = masters.get(str(slot.get("master"))) or artifacts.get("cta_master")
+        if not tail_value:
+            raise ValueError(f"槽位{slot['index']}缺少对应CTA母版")
+    else:
+        tail_value = artifacts.get("freeze_tails_by_slot", {}).get(str(slot["index"]))
+        if not tail_value:
+            raise ValueError(f"槽位{slot['index']}缺少{style}已验收定格尾；禁止用CTA代替")
+    tail = require_in_edit(state, artifact_path(state, tail_value))
+    h_info, errors = validate_video(highlight)
+    t_info, tail_errors = validate_video(tail, check_audio=style == "dynamic")
+    if errors or tail_errors:
+        raise ValueError(f"槽位{slot['index']}输入验收失败: {errors + tail_errors}")
+    if not 3 <= h_info["duration"] < 8:
+        raise ValueError(f"槽位{slot['index']}高光须至少3秒且严格小于8秒")
+    if h_info["duration"] + t_info["duration"] > 15.001:
+        raise ValueError(f"槽位{slot['index']}高光加片尾超过15秒，禁止截断口播")
+    if style == "dynamic":
+        metadata = tail_value if isinstance(tail_value, dict) else artifacts.get("cta_master_configs", {}).get(str(slot.get("master")))
+        metadata = metadata or (artifacts.get("cta_master_config") if str(tail_value) == str(artifacts.get("cta_master")) else None)
+        cta = state["cta"]
+        if not metadata or metadata.get("language") != cta["language"] or metadata.get("locale") != cta["locale"]:
+            raise ValueError(f"槽位{slot['index']}CTA母版缺少匹配的语言验收配置")
+        if metadata.get("sha256") != sha256_file(tail):
+            raise ValueError(f"槽位{slot['index']}CTA母版内容与验收配置哈希不一致")
+        if metadata.get("text") != cta["text"] or metadata.get("voice_sha256") != sha256_file(state["voiceover_path"]):
+            raise ValueError(f"槽位{slot['index']}CTA母版文案或口播与当前配置不一致")
+        if t_info["duration"] + 0.001 < max(5.0, 0.5 + probe_audio_duration(state["voiceover_path"])):
+            raise ValueError(f"槽位{slot['index']}CTA母版过短，会截断口播")
+        if not has_motion(tail):
+            raise ValueError(f"槽位{slot['index']}CTA母版没有真实动态背景")
+    if style != "dynamic":
+        gate = tail_value.get("gate") if isinstance(tail_value, dict) else None
+        gate = gate or artifacts.get("freeze_tail_gates_by_slot", {}).get(str(slot["index"]))
+        if not gate_current(gate, [tail]):
+            raise ValueError(f"槽位{slot['index']}缺少与文件SHA256绑定的定格尾验收gate")
+        if style == "spinner" and (gate.get("rotating") is not True or not has_motion(tail)):
+            raise ValueError(f"槽位{slot['index']}没有真正动态旋转的验收证据")
+    return highlight, tail
+
+
+def concat_final_clip(highlight_path, cta_path, output_path):
+    h_info, t_info = probe_video(highlight_path), probe_video(cta_path)
+    if not h_info or not t_info or not h_info["has_audio"]:
+        return False, "高光或片尾不可读，或原高光缺少音轨"
+    if h_info["duration"] + t_info["duration"] > 15.001:
+        return False, "高光与片尾合计超过15秒"
+    if Path(output_path).exists():
+        return False, "目标已存在，禁止自动覆盖"
+    filters = (
+        "[0:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,"
+        "setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v0];"
+        "[1:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,"
+        "setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v1];"
+        "[0:a]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a0];"
+    )
+    if t_info["has_audio"]:
+        filters += "[1:a]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a1];"
+    else:
+        filters += f"anullsrc=r=44100:cl=stereo,atrim=duration={t_info['duration']},asetpts=PTS-STARTPTS[a1];"
+    filters += "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+    rc, _, err = run_quiet([
+        ffmpeg(), "-n", "-hide_banner", "-loglevel", "error", "-i", str(highlight_path), "-i", str(cta_path),
+        "-filter_complex", filters, "-map", "[v]", "-map", "[a]", "-c:v", "libx264",
+        "-preset", "veryfast", "-crf", "22", "-c:a", "aac", "-ar", "44100", "-ac", "2",
+        "-b:a", "128k", "-movflags", "+faststart", str(output_path),
+    ])
+    return rc == 0, err[-200:] if rc else None
+
+
+def batch_concat_final(state, workers=4):
+    """严格按200个排名槽位拼接；预检查全部片尾后才允许开始渲染。"""
+    try:
+        require_voice(state)
+        slots = load_ranked_slots(state)
+        inputs = {s["index"]: slot_inputs(state, s) for s in slots}
+    except (ValueError, OSError, KeyError) as e:
+        state["tracks"]["D_render"] = TRACK_BLOCKED
+        state.setdefault("blockers", {})["D_render"] = str(e)
+        return [], [{"error": str(e)}]
+    final_dir = Path(state["project"]["edit_dir"]) / "render" / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+
+    def concat_one(slot):
+        index = slot["index"]
+        highlight, tail = inputs[index]
+        out = final_dir / standard_name(state, index, slot["style"])
+        key = hashlib.sha256((sha256_file(highlight) + sha256_file(tail)).encode()).hexdigest()
+        old = state.setdefault("concat_cache", {}).get(str(index), {})
+        if out.exists():
+            if old.get("input_key") != key or not gate_current(old.get("gate"), [out]):
+                raise ValueError(f"已有成片缺少匹配缓存门禁，禁止覆盖: {out}")
+            status = "cached"
+        else:
+            ok, err = concat_final_clip(highlight, tail, out)
+            if not ok:
+                raise ValueError(err)
+            status = "concat"
+        _, errors = validate_video(out)
+        if errors:
+            raise ValueError(f"成片验收失败: {out.name}: {errors}")
+        return {"slot_id": index, "style": slot["style"], "output": str(out), "status": status,
+                "input_key": key, "gate": gate_record([out], "concat")}
+    results, errors = parallel_items(slots, concat_one, workers)
+    for result in results:
+        state.setdefault("concat_cache", {})[str(result["slot_id"])] = result
+    if len(results) == 200 and not errors:
+        audit = audit_clips(final_dir, 200, project=state["project"])
+        if audit["issues"]:
+            errors.append({"error": audit["issues"]})
+        else:
+            state["artifacts"]["final_200"] = str(final_dir)
+            state.setdefault("gates", {})["D_render"] = gate_record([r["output"] for r in results], "highlight_200")
+            state["gates"]["D_render"]["cta_signature"] = cta_signature(state)
+    state["tracks"]["D_render"] = TRACK_DONE if len(results) == 200 and not errors else TRACK_BLOCKED
+    return results, errors
+
+
+def audit_paths(paths, expected_count=210, check_audio=True, project=None):
+    paths = [Path(p) for p in paths]
+    issues, samples, durations = [], [], []
+    if expected_count not in (200, 210):
+        issues.append("仅支持200阶段审计或210完整交付审计")
+    if len(paths) != expected_count:
+        issues.append(f"数量不匹配: 期望{expected_count}, 实际{len(paths)}")
+    indices, distribution = [], {"dynamic": 0, "pause": 0, "spinner": 0, "cover": 0}
+    name_groups = set()
     passed = 0
-    sample_results = []
-
-    # 数量检查
-    if len(clips) != expected_count:
-        issues.append(f"数量不匹配: 期望{expected_count}, 实际{len(clips)}")
-
-    # 抽样检查 (前8条 + 均匀分布8条 = 16条)
-    sample_indices = list(range(min(8, len(clips))))
-    step = max(1, len(clips) // 8)
-    sample_indices += list(range(step, len(clips), step))[:8]
-    sample_indices = sorted(set(sample_indices))[:16]
-
-    for idx in sample_indices:
-        if idx >= len(clips):
-            break
-        clip = clips[idx]
-        info = probe_video(clip)
-        if not info:
-            issues.append(f"#{idx+1} {clip.name}: 无法解码")
-            continue
-
+    for path in paths:
         item_issues = []
-        if (info["width"], info["height"]) != (720, 1280):
-            item_issues.append(f"尺寸 {info['width']}x{info['height']}")
-        if abs(info["fps"] - 30) > 1:
-            item_issues.append(f"帧率 {info['fps']}")
-        if info["duration"] > 15.5:
-            item_issues.append(f"超时 {info['duration']:.1f}s")
-
+        match = NAME_PATTERN.fullmatch(path.name)
+        cover = False
+        if not match:
+            item_issues.append("命名不符合交付标准")
+        else:
+            title, date, label, abbr, number = match.groups()
+            index = int(number)
+            indices.append(index)
+            name_groups.add((title, date, abbr))
+            cover = label == "10秒封面素材"
+            style = "cover" if cover else next(k for k, v in STYLE_NAMES.items() if v == label)
+            distribution[style] += 1
+            if (cover and not 201 <= index <= 210) or (not cover and not 1 <= index <= 200):
+                item_issues.append("序号与类型不匹配")
+            if project and (title, date, abbr) != (project["drama_name"], project["date"], project["abbr"]):
+                item_issues.append("剧名、日期或人名缩写不匹配")
+        try:
+            info, errors = validate_video(path, check_audio=check_audio, cover=cover)
+            item_issues.extend(errors)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            info = None
+            item_issues.append(f"验收异常: {e}")
+        if info:
+            durations.append(info["duration"])
         if item_issues:
-            issues.append(f"#{idx+1} {clip.name}: " + ", ".join(item_issues))
+            issues.append(f"{path.name}: {'; '.join(item_issues)}")
         else:
             passed += 1
-            sample_results.append({"index": idx+1, "file": clip.name, "info": info})
+        samples.append({"file": path.name, "info": info, "issues": item_issues})
+    if sorted(indices) != list(range(1, expected_count + 1)):
+        issues.append(f"序号不完整或重复，应为001..{expected_count}")
+    expected_distribution = {"dynamic": 100, "pause": 50, "spinner": 50, "cover": 10 if expected_count == 210 else 0}
+    if distribution != expected_distribution:
+        issues.append(f"类型分布不符: {distribution}")
+    if len(name_groups) != 1:
+        issues.append("交付混入不同剧名、日期或人名缩写")
+    return {"total": len(paths), "expected": expected_count, "checked": len(paths), "sampled": len(paths),
+            "passed": passed, "issues": issues, "warnings": [], "samples": samples,
+            "distribution": distribution, "complete_delivery": expected_count == 210 and not issues and check_audio,
+            "duration_stats": {"min": min(durations, default=0), "max": max(durations, default=0),
+                               "avg": sum(durations) / len(durations) if durations else 0}}
 
-    return {
-        "total": len(clips),
-        "expected": expected_count,
-        "sampled": len(sample_indices),
-        "passed": passed,
-        "issues": issues,
-        "samples": sample_results,
-    }
+
+def audit_clips(render_dir, expected_count=210, check_audio=True, project=None):
+    return audit_paths(sorted(Path(render_dir).glob("*.mp4")), expected_count, check_audio, project)
 
 
-def deliver_clips(source_dir, export_dir, dry_run=False):
-    """将渲染完成的视频复制到导出目录并 SHA-256 核验。"""
-    source_dir = Path(source_dir)
-    export_dir = Path(export_dir)
-    export_dir.mkdir(parents=True, exist_ok=True)
+def completed_covers(state):
+    spec_value = state["artifacts"].get("cover_spec")
+    if not spec_value:
+        raise ValueError("缺少cover_spec以及10条真实完成封面")
+    spec = read_json(artifact_path(state, spec_value))
+    cta = ensure_cta(state)
+    spec_cta = spec.get("cta", {})
+    if spec_cta.get("language") != cta["language"] or spec_cta.get("locale") != cta["locale"]:
+        raise ValueError("封面spec缺少匹配的本地化CTA语言配置")
+    declared = spec.get("voiceover_language")
+    if not declared:
+        raise ValueError("封面spec缺少明确的voiceover_language，不能验收旧英语口播")
+    from cta_localization import validate_voiceover
+    validate_voiceover(cta, state.get("voiceover_path"), declared)
+    if spec.get("status") != "complete" or spec_cta.get("text") != cta["text"] or spec_cta.get("lines") != cta["lines"]:
+        raise ValueError("封面尚未完成或CTA文案与项目配置不一致")
+    voice_hash = sha256_file(state["voiceover_path"])
+    records = spec.get("cover_videos", [])
+    if len(records) != 10 or sorted(int(r.get("global_index", 0)) for r in records) != list(range(201, 211)):
+        raise ValueError("封面spec必须完整且唯一列出201..210")
+    paths = []
+    for record in sorted(records, key=lambda r: int(r["global_index"])):
+        path = require_in_edit(state, artifact_path(state, record.get("final_output")))
+        if not path.is_file():
+            raise ValueError(f"封面尚未真实完成: {record['global_index']}")
+        if path.name != standard_name(state, int(record["global_index"]), "cover"):
+            raise ValueError(f"封面命名不合规: {path.name}")
+        if (record.get("status") != "complete" or record.get("cta_language") != cta["language"]
+                or record.get("voiceover_language") != cta["language"]
+                or record.get("voiceover_sha256") != voice_hash
+                or record.get("final_sha256") != sha256_file(path)):
+            raise ValueError(f"封面{record['global_index']}缺少与当前同语种口播及成片绑定的验收记录")
+        paths.append(path)
+    return paths
 
-    clips = sorted(source_dir.glob("*.mp4"))
-    if not clips:
-        print("❌ 源目录无MP4文件")
-        return []
 
-    if dry_run:
-        print(f"   [DRY RUN] 将复制 {len(clips)} 条到 {export_dir}")
-        return [str(c) for c in clips]
+def final_highlights(state):
+    value = state["artifacts"].get("final_200")
+    if not value:
+        raise ValueError("缺少已完成final_200；render-batch不能替代成片")
+    values = value if isinstance(value, list) else sorted(artifact_path(state, value).glob("*.mp4"))
+    return [require_in_edit(state, artifact_path(state, item)) for item in values]
 
+
+def preflight_copy(paths, target):
+    target = Path(target)
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"目标不是目录: {target}")
+    names = {p.name for p in paths}
+    if len(names) != len(paths):
+        raise ValueError("交付文件名重复")
+    hashes = {p.name: sha256_file(p) for p in paths}
+    if target.exists():
+        for existing in target.iterdir():
+            if not existing.is_file() or existing.name not in names:
+                raise ValueError(f"目标含额外文件或子目录，停止交付: {existing}")
+            if sha256_file(existing) != hashes[existing.name]:
+                raise ValueError(f"目标已有不同内容，禁止覆盖: {existing}")
+    return hashes
+
+
+def copy_verified(paths, target, hashes):
+    """以独占创建防止检查后覆盖；同名同哈希才复用。"""
+    target = Path(target)
+    target.mkdir(parents=True, exist_ok=True)
     delivered = []
-    mismatches = []
-    for i, clip in enumerate(clips, 1):
-        dst = export_dir / clip.name
-        src_hash = sha256_file(clip)
-
+    for src in paths:
+        dst = target / src.name
         if dst.exists():
-            dst_hash = sha256_file(dst)
-            if src_hash == dst_hash:
-                delivered.append(str(dst))
-                continue
-            else:
-                print(f"   ⚠️ 哈希不匹配, 覆盖: {clip.name}")
-
-        shutil.copy2(clip, dst)
-        dst_hash = sha256_file(dst)
-        if src_hash != dst_hash:
-            mismatches.append(clip.name)
+            if not dst.is_file() or sha256_file(dst) != hashes[src.name]:
+                raise ValueError(f"目标内容已变化，停止交付: {dst}")
         else:
-            delivered.append(str(dst))
-
-        if i % 50 == 0:
-            print(f"   [{i}/{len(clips)}] 复制中...")
-
-    print(f"\n   ✅ 交付完成: {len(delivered)} 条")
-    if mismatches:
-        print(f"   ❌ 哈希不匹配: {len(mismatches)} 条")
+            with open(src, "rb") as inp, open(dst, "xb") as out:
+                shutil.copyfileobj(inp, out)
+        if sha256_file(src) != hashes[src.name] or sha256_file(dst) != hashes[src.name]:
+            raise ValueError(f"SHA256核验失败: {dst}")
+        delivered.append(str(dst))
+    if {p.name for p in target.iterdir()} != set(hashes):
+        raise ValueError("交付目录在复制期间出现额外文件")
     return delivered
 
 
-# ── CLI ──────────────────────────────────────────────────────────────────
+def deliver_clips(source_dir, export_dir, dry_run=False):
+    """兼容旧入口，但始终要求210条完整审计，禁止绕过完整交付门禁。"""
+    paths = sorted(Path(source_dir).glob("*.mp4"))
+    audit = audit_paths(paths)
+    if audit["issues"]:
+        raise ValueError(f"完整交付阻断: {audit['issues']}")
+    hashes = preflight_copy(paths, export_dir)
+    return [str(Path(export_dir) / p.name) for p in paths] if dry_run else copy_verified(paths, export_dir, hashes)
+
+
+def finalize_delivery(state, export_dir=None, dry_run=False):
+    """先只读验证全部210条，再在edit汇集、复制单一导出目录并核验哈希。"""
+    if dry_run:
+        state = copy.deepcopy(state)
+    try:
+        require_voice(state)
+        highlights, covers = final_highlights(state), completed_covers(state)
+        if (not gate_current(state.get("gates", {}).get("D_render"), highlights)
+                or state["gates"]["D_render"].get("cta_signature") != cta_signature(state)):
+            raise ValueError("final_200缺少与200条SHA256及当前CTA语言/文案/口播绑定的D_render gate，请先完成concat-final门禁")
+        audit = audit_paths(highlights + covers, 210, project=state["project"])
+        if audit["issues"]:
+            raise ValueError(f"210条交付门禁失败: {audit['issues']}")
+        slots = load_ranked_slots(state)
+        expected_names = {standard_name(state, s["index"], s["style"]) for s in slots}
+        if {p.name for p in highlights} != expected_names:
+            raise ValueError("final_200与ranked_slots的槽位类型或命名不一致")
+        paths = highlights + covers
+        assembled = Path(state["project"]["edit_dir"]) / "final_210"
+        target = Path(export_dir or state["project"]["export_dir"])
+        hashes = preflight_copy(paths, assembled)
+        preflight_copy(paths, target)
+        if dry_run:
+            return {"dry_run": True, "count": 210, "assembled_dir": str(assembled),
+                    "export_dir": str(target), "audit": audit, "sha256": hashes}
+        copy_verified(paths, assembled, hashes)
+        delivered = copy_verified([assembled / p.name for p in paths], target, hashes)
+        state["artifacts"].update({"final_210": str(assembled), "cover_videos": [str(p) for p in covers]})
+        state.setdefault("gates", {}).update({
+            "D_render": gate_record(highlights, "highlight_200"),
+            "C_covers": gate_record(covers, "cover_10"),
+            "E_deliver": gate_record(delivered, "delivery_210"),
+        })
+        state["gates"]["D_render"]["cta_signature"] = cta_signature(state)
+        state["gates"]["C_covers"]["cta_signature"] = cta_signature(state)
+        for track in ("C_covers", "D_render", "E_deliver"):
+            state["tracks"][track] = TRACK_DONE
+            state.setdefault("blockers", {}).pop(track, None)
+        state["delivery"] = {"export_dir": str(target), "count": 210, "sha256": hashes}
+        save_state(state)
+        return {"dry_run": False, "count": 210, "delivered": delivered, "audit": audit}
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
+        if not dry_run:
+            reconcile_tracks(state)
+            state["tracks"]["E_deliver"] = TRACK_BLOCKED
+            state.setdefault("blockers", {})["E_deliver"] = str(e)
+            save_state(state)
+        raise
+
+
+def reconcile_tracks(state):
+    """状态展示不写盘；没有与真实文件绑定的门禁永不显示done。"""
+    for track, getter in (("C_covers", completed_covers), ("D_render", final_highlights)):
+        try:
+            paths = getter(state)
+            expected = 10 if track == "C_covers" else 200
+            gate = state.get("gates", {}).get(track)
+            if (len(paths) != expected or not gate_current(gate, paths)
+                    or gate.get("cta_signature") != cta_signature(state)):
+                raise ValueError("缺少与当前CTA及全部文件绑定的逐条验收门禁，需运行concat-final/finalize")
+            state["tracks"][track] = TRACK_DONE
+        except (ValueError, OSError, KeyError) as e:
+            state["tracks"][track] = TRACK_BLOCKED
+            state.setdefault("blockers", {})[track] = str(e)
+    gate = state.get("gates", {}).get("E_deliver", {})
+    export = Path(state.get("delivery", {}).get("export_dir", state["project"]["export_dir"]))
+    paths = sorted(export.glob("*.mp4"))
+    if len(paths) != 210 or not gate_current(gate, paths) or any(
+            state["tracks"][t] != TRACK_DONE for t in ("C_covers", "D_render")):
+        state["tracks"]["E_deliver"] = TRACK_BLOCKED
+        state.setdefault("blockers", {})["E_deliver"] = "尚未完成210条全量验收及SHA256交付"
+    return state
+
+
+def print_status(edit_dir):
+    state = reconcile_tracks(load_state(edit_dir))
+    print(f"管道 v2.5: {state['project']['drama_name']}")
+    for track, label in TRACKS.items():
+        status = state["tracks"].get(track, TRACK_PENDING)
+        print(f"{track} {label}: {status}")
+        if state.get("blockers", {}).get(track):
+            print(f"  阻断: {state['blockers'][track]}")
+    print(f"CTA: {json.dumps(state.get('cta', {}), ensure_ascii=False)}")
+
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(
-        description="短剧广告并发管道编排器 v2.2",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-示例:
-  # 初始化项目
-  python pipeline_orchestrator.py init --source "C:/drama" --output "C:/export" --date 2026.12.01
-
-  # 查看状态
-  python pipeline_orchestrator.py status --edit "C:/drama/edit"
-
-  # 启动后台任务 (轨道B+C)
-  python pipeline_orchestrator.py launch-background --edit "C:/drama/edit"
-
-  # 并行渲染 (轨道D)
-  python pipeline_orchestrator.py render-batch --edit "C:/drama/edit" \\
-      --clips highlights.json --batch-size 50 --workers 8
-
-  # 审计
-  python pipeline_orchestrator.py audit --render-dir "C:/drama/edit/render" --count 200
-
-  # 交付
-  python pipeline_orchestrator.py deliver --render-dir "C:/drama/edit/render" \\
-      --export "C:/export/drama-导出"
-        """
-    )
-    sub = parser.add_subparsers(dest="command")
-
-    # init
-    p_init = sub.add_parser("init", help="初始化管道配置")
-    p_init.add_argument("--source", required=True, help="源素材文件夹路径")
-    p_init.add_argument("--output", required=True, help="导出父目录")
-    p_init.add_argument("--date", required=True, help="交付日期 YYYY.MM.DD")
-    p_init.add_argument("--abbr", default="SYY", help="人名缩写")
-    p_init.add_argument("--voiceover", help="CTA口播音轨路径")
-    p_init.add_argument("--workers", type=int, default=8, help="并行worker数")
-
-    # status
-    p_status = sub.add_parser("status", help="查看管道状态")
-    p_status.add_argument("--edit", required=True, help="edit目录路径")
-
-    # launch-background
-    p_bg = sub.add_parser("launch-background", help="启动并行后台任务(轨道B+C)")
-    p_bg.add_argument("--edit", required=True, help="edit目录路径")
-
-    # render-batch
-    p_render = sub.add_parser("render-batch", help="并行渲染高光批次(轨道D)")
-    p_render.add_argument("--edit", required=True, help="edit目录路径")
-    p_render.add_argument("--clips", required=True, help="高光JSON路径")
-    p_render.add_argument("--batch-size", type=int, default=50, help="每批数量")
-    p_render.add_argument("--workers", type=int, default=8, help="并行worker数")
-
-    # audit
-    p_audit = sub.add_parser("audit", help="审计渲染结果(轨道E)")
-    p_audit.add_argument("--render-dir", required=True, help="渲染输出目录")
-    p_audit.add_argument("--count", type=int, default=200, help="期望数量")
-
-    # deliver
-    p_deliver = sub.add_parser("deliver", help="复制到导出目录+SHA-256核验(轨道E)")
-    p_deliver.add_argument("--render-dir", required=True, help="渲染输出目录")
-    p_deliver.add_argument("--export", required=True, help="导出目标目录")
-    p_deliver.add_argument("--dry-run", action="store_true", help="仅预览不执行")
-
+    parser = argparse.ArgumentParser(description="短剧广告五轨并发编排器 v2.5")
+    sub = parser.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init", help="初始化，不覆盖已有状态")
+    init.add_argument("--source", required=True)
+    init.add_argument("--output", required=True)
+    init.add_argument("--date", required=True)
+    init.add_argument("--abbr", default="SYY")
+    init.add_argument("--voiceover")
+    init.add_argument("--language", help="素材语言或locale，未知/冲突时阻断")
+    init.add_argument("--voiceover-language", help="口播明确声明的语言或locale")
+    init.add_argument("--workers", type=int, default=8)
+    for command in ("status", "launch-background", "concat-final", "render-batch", "finalize", "assemble"):
+        p = sub.add_parser(command)
+        p.add_argument("--edit", required=True)
+        if command in ("concat-final", "render-batch"):
+            p.add_argument("--workers", type=int, default=8)
+        if command == "render-batch":
+            p.add_argument("--clips", required=True)
+            p.add_argument("--batch-size", type=int, default=50)
+            p.add_argument("--json", action="store_true")
+            p.add_argument("--checkpoint")
+        if command in ("finalize", "assemble"):
+            p.add_argument("--export")
+            p.add_argument("--dry-run", action="store_true")
+    audit = sub.add_parser("audit", help="默认210条完整审计，200仅阶段审计")
+    audit.add_argument("--render-dir", required=True)
+    audit.add_argument("--count", type=int, choices=(200, 210), default=210)
+    audit.add_argument("--no-audio", action="store_true", help="仅诊断，不能算完整交付")
+    deliver = sub.add_parser("deliver", help="仅接受通过完整210条门禁的目录")
+    deliver.add_argument("--render-dir", required=True)
+    deliver.add_argument("--export", required=True)
+    deliver.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-
-    if args.command == "init":
-        init_config(args.source, args.output, args.date, args.abbr,
-                    args.voiceover, args.workers)
-
-    elif args.command == "status":
-        print_status(args.edit)
-
-    elif args.command == "launch-background":
-        state = load_state(args.edit)
-
-        # 轨道B: CTA母版预生成
-        state["tracks"]["B_masters"] = TRACK_RUNNING
-        save_state(state)
-        print("🔄 轨道B: 片尾母版预生成...")
-        try:
-            launch_cta_master(state)
-            launch_pause_templates(state)
-            state["tracks"]["B_masters"] = TRACK_DONE
+    try:
+        if args.command == "init":
+            init_config(args.source, args.output, args.date, args.abbr, args.voiceover,
+                        args.workers, args.language, args.voiceover_language)
+        elif args.command == "status":
+            print_status(args.edit)
+        elif args.command == "launch-background":
+            state = load_state(args.edit)
+            failures = {}
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = {pool.submit(launch_cta_master, state): "B_masters",
+                           pool.submit(launch_pause_templates, state): "B_templates",
+                           pool.submit(launch_cover_spec, state): "C_covers"}
+                for future in as_completed(futures):
+                    track = futures[future]
+                    try:
+                        state["artifacts"].update(future.result())
+                    except Exception as e:
+                        failures[track] = str(e)
+            if "B_masters" not in failures and state["artifacts"].get("cta_master"):
+                state["tracks"]["B_masters"] = TRACK_DONE
+                state.setdefault("blockers", {}).pop("B_masters", None)
+            else:
+                state["tracks"]["B_masters"] = TRACK_BLOCKED
+                state.setdefault("blockers", {})["B_masters"] = failures.get("B_masters", "CTA母版未完成")
+            reconcile_tracks(state)
             save_state(state)
-            print("✅ 轨道B: 片尾母版完成")
-        except Exception as e:
-            state["tracks"]["B_masters"] = TRACK_FAILED
+            print(json.dumps({"failures": failures, "tracks": state["tracks"]}, ensure_ascii=False, indent=2))
+        elif args.command == "render-batch":
+            state = load_state(args.edit)
+            data = read_json(args.clips)
+            items = data.get("highlights", data.get("slots", [])) if isinstance(data, dict) else data
+            state["tracks"]["D_render"] = TRACK_RUNNING
+            state.setdefault("gates", {}).pop("D_render", None)
             save_state(state)
-            print(f"❌ 轨道B失败: {e}")
-
-        # 轨道C: AI封面视频规格
-        state["tracks"]["C_covers"] = TRACK_RUNNING
-        save_state(state)
-        print("\n🔄 轨道C: AI封面视频规格生成...")
-        try:
-            launch_cover_spec(state)
-            state["tracks"]["C_covers"] = TRACK_PENDING  # 需要AI对话中完成ImageGen
+            results, errors = render_highlight_batch(items, Path(args.edit) / "render", args.workers)
+            if args.checkpoint:
+                with open(args.checkpoint, "w", encoding="utf-8") as f:
+                    json.dump({"completed": [r["clip_id"] for r in results], "timestamp": time.time()}, f)
+            state["artifacts"]["highlights_rendered"] = str(Path(args.edit) / "render")
+            state["tracks"]["D_render"] = TRACK_BLOCKED if errors else TRACK_RUNNING
+            state.setdefault("blockers", {})["D_render"] = "高光仅为中间产物，须完成200槽位拼接及门禁"
             save_state(state)
-            print("✅ 轨道C: 封面规格就绪, 等待对话中ImageGen+video-fx执行")
-        except Exception as e:
-            state["tracks"]["C_covers"] = TRACK_FAILED
+            print(json.dumps({"status": "highlights_ready" if not errors else "partial",
+                              "completed": len(results), "errors": errors}, ensure_ascii=False, indent=2))
+            if errors:
+                return 1
+        elif args.command == "concat-final":
+            state = load_state(args.edit)
+            results, errors = batch_concat_final(state, args.workers)
             save_state(state)
-            print(f"❌ 轨道C失败: {e}")
-
-    elif args.command == "render-batch":
-        state = load_state(args.edit)
-        clips_path = Path(args.clips)
-        if not clips_path.exists():
-            print(f"❌ 高光文件不存在: {clips_path}")
-            sys.exit(1)
-
-        with open(clips_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        items = data.get("highlights", data) if isinstance(data, dict) else data
-        if not isinstance(items, list):
-            items = data.get("slots", []) if isinstance(data, dict) else []
-
-        out_dir = Path(args.edit) / "render_batch"
-        state["tracks"]["D_render"] = TRACK_RUNNING
-        save_state(state)
-
-        print(f"🔄 轨道D: 并行渲染 {len(items)} 条 (batch={args.batch_size}, workers={args.workers})")
-        t0 = time.time()
-        results, errors = render_highlight_batch(items, out_dir, args.workers)
-        elapsed = time.time() - t0
-
-        print(f"\n✅ 渲染完成: {len(results)} 条成功, {len(errors)} 条失败, 耗时 {elapsed:.0f}s")
-        if errors:
-            for e in errors[:5]:
-                print(f"   ❌ {e['clip_id']}: {e.get('error', 'unknown')}")
-
-        state["artifacts"]["highlights_rendered"] = str(out_dir)
-        state["tracks"]["D_render"] = TRACK_DONE if not errors else TRACK_FAILED
-        save_state(state)
-
-    elif args.command == "audit":
-        result = audit_clips(args.render_dir, args.count)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        if result["issues"]:
-            sys.exit(1)
-
-    elif args.command == "deliver":
-        delivered = deliver_clips(args.render_dir, args.export, args.dry_run)
-        print(f"交付清单: {len(delivered)} 条")
-
-    else:
-        parser.print_help()
+            print(json.dumps({"completed": len(results), "errors": errors}, ensure_ascii=False, indent=2))
+            if errors:
+                return 1
+        elif args.command in ("finalize", "assemble"):
+            state = load_state(args.edit)
+            print(json.dumps(finalize_delivery(state, args.export, args.dry_run), ensure_ascii=False, indent=2))
+        elif args.command == "audit":
+            result = audit_clips(args.render_dir, args.count, not args.no_audio)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            if result["issues"]:
+                return 1
+        elif args.command == "deliver":
+            delivered = deliver_clips(args.render_dir, args.export, args.dry_run)
+            print(f"{'预览' if args.dry_run else '交付'}清单: {len(delivered)}条")
+        return 0
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
+        print(f"阻断: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
