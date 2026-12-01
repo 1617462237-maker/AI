@@ -1,6 +1,7 @@
 """v2.5 no-media regression. Never invokes generation or a real media subprocess."""
 import copy
 import importlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -347,6 +348,140 @@ class ProjectIsolationTests(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("阻断", rejected.stderr)
         self.assertFalse(self.export.exists())
+
+
+class AutoHighlightPlanTests(unittest.TestCase):
+    """十五条占位源片和词时间戳；不探测、解码或渲染媒体。"""
+
+    def setUp(self):
+        self.pipeline = importlib.import_module("pipeline_orchestrator")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        source = root / "本剧"
+        source.mkdir()
+        edit = source / "edit"
+        (edit / "transcripts_verified").mkdir(parents=True)
+        export = root / "export"
+        self.state = {"project": {"project_id": self.pipeline.project_identity(source),
+                      "drama_name": source.name, "source_dir": str(source), "edit_dir": str(edit),
+                      "output_dir": str(export), "export_dir": str(export / "本剧-导出")},
+                      "sources": [], "artifacts": {}, "tracks": {}}
+        for index in range(1, 16):
+            media = source / f"{index:03d}.mp4"
+            media.write_bytes(f"fixture-{index}".encode())
+            self.state["sources"].append({"name": media.name, "path": str(media),
+                  "sha256": self.pipeline.sha256_file(media), "duration": 100.0})
+            self.set_words(index, 14)
+
+    def set_words(self, source_index, count):
+        transcript = Path(self.state["project"]["edit_dir"]) / "transcripts_verified" / f"{source_index:03d}.json"
+        words = [{"word": "测试", "start": i * 4 + 0.1, "end": i * 4 + 3.2} for i in range(count)]
+        source_sha = self.state["sources"][source_index - 1]["sha256"]
+        transcript.write_text(json.dumps({"source_sha256": source_sha, "words": words}, ensure_ascii=False), encoding="utf-8")
+
+    def test_unbound_transcript_cannot_be_used_for_formal_auto_plan(self):
+        transcript = Path(self.state["project"]["edit_dir"]) / "transcripts_verified" / "001.json"
+        data = json.loads(transcript.read_text(encoding="utf-8"))
+        del data["source_sha256"]
+        transcript.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "缺少匹配的源片SHA256"):
+            self.pipeline.create_auto_highlight_plan(self.state)
+        self.assertFalse((transcript.parent.parent / "auto_highlight_plan.json").exists())
+        data["source_sha256"] = "0" * 64
+        transcript.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "缺少匹配的源片SHA256"):
+            self.pipeline.create_auto_highlight_plan(self.state)
+
+    def test_200_distinct_non_overlapping_and_review_disclaimer(self):
+        plan = self.pipeline.build_auto_highlight_plan(self.state)
+        self.assertEqual(plan["distinct_time_ranges"], 200)
+        self.assertEqual(len({s["clip_id"] for s in plan["slots"]}), 200)
+        self.assertIn("未人工核审", plan["content_review"])
+        by_source = {}
+        for item in plan["highlights"]:
+            by_source.setdefault(item["source"], []).append((item["start"], item["end"]))
+            self.assertGreaterEqual(item["start"], 0)
+            self.assertTrue(3 <= item["end"] - item["start"] < 8)
+        for ranges in by_source.values():
+            for (_, end), (start, _) in zip(sorted(ranges), sorted(ranges)[1:]):
+                self.assertLessEqual(end, start)
+
+    def test_100_distinct_reused_only_dynamic_plus_one_freeze(self):
+        for index in range(1, 16):
+            self.set_words(index, 7 if index <= 10 else 6)
+        plan = self.pipeline.build_auto_highlight_plan(self.state)
+        self.assertEqual(plan["distinct_time_ranges"], 100)
+        uses = {}
+        for slot in plan["slots"]:
+            uses.setdefault(slot["clip_id"], []).append(slot["style"])
+        self.assertEqual(len(uses), 100)
+        self.assertTrue(all(len(styles) == 2 and "dynamic" in styles and
+                            len(set(styles) & {"pause", "spinner"}) == 1 for styles in uses.values()))
+
+    def test_less_than_100_blocks_without_creating_plan(self):
+        for index in range(1, 16):
+            self.set_words(index, 6)
+        with self.assertRaisesRegex(ValueError, "不足100"):
+            self.pipeline.create_auto_highlight_plan(self.state)
+        self.assertFalse((Path(self.state["project"]["edit_dir"]) / "auto_highlight_plan.json").exists())
+
+    def test_identity_and_source_hash_block_before_writing(self):
+        foreign = copy.deepcopy(self.state)
+        foreign["project"]["project_id"] = "foreign"
+        with self.assertRaises(ValueError):
+            self.pipeline.create_auto_highlight_plan(foreign)
+        Path(self.state["sources"][1]["path"]).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "内容变化"):
+            self.pipeline.create_auto_highlight_plan(self.state)
+
+    def test_transcript_tampering_and_word_boundaries_block(self):
+        transcript = Path(self.state["project"]["edit_dir"]) / "transcripts_verified" / "001.json"
+        transcript.write_text(json.dumps({"source_sha256": self.state["sources"][0]["sha256"], "words": [{"word": "bad", "start": 2, "end": 1}]}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "词界不能证明对白完整"):
+            self.pipeline.create_auto_highlight_plan(self.state)
+        self.assertFalse((Path(self.state["project"]["edit_dir"]) / "auto_highlight_plan.json").exists())
+
+    def test_existing_plan_never_overwritten(self):
+        path = Path(self.state["project"]["edit_dir"]) / "auto_highlight_plan.json"
+        path.write_bytes(b"existing-plan")
+        with self.assertRaisesRegex(ValueError, "禁止自动覆盖"):
+            self.pipeline.create_auto_highlight_plan(self.state)
+        self.assertEqual(path.read_bytes(), b"existing-plan")
+
+    def test_plan_invalidated_before_worker_submission(self):
+        plan = self.pipeline.build_auto_highlight_plan(self.state)
+        plan["slots"][0]["clip_id"] = "auto_002"
+        with patch.object(self.pipeline, "parallel_items") as workers:
+            with self.assertRaisesRegex(ValueError, "映射不一致"):
+                self.pipeline.validate_auto_plan(self.state, plan)
+            workers.assert_not_called()
+        plan = self.pipeline.build_auto_highlight_plan(self.state)
+        self.set_words(1, 13)
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            self.pipeline.validate_auto_plan(self.state, plan)
+
+
+    def test_plan_written_only_to_own_edit_and_revalidated(self):
+        path, plan = self.pipeline.create_auto_highlight_plan(self.state)
+        self.assertEqual(path.parent, Path(self.state["project"]["edit_dir"]))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), plan)
+        self.assertEqual(len(self.pipeline.load_ranked_slots(self.state)), 200)
+        with self.assertRaisesRegex(ValueError, "禁止自动覆盖"):
+            self.pipeline.create_auto_highlight_plan(self.state)
+        plan["highlights"][0]["start"] += 0.01
+        path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "映射不一致"):
+            self.pipeline.load_ranked_slots(self.state)
+
+    def test_bad_clip_rejected_before_any_worker(self):
+        items = [{"source": self.state["sources"][0]["path"], "clip_id": "../escape", "start": 0, "end": 4}]
+        render = Path(self.state["project"]["edit_dir"]) / "render"
+        with patch.object(self.pipeline, "parallel_items") as workers:
+            with self.assertRaisesRegex(ValueError, "clip_id"):
+                self.pipeline.render_highlight_batch(items, render, state=self.state)
+            workers.assert_not_called()
+        self.assertFalse(render.exists())
 
 
 if __name__ == "__main__":

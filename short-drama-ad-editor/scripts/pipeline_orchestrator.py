@@ -467,6 +467,143 @@ def launch_cover_spec(state):
     return {"cover_spec": str(spec_path)}
 
 
+def _transcript_words(path, duration, expected_source_sha256):
+    data = read_json(path)
+    if not isinstance(data, dict) or data.get("source_sha256") != expected_source_sha256:
+        raise ValueError(f"逐词转写缺少匹配的源片SHA256，不能证明来源，禁止自动选点: {path}")
+    if isinstance(data, dict) and isinstance(data.get("words"), list):
+        words = data["words"]
+    elif isinstance(data, dict) and isinstance(data.get("segments"), list):
+        words = [word for segment in data["segments"] for word in segment.get("words", [])]
+    else:
+        raise ValueError(f"逐词转写缺少words: {path}")
+    words = [word for word in words if word.get("type", "word") == "word"]
+    if not words:
+        raise ValueError(f"逐词转写没有对白词，禁止以音效代替高光: {path}")
+    zero_duration = [word for word in words if isinstance(word, dict) and "start" in word and "end" in word
+                     and float(word["end"]) <= float(word["start"])]
+    if zero_duration:
+        raise ValueError(f"逐词转写含{len(zero_duration)}个零时长词，词界不能证明对白完整，禁止自动选点: {path}")
+    previous = 0.0
+    parsed = []
+    for word in words:
+        if not isinstance(word, dict) or not ("word" in word or "text" in word):
+            raise ValueError(f"转写不是逐词数据: {path}")
+        start, end = float(word["start"]), float(word["end"])
+        if not (math.isfinite(start) and math.isfinite(end) and previous <= start < end <= duration):
+            raise ValueError(f"转写词时间无序、重叠或超过源片: {path}")
+        if not str(word.get("word", word.get("text", ""))).strip():
+            raise ValueError(f"转写包含空词: {path}")
+        parsed.append((start, end))
+        previous = end
+    return parsed
+
+
+def build_auto_highlight_plan(state):
+    """仅证明词界及时间轴去重；ASR不能证明剧情、事件或审美合格。"""
+    project_id = validate_project_binding(state)
+    records = sorted(state["sources"], key=lambda r: r["name"])
+    if len(records) != 15 or len({Path(r["name"]).stem for r in records}) != 15:
+        raise ValueError("自动计划要求本剧顶层恰好15条不同源片")
+    edit = Path(state["project"]["edit_dir"]).resolve()
+    candidates = []
+    transcripts = {}
+    for record in records:
+        source = Path(record["path"]).resolve()
+        duration = float(record.get("duration", 0))
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError(f"源片缺少有效时长: {source}")
+        transcript = require_in_edit(state, edit / "transcripts_verified" / f"{source.stem}.json")
+        words = _transcript_words(transcript, duration, record["sha256"])
+        transcripts[source.name] = sha256_file(transcript)
+        # 每个起词选择最早满足3秒的完整末词，以结束时间优先做区间调度。
+        end_index = 0
+        for first, (word_start, _) in enumerate(words):
+            if word_start < 0.03 or (first and word_start - words[first - 1][1] < 0.03):
+                continue
+            start = round(word_start - 0.03, 6)
+            end_index = max(end_index, first)
+            while end_index < len(words) and (words[end_index][1] + 0.03 - start < 3 - 1e-9
+                    or (end_index + 1 < len(words) and words[end_index + 1][0] - words[end_index][1] < 0.03)):
+                end_index += 1
+            if end_index == len(words):
+                break
+            word_end = words[end_index][1]
+            if word_end + 0.03 > duration or word_end + 0.03 - start >= 8:
+                continue
+            end = round(word_end + 0.03, 6)
+            candidates.append((str(source), start, end, first, end_index))
+    # 最早结束的区间优先，保证在可用时间段中尽量多选不重叠候选。
+    candidates.sort(key=lambda c: (c[0], c[2], c[1]))
+    chosen_by_source, previous_end = {str(Path(r["path"]).resolve()): [] for r in records}, {}
+    for candidate in candidates:
+        source, start, end, _, _ = candidate
+        if start < previous_end.get(source, 0) - 1e-9:
+            continue
+        chosen_by_source[source].append(candidate)
+        previous_end[source] = end
+    chosen = []
+    for position in range(max(map(len, chosen_by_source.values()))):
+        for record in records:
+            source = str(Path(record["path"]).resolve())
+            if position < len(chosen_by_source[source]):
+                chosen.append(chosen_by_source[source][position])
+                if len(chosen) == 200:
+                    break
+        if len(chosen) == 200:
+            break
+    if len(chosen) < 100:
+        raise ValueError(f"本剧只有{len(chosen)}段词界完整且非重叠的不同候选，不足100，禁止微移凑数")
+    highlights = []
+    for number, (source, start, end, first, last) in enumerate(chosen, 1):
+        highlights.append({"clip_id": f"auto_{number:03d}", "source": source,
+                           "source_sha256": next(r["sha256"] for r in records if str(Path(r["path"]).resolve()) == source),
+                           "start": start, "end": end, "first_word": first, "last_word": last})
+    slots = []
+    for index in range(1, 201):
+        style = "dynamic" if index % 2 else ("pause" if index % 4 == 2 else "spinner")
+        # 先让每个槽位使用不同候选；不足时从动态槽位复用到单个暂停型槽位。
+        if index % 2:
+            highlight = highlights[(index - 1) // 2]
+        else:
+            unique_even = len(highlights) - 100
+            even_index = index // 2 - 1
+            highlight = (highlights[100 + even_index] if even_index < unique_even
+                         else highlights[even_index - unique_even])
+        slots.append({"index": index, "style": style, "clip_id": highlight["clip_id"]})
+    return {"project_id": project_id, "plan_type": "asr_word_boundary_provisional_v1",
+            "content_review": "未人工核审；ASR无法证明剧情高光、事件去重或看点合格",
+            "distinct_time_ranges": len(highlights), "source_sha256": {r["name"]: r["sha256"] for r in records},
+            "transcript_sha256": transcripts, "highlights": highlights, "slots": slots}
+
+
+def create_auto_highlight_plan(state):
+    plan = build_auto_highlight_plan(state)  # 全量检查完成后才允许写入。
+    edit = Path(state["project"]["edit_dir"]).resolve()
+    path = edit / "auto_highlight_plan.json"
+    artifacts = state["artifacts"]
+    if path.exists() or artifacts.get("ranked_slots") or artifacts.get("highlights_json"):
+        raise ValueError("本剧已有高光计划或排名，禁止自动覆盖")
+    with open(path, "x", encoding="utf-8") as handle:
+        json.dump(plan, handle, ensure_ascii=False, indent=2)
+    artifacts["highlights_json"] = str(path)
+    artifacts["ranked_slots"] = str(path)
+    save_state(state)
+    return path, plan
+
+
+def validate_auto_plan(state, data, plan_path=None):
+    auto_path = Path(state["project"]["edit_dir"]).resolve() / "auto_highlight_plan.json"
+    if (plan_path is not None and Path(plan_path).resolve() == auto_path
+            or state.get("artifacts", {}).get("ranked_slots") == str(auto_path)):
+        if data.get("plan_type") != "asr_word_boundary_provisional_v1":
+            raise ValueError("本剧自动计划标记缺失或被篡改")
+    if data.get("plan_type") == "asr_word_boundary_provisional_v1":
+        if data != build_auto_highlight_plan(state):
+            raise ValueError("自动高光计划与本剧转写、源SHA或槽位映射不一致")
+    return data
+
+
 def validate_highlight_items(state, items):
     """Check every planned clip against this drama's pinned top-level source manifest."""
     validate_project_binding(state)
@@ -483,6 +620,20 @@ def validate_highlight_items(state, items):
 def validate_parallel_batch(state, items, output_dir):
     """A single-drama render batch must be sealed before worker submission."""
     validate_highlight_items(state, items)
+    seen = {}
+    for item in items:
+        clip_id = str(item.get("clip_id", ""))
+        if not clip_id or clip_id in (".", "..") or Path(clip_id).name != clip_id or "\\" in clip_id or "/" in clip_id:
+            raise ValueError("clip_id必须是安全文件名")
+        start, end = float(item["start"]), float(item["end"])
+        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start and 3 <= end - start < 8):
+            raise ValueError("高光起止时间必须有效且时长至少3秒、严格小于8秒")
+        source = next(r for r in state["sources"] if Path(r["path"]).resolve() == Path(item["source"]).resolve())
+        if "duration" in source and end > float(source["duration"]):
+            raise ValueError("高光剪点超过源片时长")
+        if clip_id in seen and seen[clip_id] != item:
+            raise ValueError(f"同一clip_id对应不同高光: {clip_id}")
+        seen[clip_id] = item
     output_dir = Path(output_dir).resolve()
     if output_dir != Path(state["project"]["edit_dir"]).resolve() / "render":
         raise ValueError("高光输出不在本剧edit/render")
@@ -555,6 +706,7 @@ def load_ranked_slots(state):
     data = value if isinstance(value, (list, dict)) else read_json(require_in_edit(state, artifact_path(state, value)))
     if not isinstance(data, dict) or data.get("project_id") != state["project"]["project_id"]:
         raise ValueError("高光槽位计划缺少本剧身份或引用了另一部剧")
+    validate_auto_plan(state, data, artifact_path(state, value) if not isinstance(value, (list, dict)) else None)
     slots = data.get("slots", data.get("ranked_slots"))
     if not isinstance(slots, list) or len(slots) != 200:
         raise ValueError("ranked_slots必须明确列出200个槽位，不能把不同高光数当槽位数")
@@ -957,7 +1109,7 @@ def main():
     init.add_argument("--language", help="素材语言或locale，未知/冲突时阻断")
     init.add_argument("--voiceover-language", help="口播明确声明的语言或locale")
     init.add_argument("--workers", type=int, default=8)
-    for command in ("status", "launch-background", "concat-final", "render-batch", "finalize", "assemble"):
+    for command in ("status", "launch-background", "concat-final", "render-batch", "finalize", "assemble", "plan-auto"):
         p = sub.add_parser(command)
         p.add_argument("--edit", required=True)
         if command in ("concat-final", "render-batch"):
@@ -1018,6 +1170,12 @@ def main():
             reconcile_tracks(state)
             save_state(state)
             print(json.dumps({"failures": failures, "tracks": state["tracks"]}, ensure_ascii=False, indent=2))
+        elif args.command == "plan-auto":
+            state = load_state(args.edit)
+            path, plan = create_auto_highlight_plan(state)
+            print(json.dumps({"plan": str(path), "project_id": plan["project_id"],
+                              "distinct_time_ranges": plan["distinct_time_ranges"],
+                              "content_review": plan["content_review"]}, ensure_ascii=False, indent=2))
         elif args.command == "render-batch":
             state = load_state(args.edit)
             clip_plan = Path(args.clips).resolve()
@@ -1025,6 +1183,7 @@ def main():
             data = read_json(clip_plan)
             if not isinstance(data, dict) or data.get("project_id") != state["project"]["project_id"]:
                 raise ValueError("高光清单未绑定本剧身份")
+            validate_auto_plan(state, data, clip_plan)
             items = data.get("highlights", data.get("slots", []))
             validate_parallel_batch(state, items, Path(state["project"]["edit_dir"]) / "render")
             if args.checkpoint and not _inside(args.checkpoint, state["project"]["edit_dir"]):
