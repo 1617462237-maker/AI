@@ -142,7 +142,7 @@ COVER_STYLES = [
 
 
 def generate_spec(drama_name: str, output_dir: str, keywords: str = None,
-                  language: str = None) -> dict:
+                  language: str = None, project_id: str = None) -> dict:
     """仅生成规格；已有目录使用默认文件名，否则精确保留传入路径。"""
     drama_keywords = keywords or f"Key dramatic scene from {drama_name}"
     cta = build_cta_config(drama_name, explicit=language)
@@ -154,6 +154,7 @@ def generate_spec(drama_name: str, output_dir: str, keywords: str = None,
         "cta_language": cta["language"],
         "voiceover_language": None,
         "drama_name": drama_name,
+        "project_id": project_id,
         "drama_keywords": drama_keywords,
         "generated_at": datetime.now().isoformat(),
         "total_count": len(COVER_STYLES),
@@ -308,6 +309,16 @@ def apply_cta_to_video(spec_path: str, voiceover_path: str,
         cover["final_output"] = None
         cover["status"] = "pending"
     try:
+        if not spec.get("project_id"):
+            raise ValueError("封面规格缺少本剧身份，禁止跨剧复用")
+        if spec_path.name != "cover_video_spec.json" or spec_path.parent.name != "edit":
+            raise ValueError("封面规格必须位于本剧edit目录")
+        source_root = spec_path.parent.parent.resolve()
+        identity = hashlib.sha256(str(source_root).casefold().encode("utf-8")).hexdigest()
+        if spec.get("project_id") != identity or spec.get("drama_name") != source_root.name:
+            raise ValueError("封面身份与所属素材文件夹不一致")
+        if Path(output_dir).resolve() != (spec_path.parent / "cover_output").resolve():
+            raise ValueError("封面成片必须写入本剧edit/cover_output")
         if cta_detection_failure not in ("block", "skip_text"):
             raise ValueError("CTA检测失败策略必须是block或skip_text")
         if spec.get("version") != VERSION or not isinstance(spec.get("cta"), dict):
@@ -320,6 +331,9 @@ def apply_cta_to_video(spec_path: str, voiceover_path: str,
             raise ValueError("CTA文案缺失或未按0.5秒同步进入")
         missing = [c["global_index"] for c in covers
                    if not c.get("video_output") or not Path(c["video_output"]).is_file()]
+        if any(c.get("video_output") and source_root not in Path(c["video_output"]).resolve().parents
+               for c in covers):
+            raise ValueError("封面视频素材不属于本剧目录")
         if not voiceover_path or not voiceover_language:
             raise ValueError("同语种CTA口播及语种声明尚未就绪；blocked，等待用户素材，不自动TTS")
         if missing:
@@ -469,6 +483,7 @@ def main(argv=None):
     spec_parser.add_argument("--drama", required=True, help="剧名或含语种标注的素材文件夹名")
     spec_parser.add_argument("--keywords", help="剧情关键元素")
     spec_parser.add_argument("--language", help="目标CTA语种；未指定时按剧名标注识别")
+    spec_parser.add_argument("--project-id", help="所属剧目的目录身份指纹；编排器调用必须提供")
     spec_parser.add_argument("--output", default="cover_video_spec.json", help="精确输出JSON文件路径，不覆盖")
     apply_parser = subparsers.add_parser("apply-cta", help="全量预检后叠加本地化CTA及同语种口播")
     apply_parser.add_argument("--spec", required=True, help="v1.2规格JSON路径")
@@ -484,7 +499,7 @@ def main(argv=None):
         if args.command == "spec":
             if Path(args.output).is_dir():
                 raise ValueError("--output必须是精确JSON文件名，不能是目录")
-            generate_spec(args.drama, args.output, args.keywords, args.language)
+            generate_spec(args.drama, args.output, args.keywords, args.language, args.project_id)
             return 0
         outputs = apply_cta_to_video(
             args.spec, args.voiceover, args.output_dir, args.date, args.abbr,

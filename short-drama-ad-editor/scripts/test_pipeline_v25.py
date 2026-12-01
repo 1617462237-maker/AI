@@ -1,4 +1,5 @@
 """v2.5 no-media regression. Never invokes generation or a real media subprocess."""
+import copy
 import importlib
 import tempfile
 import unittest
@@ -80,9 +81,25 @@ class PipelineGateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pipeline = importlib.import_module("pipeline_orchestrator")
+        cls.fixture = tempfile.TemporaryDirectory()
+        cls.source = Path(cls.fixture.name) / "剧名"
+        cls.source.mkdir()
+        cls.media = cls.source / "001.mp4"
+        cls.media.write_bytes(b"synthetic-source")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixture.cleanup()
 
     def state(self):
-        return {"project": {"drama_name": "剧名", "date": "2026.12.01", "abbr": "SYY", "edit_dir": "C:/mock/edit", "source_dir": "C:/mock/剧名", "export_dir": "C:/mock/导出"},
+        source = self.source
+        output = Path(self.fixture.name) / "delivery"
+        return {"project": {"project_id": self.pipeline.project_identity(source), "drama_name": source.name,
+                            "date": "2026.12.01", "abbr": "SYY", "edit_dir": str(source / "edit"),
+                            "source_dir": str(source), "output_dir": str(output),
+                            "export_dir": str(output / (source.name + "-导出"))},
+                "sources": [{"name": self.media.name, "path": str(self.media),
+                             "sha256": self.pipeline.sha256_file(self.media)}],
                 "artifacts": {}, "tracks": {"C_covers": "done", "D_render": "done", "E_deliver": "done"}}
 
     def paths(self, covers=True):
@@ -155,7 +172,7 @@ class PipelineGateTests(unittest.TestCase):
     def test_200_slots_type_distribution(self):
         state = self.state()
         slots = [{"rank": i, "style": "dynamic" if i % 2 else ("pause" if i % 4 == 2 else "spinner"), "clip_id": str(i)} for i in range(1, 201)]
-        state["artifacts"]["ranked_slots"] = slots
+        state["artifacts"]["ranked_slots"] = {"project_id": state["project"]["project_id"], "slots": slots}
         self.assertEqual(len(self.pipeline.load_ranked_slots(state)), 200)
         slots[-1]["style"] = "dynamic"
         with self.assertRaises(ValueError):
@@ -229,6 +246,107 @@ class CoverCommandTests(unittest.TestCase):
     def test_long_voice_is_not_truncated(self):
         with self.assertRaises(ValueError):
             self.cover._build_ffmpeg_cta("input", "voice", "output", cta=loc.build_cta_config("drama"), has_source_audio=False, voiceover_duration=9.6)
+
+
+class ProjectIsolationTests(unittest.TestCase):
+    """Two synthetic dramas only; no media generation or old project paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pipeline = importlib.import_module("pipeline_orchestrator")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.export = self.root / "delivery"
+        self.states = []
+        for name in ("Alpha[泰语]", "Beta[印尼语]"):
+            source = self.root / "inputs" / name
+            source.mkdir(parents=True)
+            media = source / "001.mp4"
+            media.write_bytes(name.encode("utf-8"))
+            state = {"project": {"project_id": self.pipeline.project_identity(source),
+                       "drama_name": name, "source_dir": str(source), "edit_dir": str(source / "edit"),
+                       "output_dir": str(self.export), "export_dir": str(self.export / (name + "-导出"))},
+                     "sources": [{"name": "001.mp4", "path": str(media),
+                                  "sha256": self.pipeline.sha256_file(media)}],
+                     "artifacts": {}, "tracks": {}}
+            self.states.append(state)
+
+    def test_separate_project_preflight_then_parallel(self):
+        self.assertEqual(self.pipeline.validate_batch_bindings(self.states), 2)
+        for state in self.states:
+            source = state["sources"][0]["path"]
+            self.assertEqual(self.pipeline.validate_parallel_batch(
+                state, [{"source": source, "clip_id": "001", "start": 0, "end": 4}],
+                Path(state["project"]["edit_dir"]) / "render"), 1)
+        self.assertNotEqual(self.states[0]["project"]["project_id"], self.states[1]["project"]["project_id"])
+
+    def test_cross_drama_source_rejected_before_render(self):
+        other = self.states[1]["sources"][0]["path"]
+        with patch.object(self.pipeline, "parallel_items") as workers, self.assertRaisesRegex(ValueError, "不属于本剧"):
+            self.pipeline.render_highlight_batch(
+                [{"source": other, "clip_id": "001", "start": 0, "end": 4}],
+                Path(self.states[0]["project"]["edit_dir"]) / "render", state=self.states[0])
+            workers.assert_not_called()
+        workers.assert_not_called()
+
+    def test_swapped_export_or_duplicate_drama_blocks_batch(self):
+        broken = copy.deepcopy(self.states[1])
+        broken["project"]["export_dir"] = self.states[0]["project"]["export_dir"]
+        with self.assertRaises(ValueError):
+            self.pipeline.validate_batch_bindings([self.states[0], broken])
+        with self.assertRaises(ValueError):
+            self.pipeline.validate_batch_bindings([self.states[0], self.states[0]])
+
+    def test_swapped_state_or_modified_source_blocks(self):
+        with self.assertRaisesRegex(ValueError, "状态目录"):
+            self.pipeline.validate_project_binding(self.states[0], self.states[1]["project"]["edit_dir"])
+        Path(self.states[0]["sources"][0]["path"]).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "内容变化"):
+            self.pipeline.validate_batch_bindings(self.states)
+
+    def test_cross_drama_cover_and_plan_block(self):
+        state = self.states[0]
+        foreign = self.states[1]
+        edit = Path(state["project"]["edit_dir"])
+        edit.mkdir()
+        plan = {"project_id": foreign["project"]["project_id"], "slots": []}
+        state["artifacts"]["ranked_slots"] = plan
+        with self.assertRaisesRegex(ValueError, "另一部剧"):
+            self.pipeline.load_ranked_slots(state)
+        (edit / "cover_video_spec.json").write_text(
+            __import__("json").dumps({"project_id": foreign["project"]["project_id"],
+                                       "drama_name": foreign["project"]["drama_name"]}), encoding="utf-8")
+        state["artifacts"]["cover_spec"] = str(edit / "cover_video_spec.json")
+        with self.assertRaisesRegex(ValueError, "身份不一致"):
+            self.pipeline.completed_covers(state)
+    def test_two_drama_cli_preflight_end_to_end_no_media(self):
+        import subprocess
+        import sys
+        for state in self.states:
+            source = state["project"]["source_dir"]
+            with patch.object(self.pipeline, "probe_video", return_value={"duration": 4}), \
+                 patch.object(self.pipeline, "require_voice", side_effect=ValueError("no voice in dry fixture")):
+                self.pipeline.init_config(source, str(self.export), "2026.12.01")
+        edits = [s["project"]["edit_dir"] for s in self.states]
+        command = [sys.executable, str(Path(self.pipeline.__file__)), "preflight-batch", "--edits", *edits]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = __import__("json").loads(result.stdout)
+        self.assertEqual(len(report["dramas"]), 2)
+        self.assertNotEqual(report["dramas"][0]["project_id"], report["dramas"][1]["project_id"])
+        self.assertFalse(self.export.exists())
+        # Swap an on-disk export binding; the batch must fail before any media operation.
+        state_file = Path(edits[1]) / "pipeline_state.json"
+        data = __import__("json").loads(state_file.read_text(encoding="utf-8"))
+        data["project"]["export_dir"] = self.states[0]["project"]["export_dir"]
+        state_file.write_text(__import__("json").dumps(data, ensure_ascii=False), encoding="utf-8")
+        rejected = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("阻断", rejected.stderr)
+        self.assertFalse(self.export.exists())
 
 
 if __name__ == "__main__":

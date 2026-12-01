@@ -107,6 +107,86 @@ def read_json(path):
         return json.load(f)
 
 
+def _inside(path, parent):
+    path, parent = Path(path).resolve(), Path(parent).resolve()
+    return path == parent or parent in path.parents
+
+
+def project_identity(source):
+    return hashlib.sha256(str(Path(source).resolve()).casefold().encode("utf-8")).hexdigest()
+
+
+def validate_project_binding(state, edit_dir=None, verify_sources=True):
+    """Fail closed before any parallel job: source, state, manifest and export belong to one drama."""
+    project = state["project"]
+    source = Path(project["source_dir"]).resolve()
+    edit = Path(project["edit_dir"]).resolve()
+    output = Path(project["output_dir"]).resolve()
+    export = Path(project["export_dir"]).resolve()
+    if not source.is_dir() or project["drama_name"] != source.name:
+        raise ValueError("剧目身份与素材文件夹不一致")
+    if edit != source / "edit" or (edit_dir is not None and edit != Path(edit_dir).resolve()):
+        raise ValueError("状态目录不是本剧素材文件夹的edit")
+    if export != output / f"{source.name}-导出" or _inside(export, source) or _inside(source, export):
+        raise ValueError("导出目录未与本剧唯一对应或与源目录重叠")
+    if _inside(output, source) or _inside(source, output):
+        raise ValueError("输出父目录与源目录重叠")
+    if project.get("project_id") != project_identity(source):
+        raise ValueError("项目身份指纹缺失或与素材目录不符；旧状态须单独迁移，禁止自动复用")
+    sources = state.get("sources")
+    if not isinstance(sources, list) or not sources:
+        raise ValueError("源素材清单为空")
+    current = {p.name: p for p in source.iterdir() if p.is_file() and
+               p.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}}
+    if set(current) != {r.get("name") for r in sources} or len(current) != len(sources):
+        raise ValueError("源素材集合与初始化清单不同，禁止继续")
+    for record in sources:
+        path = Path(record["path"]).resolve()
+        if path != current[record["name"]].resolve() or path.parent != source:
+            raise ValueError("源素材路径串剧或不在本剧顶层")
+        if not record.get("sha256"):
+            raise ValueError("缺少源素材SHA256，不能以同名文件替代来源校验")
+        if verify_sources and sha256_file(path) != record["sha256"]:
+            raise ValueError(f"源素材内容变化: {path}")
+    cover_sources = state.get("cover_sources", [])
+    if not isinstance(cover_sources, list):
+        raise ValueError("封面图片清单不是有效列表")
+    current_images = {p.name: p for p in source.iterdir() if p.is_file() and
+                      p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}}
+    if set(current_images) != {r.get("name") for r in cover_sources} or len(current_images) != len(cover_sources):
+        raise ValueError("封面图片集合与本剧初始化清单不一致")
+    for record in cover_sources:
+        path = Path(record["path"]).resolve()
+        if path != current_images[record["name"]].resolve() or path.parent != source:
+            raise ValueError("封面图片路径串剧")
+        if verify_sources and sha256_file(path) != record.get("sha256"):
+            raise ValueError("封面图片内容变化")
+    return project["project_id"]
+
+
+def validate_batch_bindings(states):
+    """Validate ALL independent drama mappings before submitting ANY worker."""
+    sources, edits, exports, ids = set(), set(), set(), set()
+    for state in states:
+        identity = validate_project_binding(state)
+        p = state["project"]
+        source, edit, export = (str(Path(p[key]).resolve()).casefold()
+                                for key in ("source_dir", "edit_dir", "export_dir"))
+        if source in sources or edit in edits or export in exports or identity in ids:
+            raise ValueError("多剧出现重复源/状态/导出目录，禁止并行")
+        if any(_inside(source, other) or _inside(other, source) or
+               _inside(export, other) or _inside(other, export)
+               for other in (*sources, *exports)):
+            raise ValueError("多剧源/导出目录存在嵌套交叉，禁止并行")
+        sources.add(source)
+        edits.add(edit)
+        exports.add(export)
+        ids.add(identity)
+    if len(states) < 1:
+        raise ValueError("没有可调度剧目")
+    return len(states)
+
+
 def artifact_path(state, value):
     if isinstance(value, dict):
         value = value.get("path") or value.get("output") or value.get("final_output")
@@ -176,17 +256,18 @@ def init_config(source_dir, output_dir, date_str, abbr="SYY", voiceover_path=Non
     source, output = Path(source_dir).resolve(), Path(output_dir).resolve()
     if not source.is_dir():
         raise ValueError(f"源文件夹不存在: {source}")
+    if _inside(output, source) or _inside(source, output):
+        raise ValueError("输出父目录必须与素材目录分离")
     edit = source / "edit"
     if (edit / STATE_FILE_NAME).exists():
         raise ValueError("状态文件已存在，禁止初始化覆盖")
     videos = sorted(f for f in source.iterdir() if f.is_file()
-                    and f.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-                    and "导出" not in f.name)
+                    and f.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"})
     if not videos:
         raise ValueError("源文件夹内未找到视频")
     state = {
-        "version": "2.5", "created_at": datetime.now().isoformat(),
-        "project": {"drama_name": source.name, "source_dir": str(source), "output_dir": str(output),
+        "version": "2.6", "created_at": datetime.now().isoformat(),
+        "project": {"project_id": project_identity(source), "drama_name": source.name, "source_dir": str(source), "output_dir": str(output),
                     "edit_dir": str(edit), "export_dir": str(output / f"{source.name}-导出"),
                     "date": date_str, "abbr": abbr, "workers": workers, "language": language},
         "sources": [], "tracks": {t: TRACK_PENDING for t in TRACKS},
@@ -208,8 +289,14 @@ def init_config(source_dir, output_dir, date_str, abbr="SYY", voiceover_path=Non
     for video in videos:
         info = probe_video(video)
         state["sources"].append({"path": str(video), "name": video.name,
+                                 "sha256": sha256_file(video),
                                  **(info or {"error": "无法探测"})})
         state["stats"]["total_duration_sec"] += info["duration"] if info else 0
+    source_images = sorted(p for p in source.iterdir() if p.is_file() and
+                           p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"})
+    state["cover_sources"] = [{"path": str(p), "name": p.name, "sha256": sha256_file(p)}
+                              for p in source_images]
+    validate_project_binding(state)
     edit.mkdir(parents=True, exist_ok=True)
     save_state(state)
     print(f"配置已生成: {edit / STATE_FILE_NAME}")
@@ -218,6 +305,7 @@ def init_config(source_dir, output_dir, date_str, abbr="SYY", voiceover_path=Non
 
 def load_state(edit_dir):
     state = read_json(Path(edit_dir) / STATE_FILE_NAME)
+    validate_project_binding(state, edit_dir)
     state.setdefault("gates", {})
     state.setdefault("blockers", {})
     try:
@@ -229,7 +317,8 @@ def load_state(edit_dir):
 
 
 def save_state(state):
-    state["version"] = "2.5"
+    validate_project_binding(state)
+    state["version"] = "2.6"
     state["updated_at"] = datetime.now().isoformat()
     with open(Path(state["project"]["edit_dir"]) / STATE_FILE_NAME, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -363,18 +452,47 @@ def launch_cover_spec(state):
     ensure_cta(state)
     spec_path = Path(state["project"]["edit_dir"]) / "cover_video_spec.json"
     if spec_path.exists():
+        spec = read_json(spec_path)
+        if spec.get("drama_name") != state["project"]["drama_name"] or spec.get("project_id") != state["project"]["project_id"]:
+            raise ValueError("已有封面规格不属于本剧，禁止复用")
         return {"cover_spec": str(spec_path)}
     script = SCRIPT_DIR / "generate_cover_videos.py"
     rc, _, err = run_quiet([
         sys.executable, str(script), "spec", "--drama", state["project"]["drama_name"],
         "--output", str(spec_path), "--language", state["cta"]["locale"],
+        "--project-id", state["project"]["project_id"],
     ])
     if rc or not spec_path.exists():
         raise ValueError(f"封面规格生成失败: {err[-300:]}")
     return {"cover_spec": str(spec_path)}
 
 
-def render_highlight_batch(items, output_dir, workers=8):
+def validate_highlight_items(state, items):
+    """Check every planned clip against this drama's pinned top-level source manifest."""
+    validate_project_binding(state)
+    manifest = {str(Path(r["path"]).resolve()): r for r in state["sources"]}
+    for item in items:
+        source = item.get("source")
+        if not source or str(Path(source).resolve()) not in manifest:
+            raise ValueError(f"高光引用不属于本剧源素材: {source}")
+        if sha256_file(source) != manifest[str(Path(source).resolve())]["sha256"]:
+            raise ValueError(f"高光源素材SHA256变化: {source}")
+    return len(items)
+
+
+def validate_parallel_batch(state, items, output_dir):
+    """A single-drama render batch must be sealed before worker submission."""
+    validate_highlight_items(state, items)
+    output_dir = Path(output_dir).resolve()
+    if output_dir != Path(state["project"]["edit_dir"]).resolve() / "render":
+        raise ValueError("高光输出不在本剧edit/render")
+    return len(items)
+
+
+def render_highlight_batch(items, output_dir, workers=8, state=None):
+    if state is None:
+        raise ValueError("缺少项目身份，禁止无剧目归属的并行渲染")
+    validate_parallel_batch(state, items, output_dir)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     unique = {}
@@ -432,9 +550,12 @@ def standard_name(state, index, style):
 
 
 def load_ranked_slots(state):
+    validate_project_binding(state)
     value = state["artifacts"].get("ranked_slots")
-    data = value if isinstance(value, (list, dict)) else read_json(artifact_path(state, value))
-    slots = data.get("slots", data.get("ranked_slots")) if isinstance(data, dict) else data
+    data = value if isinstance(value, (list, dict)) else read_json(require_in_edit(state, artifact_path(state, value)))
+    if not isinstance(data, dict) or data.get("project_id") != state["project"]["project_id"]:
+        raise ValueError("高光槽位计划缺少本剧身份或引用了另一部剧")
+    slots = data.get("slots", data.get("ranked_slots"))
     if not isinstance(slots, list) or len(slots) != 200:
         raise ValueError("ranked_slots必须明确列出200个槽位，不能把不同高光数当槽位数")
     masters = data.get("masters", {}) if isinstance(data, dict) else {}
@@ -540,6 +661,7 @@ def concat_final_clip(highlight_path, cta_path, output_path):
 
 def batch_concat_final(state, workers=4):
     """严格按200个排名槽位拼接；预检查全部片尾后才允许开始渲染。"""
+    validate_project_binding(state)
     try:
         require_voice(state)
         slots = load_ranked_slots(state)
@@ -646,10 +768,13 @@ def audit_clips(render_dir, expected_count=210, check_audio=True, project=None):
 
 
 def completed_covers(state):
+    validate_project_binding(state)
     spec_value = state["artifacts"].get("cover_spec")
     if not spec_value:
         raise ValueError("缺少cover_spec以及10条真实完成封面")
-    spec = read_json(artifact_path(state, spec_value))
+    spec = read_json(require_in_edit(state, artifact_path(state, spec_value)))
+    if spec.get("drama_name") != state["project"]["drama_name"] or spec.get("project_id") != state["project"]["project_id"]:
+        raise ValueError("封面规格与当前剧目身份不一致")
     cta = ensure_cta(state)
     spec_cta = spec.get("cta", {})
     if spec_cta.get("language") != cta["language"] or spec_cta.get("locale") != cta["locale"]:
@@ -728,13 +853,8 @@ def copy_verified(paths, target, hashes):
 
 
 def deliver_clips(source_dir, export_dir, dry_run=False):
-    """兼容旧入口，但始终要求210条完整审计，禁止绕过完整交付门禁。"""
-    paths = sorted(Path(source_dir).glob("*.mp4"))
-    audit = audit_paths(paths)
-    if audit["issues"]:
-        raise ValueError(f"完整交付阻断: {audit['issues']}")
-    hashes = preflight_copy(paths, export_dir)
-    return [str(Path(export_dir) / p.name) for p in paths] if dry_run else copy_verified(paths, export_dir, hashes)
+    """Legacy directory-only delivery has no drama identity and must not bypass binding."""
+    raise ValueError("deliver缺少剧目身份绑定；仅允许通过本剧状态的finalize交付")
 
 
 def finalize_delivery(state, export_dir=None, dry_run=False):
@@ -742,6 +862,7 @@ def finalize_delivery(state, export_dir=None, dry_run=False):
     if dry_run:
         state = copy.deepcopy(state)
     try:
+        validate_project_binding(state)
         require_voice(state)
         highlights, covers = final_highlights(state), completed_covers(state)
         if (not gate_current(state.get("gates", {}).get("D_render"), highlights)
@@ -756,7 +877,9 @@ def finalize_delivery(state, export_dir=None, dry_run=False):
             raise ValueError("final_200与ranked_slots的槽位类型或命名不一致")
         paths = highlights + covers
         assembled = Path(state["project"]["edit_dir"]) / "final_210"
-        target = Path(export_dir or state["project"]["export_dir"])
+        target = Path(export_dir or state["project"]["export_dir"]).resolve()
+        if target != Path(state["project"]["export_dir"]).resolve():
+            raise ValueError("禁止覆盖本剧绑定的导出目录；改位置须新建独立项目")
         hashes = preflight_copy(paths, assembled)
         preflight_copy(paths, target)
         if dry_run:
@@ -847,6 +970,8 @@ def main():
         if command in ("finalize", "assemble"):
             p.add_argument("--export")
             p.add_argument("--dry-run", action="store_true")
+    batch = sub.add_parser("preflight-batch", help="只读校验全部剧目映射，成功后才允许自行并行调度")
+    batch.add_argument("--edits", nargs="+", required=True, help="各剧独立edit目录；无一通过则不放行")
     audit = sub.add_parser("audit", help="默认210条完整审计，200仅阶段审计")
     audit.add_argument("--render-dir", required=True)
     audit.add_argument("--count", type=int, choices=(200, 210), default=210)
@@ -860,6 +985,15 @@ def main():
         if args.command == "init":
             init_config(args.source, args.output, args.date, args.abbr, args.voiceover,
                         args.workers, args.language, args.voiceover_language)
+        elif args.command == "preflight-batch":
+            states = [load_state(edit) for edit in args.edits]
+            validate_batch_bindings(states)
+            print(json.dumps({"preflight": "passed", "dramas": [
+                {"project_id": s["project"]["project_id"],
+                 "source_dir": s["project"]["source_dir"],
+                 "edit_dir": s["project"]["edit_dir"],
+                 "export_dir": s["project"]["export_dir"]} for s in states]},
+                ensure_ascii=False, indent=2))
         elif args.command == "status":
             print_status(args.edit)
         elif args.command == "launch-background":
@@ -886,12 +1020,19 @@ def main():
             print(json.dumps({"failures": failures, "tracks": state["tracks"]}, ensure_ascii=False, indent=2))
         elif args.command == "render-batch":
             state = load_state(args.edit)
-            data = read_json(args.clips)
-            items = data.get("highlights", data.get("slots", [])) if isinstance(data, dict) else data
+            clip_plan = Path(args.clips).resolve()
+            require_in_edit(state, clip_plan)
+            data = read_json(clip_plan)
+            if not isinstance(data, dict) or data.get("project_id") != state["project"]["project_id"]:
+                raise ValueError("高光清单未绑定本剧身份")
+            items = data.get("highlights", data.get("slots", []))
+            validate_parallel_batch(state, items, Path(state["project"]["edit_dir"]) / "render")
+            if args.checkpoint and not _inside(args.checkpoint, state["project"]["edit_dir"]):
+                raise ValueError("断点文件必须位于本剧edit内")
             state["tracks"]["D_render"] = TRACK_RUNNING
             state.setdefault("gates", {}).pop("D_render", None)
             save_state(state)
-            results, errors = render_highlight_batch(items, Path(args.edit) / "render", args.workers)
+            results, errors = render_highlight_batch(items, Path(state["project"]["edit_dir"]) / "render", args.workers, state)
             if args.checkpoint:
                 with open(args.checkpoint, "w", encoding="utf-8") as f:
                     json.dump({"completed": [r["clip_id"] for r in results], "timestamp": time.time()}, f)
