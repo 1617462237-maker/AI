@@ -963,7 +963,7 @@ def concat_final_clip(highlight_path, cta_path, output_path):
         ffmpeg(), "-n", "-hide_banner", "-loglevel", "error", "-i", str(highlight_path), "-i", str(cta_path),
         "-filter_complex", filters, "-map", "[v]", "-map", "[a]", "-c:v", "libx264",
         "-preset", "veryfast", "-crf", "22", "-c:a", "aac", "-ar", "44100", "-ac", "2",
-        "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4", str(part),
+        "-b:a", "128k", "-r", "30", "-movflags", "+faststart", "-f", "mp4", str(part),
     ])
     if rc != 0:
         _safe_unlink(part)
