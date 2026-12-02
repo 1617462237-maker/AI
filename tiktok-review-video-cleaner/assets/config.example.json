@@ -1,0 +1,13 @@
+{
+  "advertiser_id": "7711274679440490497",
+  "access_token": "",
+  "stuck_hours": 24,
+  "include_frozen": false,
+  "auto_delete": false,
+  "max_ads_to_process": 0,
+  "batch_size": 50,
+  "sleep_seconds": 3.0,
+  "api_sleep_seconds": 1.0,
+  "report_dir": "",
+  "state_dir": ""
+}
