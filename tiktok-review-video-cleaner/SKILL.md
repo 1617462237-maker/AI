@@ -168,7 +168,7 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2
 
 **真实环境已验证跑通的流程（2026-11 账号1 GL_10813 实测 39 个全删成功；2026-12 批量清理 v3 修复后重跑验证）：**
 
-1. **拉取拒审素材名单（被动监听）**：TikTok 页面 JS 会为列表请求自动附加 `msToken`/`X-Bogus`/`X-Gnarly` 签名并带 csrf body，**自研 fetch 会被拒**（无签名 404「page not found」、缺 csrf 400）。正确做法：挂 `page.on("response")` 监听后 `reload` 页面，从页面自身发出的 `POST /api/v4/i18n/statistics/op/ad/list/`（排除 `/first/`）响应里解析拒审广告（`status==41` 或 `aggregative_audit_result==3`）的 `creative_video_name`（逗号分隔素材名）与 `ad_name`；翻页靠点击 `.pager` 页码按钮（页面 JS 自带签名）
+1. **拉取拒审/卡审素材名单（被动监听）**：TikTok 页面 JS 会为列表请求自动附加 `msToken`/`X-Bogus`/`X-Gnarly` 签名并带 csrf body，**自研 fetch 会被拒**（无签名 404「page not found」、缺 csrf 400）。正确做法：挂 `page.on("response")` 监听后 `reload` 页面，从页面自身发出的 `POST /api/v4/i18n/statistics/op/ad/list/`（排除 `/first/`）响应里解析拒审广告（`status==41` 或 `aggregative_audit_result==3`）与**卡审广告（`status==2` 或 `aggregative_audit_result==2`，v6 纳入——旧判定只认拒审会漏掉大量「审核中卡住」的广告及其素材）**的 `creative_video_name`（逗号分隔素材名）与 `ad_name`；翻页靠点击 `.pager` 页码按钮（页面 JS 自带签名）
 2. **素材库翻页收集（被动监听 + reload）**：同样监听 `POST /api/v4/i18n/statistics/op/material/asset/list/` 响应（`data.table[]` 含 `material_name` / `video_material_id` / `related_creative_nums`）；**必须先挂监听再 `reload`**，否则第一页响应（页面加载时自动发出）会丢失；翻页点击 `.pager` 页码按钮，翻页失败要重试并补漏页，确保收集数量与页面显示总数一致
 3. **核心段包含匹配（关键，防漏判）**：拒审广告引用的素材名片段与素材库全名常有类型词/大小写/序号差异（如拒审名单是「动态片尾类型」而素材库实际名是「暂停键类型」）。匹配规则：按逗号拆分取长度 ≥6 的核心段、去掉类型词（`-(动态片尾|暂停键|旋转加载圈)(类型)?`）与 `-数字.mp4` 后缀，拒审名单每段都在素材核心段中才判命中；`related_creative_nums > 0`（被其他创意引用）→ `SKIPPED_IN_USE` 跳过
 4. **逐页扫描删除（关键，防页码漂移）**：素材列表分页渲染，且**每删除一批，后页行会前移进前页**——删除后旧页码全部作废。正确做法：从第 1 页起逐页扫描，每页用 `pick_row_checkbox_by_text` 多轮删除「当前页可见的 pending 目标」（checkbox 藏在自定义组件 shadow DOM 内，需 `click(force=True)`；按行文本 y 坐标与 checkbox y 差 ≤30px 对齐，跳过 bbox 为空的隐藏框如全选/表头框；勾选后工具栏「删除」按钮从 disabled 点亮）→ 确认弹窗；页内循环到无可见目标才翻下一页；一轮扫完仍有剩余 → 重新全量收集剩余目标最新页码再扫（最多 3 轮）。素材库页数上限 100（旧默认 20 页会漏掉 21 页以后的目标）
@@ -176,7 +176,7 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2
 6. **权威验证（防虚报）**：监听删除 API `POST /api/v3/i18n/material/video/delete/`，响应须为 `{"msg":"success","code":0,"data":{"fail":[],"success":[...]}}`；**不能用 `document.body.innerText` 里素材名是否出现来判断**（分页渲染只见第 1 页，会虚报已删除）。必须重新全量 `collect_material_pages` 对比：消失 → `DELETED`，仍存在 → `FAILED_VERIFY` 如实上报。⚠️ API 返回 `code 50002 未知错误`（限流/风控）时**不要无限重试同一批**：冷却 120s 后中断本页，下一大轮重新收集素材库再继续；删除请求的完整 ids 会写进进度日志，事后可与「目标素材 id 集合」（日志中同时输出）比对审计是否有误删
 7. **勾选防错位（v5，防误删非目标）**：实测勾选 checkbox 会错位勾到相邻行，且上一批删除后页面残留勾选会并入下一批请求 → 误删非目标素材。三道防线：① 每批删除前 `uncheck_all_visible` 清残留勾选；② 勾选后 `verify_checked_rows` 用「实际 checked 且可见 checkbox 的中心 y」与目标 y 一一比对（数量 + 每对偏差 ≤8px），不符 → 截图 `mismatch_<tag>_*.png` 留证、取消勾选、**不提交删除**、断页等待 30s 重新收集；③ 删除请求 ids 全程审计。校验失败的批次绝不标 DELETED
 - 每批 ≤ 20 条（实测每页约 20 行）、批间 ≥ 3 秒；state 文件幂等去重，重复运行全部 `ALREADY_PROCESSED`
-- 审核中的广告**默认不动**（`clean` 只处理明确拒审）
+- **v6 起卡审广告（status==2/audit==2）引用的素材同样纳入清理目标**（用户确认：卡审视频也要清）；`ad_name_map` 值从纯字符串改为 `{"name", "kind": rejected|stuck}`，反查广告名时注意兼容 dict
 - 所有截图存 `~/.workbuddy/tiktok-cleaner/screenshots/`，删除报告存 `~/.workbuddy/tiktok-cleaner/reports/`
 
 ### 6. 批量清理多广告组（后台 headless）
