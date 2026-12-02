@@ -196,8 +196,9 @@ python "<skill目录>/scripts/batch_clean_groups.py" --groups "账号1,账号1-�
   - 并行下单个账号登录失效/风控**只停它自己**，其他账号线程继续跑（不再有串行版「登录失效停全部后续组」）
   - 多线程日志写入走 `threading.Lock` 互斥（`plog`），进度文件不会串行错乱
 - **v7 循环扫删（用户 2026-12-02 要求）**：平台在素材删除后有冷却期，删完一遍后仍可能冒出新的卡审/拒审素材。因此**每个账号在删完一轮后等 30 秒（`--round-gap`）再全量重扫一遍，若发现新目标继续删，直到某轮扫出「无目标」才停止**；`--max-rounds`（默认 8）为安全阀防死循环。每轮完整重跑「拒审/卡审名单 → 素材库收集 → 删除 → 验证」全流程（循环在每个账号线程内部执行，与并行互不冲突）
+- **v11 实时进度面板（用户 2026-12-03 要求）**：核心脚本各阶段通过 `progress` 回调实时上报（`clean_one_account(..., progress=cb)`；`collect_material_pages(..., on_page=cb)` 翻页上报），batch 脚本聚合原子写 `reports/progress.json`。配套：`progress_server.py`（常驻 ThreadingHTTPServer 服务 reports 目录，默认端口 8765，与清理任务解耦、任务结束仍运行）+ `progress.html`（浏览器每 2s 轮询自动刷新；总览统计 + 每账号卡片：状态徽章/轮数/页码/删除-待删-跳过-验证失败/进度条/最近动作；亮暗主题自适应；连接中断显示横幅）。用法：先 `python progress_server.py` 再开 `http://127.0.0.1:8765/progress.html`
 - 单账号遇 `chrome-error` 风控自动长冷却 600 秒后重试一次；重试后仍风控 → 停该账号，汇总里标记 `rate_limited_stop` 人工复核
-- 输出：`reports/browser_clean_<ts>.json/csv`（结果行含 `ad_names` 拒审广告名称，dashboard 页面自动同步展示）+ `reports/batch_summary_<ts>.json/txt`（每组 aadvid、删除/跳过统计、循环轮数）+ `reports/batch_progress.log`（实时进度）
+- 输出：`reports/browser_clean_<ts>.json/csv`（结果行含 `ad_names` 拒审广告名称，dashboard 页面自动同步展示）+ `reports/batch_summary_<ts>.json/txt`（每组 aadvid、删除/跳过统计、循环轮数）+ `reports/batch_progress.log` + `reports/progress.json`（实时进度面板数据源）
 
 ### 7. 本地演练（mock UI，无风险验证全链路）
 
