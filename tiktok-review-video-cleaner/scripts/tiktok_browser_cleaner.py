@@ -580,6 +580,56 @@ def fetch_rejected_ad_video_names(page, aid):
     return names, ad_name_map
 
 
+# ---------------------------------------------------------------- 素材名匹配
+# 拒审广告 creative_video_name 里逗号分割出的「素材名片段」与素材库实际名字
+# 存在差异（大小写、类型词如 动态片尾类型/暂停键类型、序号后缀），精确匹配
+# 会大量漏判。这里提取「核心段」做包含匹配：素材名的核心段集合必须包含拒审
+# 片段的全部核心段，才判定为违规素材。
+TYPE_WORD_RE = re.compile(r"-(?:动态片尾|暂停键|旋转加载圈)(?:类型)?", re.I)
+
+
+def core_segments(name):
+    """把素材名拆成核心段列表（小写、去逗号切分、去类型词/序号后缀/短噪声）。"""
+    out = []
+    for s in re.split(r"[,，]", (name or "").strip().lower()):
+        s = s.strip().strip(".;:：\"'")
+        if len(s) < 6:
+            continue
+        s = TYPE_WORD_RE.sub("", s)          # 去 -动态片尾类型 / -暂停键类型 等
+        s = re.sub(r"-\d+\.mp4$", "", s)     # 去 -086.mp4 序号后缀
+        s = s.strip(" -")
+        if len(s) >= 6:
+            out.append(s)
+    return out
+
+
+def material_matches_rejected(material_name, rejected_names):
+    """素材名是否命中任一拒审片段（核心段包含匹配，双向兜底）。"""
+    msegs = core_segments(material_name)
+    if not msegs:
+        return False
+    for rname in rejected_names:
+        rsegs = core_segments(rname)
+        if not rsegs:
+            continue
+        if all(rs in msegs for rs in rsegs):
+            return True
+    return False
+
+
+def rejected_segments_hit(material_name, rejected_names):
+    """返回该素材名命中的所有拒审片段（用于反查广告名称）。"""
+    msegs = core_segments(material_name)
+    if not msegs:
+        return []
+    hits = []
+    for rname in rejected_names:
+        rsegs = core_segments(rname)
+        if rsegs and all(rs in msegs for rs in rsegs):
+            hits.append(rname)
+    return hits
+
+
 def collect_material_pages(page, max_pages=20, collect_all=True):
     """翻页收集素材列表。collect_all=True 时逐页点击 .pager 页码按钮收集全部素材。
 
@@ -620,51 +670,96 @@ def collect_material_pages(page, max_pages=20, collect_all=True):
             page.wait_for_timeout(1000)
         page.wait_for_timeout(6000)
         if collect_all:
-            for page_num in range(2, max_pages + 1):
-                clicked = False
+            def click_page(pn):
                 btns = page.locator("div.pager ks-button-922")
                 n = btns.count()
                 for i in range(n):
                     t = (btns.nth(i).inner_text() or "").strip()
-                    if t == str(page_num):
-                        btns.nth(i).click()
-                        clicked = True
+                    if t == str(pn):
+                        try:
+                            btns.nth(i).click()
+                            return True
+                        except Exception:
+                            return False
+                return False
+
+            for page_num in range(2, max_pages + 1):
+                got = page_num in pages_seen
+                for _attempt in range(3):
+                    if got:
                         break
-                if not clicked:
-                    break  # 没有该页码了
-                deadline2 = time.time() + 20
-                while time.time() < deadline2 and page_num not in pages_seen:
-                    page.wait_for_timeout(1000)
+                    if not click_page(page_num):
+                        break
+                    deadline2 = time.time() + 15
+                    while time.time() < deadline2 and page_num not in pages_seen:
+                        page.wait_for_timeout(1000)
+                    got = page_num in pages_seen
+                if not got:
+                    break  # 该页码不存在或连续失败，视为已到末页
+            # 补齐漏页：已看到最大页码内缺失的页（网络抖动漏捕获）
+            for _ in range(2):
+                if not pages_seen:
+                    break
+                missing = [p for p in range(1, max(pages_seen) + 1) if p not in pages_seen]
+                if not missing:
+                    break
+                for pn in missing:
+                    if not click_page(pn):
+                        continue
+                    deadline3 = time.time() + 15
+                    while time.time() < deadline3 and pn not in pages_seen:
+                        page.wait_for_timeout(1000)
     finally:
         page.remove_listener("response", on_resp)
     return list(collected.values())
 
 
 def pick_row_checkbox_by_text(page, name):
-    """按素材名文本 y 坐标点击最近的行首 checkbox。返回是否成功。"""
+    """按素材名文本的 y 坐标点击同行行首 checkbox（force click 穿透自定义组件）。
+
+    表格里 checkbox 在 shadow DOM 的 ks-checkbox 组件内，native input 可能被
+    覆盖导致常规 click 被拦截，故用 force=True；bbox 为 None（隐藏框）自动跳过。
+    只认与文字行 y 中心偏差 <= 30px 的 checkbox，防止误勾相邻行。
+    """
     loc = page.get_by_text(name, exact=False)
-    if loc.count() == 0:
-        return False
-    bb = loc.first.bounding_box()
+    bb = None
+    best_match = None
+    for k in range(loc.count()):
+        try:
+            t = (loc.nth(k).inner_text() or "").strip()
+            exact = (t == name)
+        except Exception:
+            t, exact = "", False
+        try:
+            b = loc.nth(k).bounding_box()
+        except Exception:
+            b = None
+        if not b or b["height"] <= 0:
+            continue
+        if exact:                       # 精确文本优先
+            bb, best_match = b, k
+            break
+        if best_match is None:
+            bb, best_match = b, k
     if not bb:
         return False
     ty = bb["y"] + bb["height"] / 2
     cbs = page.locator("input[type=checkbox]")
-    rows = []
+    best_i, best_d = None, None
     for i in range(cbs.count()):
         try:
             b = cbs.nth(i).bounding_box()
-            if b and b["width"] > 0 and b["x"] < 500 and cbs.nth(i).is_visible():
-                rows.append((i, b["y"] + b["height"] / 2))
         except Exception:
-            pass
-    if not rows:
+            b = None
+        if not b or b["width"] <= 0:
+            continue
+        cy = b["y"] + b["height"] / 2
+        d = abs(cy - ty)
+        if d <= 30 and (best_d is None or d < best_d):
+            best_i, best_d = i, d
+    if best_i is None:
         return False
-    best = min(rows, key=lambda x: abs(x[1] - ty))
-    i, cy = best
-    if abs(cy - ty) > 60:
-        log(f"  [warn] {name} 文本 y={ty:.0f} 与 checkbox y={cy:.0f} 偏差较大，仍尝试")
-    page.locator("input[type=checkbox]").nth(i).click()
+    page.locator("input[type=checkbox]").nth(best_i).click(force=True, timeout=8000)
     return True
 
 
@@ -685,6 +780,22 @@ def click_toolbar_delete(page):
     )
 
 
+def toolbar_delete_state(page):
+    """返回工具栏「删除」按钮状态（shadow 内 button 的 disabled；按钮不存在返回 None）。"""
+    return page.evaluate(
+        """() => {
+            const els = Array.from(document.querySelectorAll('KS-BUTTON-922'));
+            const t = els.find(e => (e.innerText || '').trim() === '删除');
+            if (!t) return null;
+            if (t.shadowRoot) {
+                const b = t.shadowRoot.querySelector('button');
+                return b ? { disabled: !!b.disabled, text: (b.innerText||'').trim() } : null;
+            }
+            return { disabled: !!t.disabled, text: (t.innerText||'').trim() };
+        }"""
+    )
+
+
 def modal_visible(page):
     try:
         return page.locator(".modal__overlay:visible").count() > 0
@@ -701,72 +812,19 @@ def confirm_delete_modal(page):
     return True
 
 
-def delete_materials_batch(page, names, shot_dir, tag, delete_events):
-    """勾选一批素材 -> 删除 -> 确认 -> 等待 -> 返回 (ok, remain)。"""
-    ok, fail = [], []
-    for n in names:
-        if pick_row_checkbox_by_text(page, n):
-            ok.append(n)
-        else:
-            fail.append(n)
-        page.wait_for_timeout(500)
-    log(f"  [{tag}] 勾选成功 {len(ok)} 个, 失败 {len(fail)} 个")
-    if fail:
-        log(f"  [{tag}] 勾选失败名单: {fail}")
-    if not ok:
-        return False, names
-    shot = str(shot_dir / f"delete_{tag}_{now_str()}.png")
-    try:
-        page.screenshot(path=shot)
-    except Exception:
-        pass
-    if not click_toolbar_delete(page):
-        log(f"  [{tag}] 点击删除按钮失败")
-        return False, names
-    page.wait_for_timeout(4000)
-    if not modal_visible(page):
-        log(f"  [{tag}] 删除确认弹窗未出现，中止")
-        return False, names
-    try:
-        page.screenshot(path=str(shot_dir / f"modal_{tag}_{now_str()}.png"))
-    except Exception:
-        pass
-    if not confirm_delete_modal(page):
-        log(f"  [{tag}] 未找到可见确定按钮，中止")
-        return False, names
-    page.wait_for_timeout(18000)
-    for _ in range(10):
-        if not modal_visible(page):
-            break
-        page.wait_for_timeout(3000)
-    # 重载验证
-    page.reload(wait_until="domcontentloaded", timeout=90000)
-    page.wait_for_timeout(12000)
-    try:
-        body = page.evaluate("() => document.body.innerText")
-    except Exception:
-        body = ""
-    remain = [n for n in names if n in body]
-    log(f"  [{tag}] 重载后仍存在 {len(remain)} 个" + (f": {remain}" if remain else "（全部消失）"))
-    # 记录删除 API 结果
-    for e in delete_events:
-        log(f"  [{tag}] 删除API: {json.dumps(e, ensure_ascii=False)[:300]}")
-    delete_events.clear()
-    return len(remain) == 0, remain
-
-
 def clean_one_account(pw, acc, candidates, state, state_path, headless=True, base_url="https://ads.tiktok.com"):
     """
-    对单个账号执行「拒审广告 → 违规素材」删除（2026-12-02 跑通流程）。
+    对单个账号执行「拒审广告 → 违规素材」删除（2026-12-02 跑通流程，v3 修订）。
 
     流程：
-      1. 创意页 fetch ad/list，收集所有拒审广告的 creative_video_name 素材名
+      1. 创意页被动监听 ad/list，收集所有拒审广告的 creative_video_name 素材名
          （candidates 仅用于日志参考；以 ad/list 实时数据为准）
-      2. 素材管理页翻页收集全部素材（名/id/related_creative_nums）
-      3. 目标 = 素材名 ∈ 拒审引用集合 且 related_creative_nums == 0
-         （被其他创意引用的素材一律跳过——安全铁律）
-      4. 在列表页按批勾选删除（删除后素材前移，逐批重载继续），每批截图留证
-      5. 监听删除 API 响应确认，重载后按素材名验证消失
+      2. 素材管理页翻页收集全部素材（名/id/related_creative_nums/页码）
+      3. 目标 = 核心段包含匹配拒审名单 且 related_creative_nums == 0
+         （核心段匹配：忽略大小写/类型词/序号差异；被其他创意引用的素材跳过——安全铁律）
+      4. 按页删除：点到目标页 → 勾选可见目标（force-click 行首 checkbox）→ 工具栏删除
+         → 确认弹窗 → 等刷新；页内多轮直到无可见目标，再全局 drain 回第 1 页补漏
+      5. 最终验证：重新全量收集素材库对比，诚实报告 DELETED / FAILED_VERIFY
     """
     profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
     ctx = launch_context(pw, profile, headless=headless)
@@ -792,13 +850,13 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                      "detail": "未获取到拒审广告素材名单"}]
 
         def ad_names_of(material_name):
-            """素材被哪些拒审广告引用 → 广告名称列表（去重保序）。"""
-            ids = rejected_names.get(material_name.lower(), [])
+            """素材被哪些拒审广告引用 → 广告名称列表（去重保序，核心段匹配）。"""
             seen = []
-            for i in ids:
-                n = ad_name_map.get(i, i)
-                if n not in seen:
-                    seen.append(n)
+            for seg in rejected_segments_hit(material_name, rejected_names):
+                for i in rejected_names.get(seg, []):
+                    n = ad_name_map.get(i, i)
+                    if n not in seen:
+                        seen.append(n)
             return seen
         # 2) 素材管理页收集全部素材（collect_material_pages 内部会 reload 捕获签名请求）
         page.goto(f"{base_url}/i18n/creative-library/own/video?aadvid={aid}",
@@ -810,28 +868,28 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
         page.wait_for_timeout(5000)
         materials = collect_material_pages(page)
         log(f"[{acc.get('name')}] 素材库共收集 {len(materials)} 个素材")
-        # 3) 筛选目标
-        targets = []
+        # 3) 筛选目标：核心段包含匹配 + related_creative_nums == 0
+        target_rows = []   # (name, page)
+        in_use_skipped = []
         for m in materials:
             name = (m.get("material_name") or "").strip()
-            if name.lower() in rejected_names and m.get("related_creative_nums") in ("0", "0.0"):
-                targets.append(name)
-        in_use_skipped = [
-            m.get("material_name") for m in materials
-            if (m.get("material_name") or "").strip().lower() in rejected_names
-            and m.get("related_creative_nums") not in ("0", "0.0")
-        ]
-        log(f"[{acc.get('name')}] 待删素材 {len(targets)} 个")
+            if not material_matches_rejected(name, rejected_names):
+                continue
+            if m.get("related_creative_nums") in ("0", "0.0"):
+                target_rows.append((name, m.get("page") or 1))
+            else:
+                in_use_skipped.append(name)
+        log(f"[{acc.get('name')}] 待删素材 {len(target_rows)} 个")
         for n in in_use_skipped:
             results.append({"key": n, "action": "SKIPPED_IN_USE",
                             "ad_names": ",".join(ad_names_of(n)),
                             "detail": f"「{n}」被其他创意引用，跳过"})
             state["skipped"][n] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 被其他创意引用"
-        if not targets:
+        if not target_rows:
             return results
         shot_dir = DEFAULT_SHOTS_DIR / acc.get("name", "unknown")
         shot_dir.mkdir(parents=True, exist_ok=True)
-        # 4) 逐批删除
+        # 4) 按页删除
         delete_events = []
 
         def on_req(req):
@@ -848,45 +906,162 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
 
         page.on("request", on_req)
         page.on("response", on_resp)
-        pending = targets[:]
-        round_no = 0
-        while pending and round_no < 12:
-            round_no += 1
-            batch = pending[:20]
-            log(f"[{acc.get('name')}] 第 {round_no} 批删除 {len(batch)} 个: {batch[:6]}{'...' if len(batch) > 6 else ''}")
-            success, remain = delete_materials_batch(page, batch, shot_dir,
-                                                     f"b{round_no}", delete_events)
-            if success:
-                for n in batch:
-                    results.append({"key": n, "action": "DELETED",
-                                    "ad_names": ",".join(ad_names_of(n)),
-                                    "detail": "删除成功"})
-                    state["deleted"][n] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-                save_state(state_path, state)
-                pending = remain
-            else:
-                # 部分/全部未删掉：继续用剩余名单重试（最多 2 轮同名单）
-                results.append({"key": ",".join(remain), "action": "RETRY",
-                                "detail": f"第 {round_no} 批仍有 {len(remain)} 个，重试"})
-                pending = remain
-                if round_no >= 11:
+
+        def click_pager(pn):
+            btns = page.locator("div.pager ks-button-922")
+            n = btns.count()
+            for i in range(n):
+                t = (btns.nth(i).inner_text() or "").strip()
+                if t == str(pn):
+                    try:
+                        btns.nth(i).click()
+                        return True
+                    except Exception:
+                        return False
+            return False
+
+        def goto_page1():
+            if click_pager(1):
+                page.wait_for_timeout(6000)
+                return True
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(10000)
+                return True
+            except Exception:
+                return False
+
+        def do_delete(batch, tag):
+            """勾选可见批次 → 工具栏删除 → 确认弹窗 → 等刷新。返回 (api_ok, 事件)。"""
+            checked = [nm for nm in batch if pick_row_checkbox_by_text(page, nm)]
+            log(f"  [{tag}] 勾选成功 {len(checked)}/{len(batch)}")
+            if not checked:
+                return None
+            try:
+                page.screenshot(path=str(shot_dir / f"delete_{tag}_{now_str()}.png"))
+            except Exception:
+                pass
+            if not click_toolbar_delete(page):
+                log(f"  [{tag}] 点击删除按钮失败")
+                return None
+            page.wait_for_timeout(4000)
+            if not modal_visible(page):
+                log(f"  [{tag}] 删除确认弹窗未出现，中止本批")
+                return None
+            try:
+                page.screenshot(path=str(shot_dir / f"modal_{tag}_{now_str()}.png"))
+            except Exception:
+                pass
+            if not confirm_delete_modal(page):
+                log(f"  [{tag}] 未找到可见确定按钮，中止本批")
+                return None
+            for _ in range(10):
+                if not modal_visible(page):
                     break
+                page.wait_for_timeout(3000)
+            page.wait_for_timeout(8000)
+            events = list(delete_events)
+            delete_events.clear()
+            for e in events:
+                log(f"  [{tag}] 删除API: {json.dumps(e, ensure_ascii=False)[:300]}")
+            api_ok = False
+            for e in reversed(events):
+                try:
+                    j = json.loads(e.get("resp") or "")
+                    if j.get("code") == 0 and (j.get("data", {}) or {}).get("fail") == []:
+                        api_ok = True
+                        break
+                except Exception:
+                    continue
+            return api_ok
+
+        def mark_deleted(nm):
+            pending.discard(nm)
+            results.append({"key": nm, "action": "DELETED",
+                            "ad_names": ",".join(ad_names_of(nm)),
+                            "detail": "删除成功"})
+            state["deleted"][nm] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+
+        pending = {nm for nm, _ in target_rows}
+        by_page = {}
+        for nm, p in target_rows:
+            by_page.setdefault(p, []).append(nm)
+
+        # 4a) 逐页删除：页内多轮直到该页无可见目标（删行会把后页行拉进本页）
+        for p in sorted(by_page):
+            page_names = by_page[p]
+            if not any(nm in pending for nm in page_names):
+                continue
+            if not click_pager(p):
+                if p == 1:
+                    goto_page1()
+                else:
+                    log(f"[{acc.get('name')}] 无法定位第 {p} 页（页码已缩减），交给 drain/最终验证")
+                    continue
+            for rnd in range(5):
+                visible = [nm for nm in page_names if nm in pending
+                           and page.get_by_text(nm, exact=False).count() > 0]
+                if not visible:
+                    break
+                batch = visible[:20]
+                tag = f"p{p}r{rnd + 1}"
+                log(f"[{acc.get('name')}] 第{p}页第{rnd + 1}轮删除 {len(batch)} 个: "
+                    f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
+                do_delete(batch, tag)
+                for nm in batch:
+                    if page.get_by_text(nm, exact=False).count() == 0:
+                        mark_deleted(nm)
+                save_state(state_path, state)
+
+        # 4b) 全局 drain：回第 1 页，删掉因前移漏掉的目标
+        for rnd in range(6):
             if not pending:
                 break
-        # 5) 最终验证
-        page.reload(wait_until="domcontentloaded", timeout=90000)
-        page.wait_for_timeout(12000)
+            goto_page1()
+            visible = [nm for nm in sorted(pending)
+                       if page.get_by_text(nm, exact=False).count() > 0]
+            if not visible:
+                break
+            batch = visible[:20]
+            tag = f"drain{rnd + 1}"
+            log(f"[{acc.get('name')}] drain第{rnd + 1}轮删除 {len(batch)} 个: "
+                f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
+            do_delete(batch, tag)
+            for nm in batch:
+                if page.get_by_text(nm, exact=False).count() == 0:
+                    mark_deleted(nm)
+            save_state(state_path, state)
+
+        # 5) 最终验证：重新全量收集对比（诚实计数，不再用 innerText 猜测）
         try:
-            body = page.evaluate("() => document.body.innerText")
+            mats2 = collect_material_pages(page)
+            names2 = {(m.get("material_name") or "").strip().lower() for m in mats2}
         except Exception:
-            body = ""
-        still = [n for n in targets if n in body]
-        for n in still:
-            results.append({"key": n, "action": "FAILED_VERIFY",
-                            "ad_names": ",".join(ad_names_of(n)),
-                            "detail": "删除后素材仍在列表，需人工复核"})
-        log(f"[{acc.get('name')}] 最终：{len(targets) - len(still)}/{len(targets)} 已删除，"
-            f"剩余 {len(still)} 个需人工复核")
+            names2 = None
+        for nm, _p in target_rows:
+            exists = (names2 is None) or (nm.lower() in names2)
+            if exists:
+                # 若已按可见性误判 DELETED，纠正为 FAILED_VERIFY
+                corrected = False
+                for r in results:
+                    if r.get("action") == "DELETED" and r.get("key") == nm:
+                        r["action"] = "FAILED_VERIFY"
+                        r["detail"] = "删除后素材仍在列表，需人工复核"
+                        corrected = True
+                        break
+                if not corrected and nm in pending:
+                    results.append({"key": nm, "action": "FAILED_VERIFY",
+                                    "ad_names": ",".join(ad_names_of(nm)),
+                                    "detail": "删除后素材仍在列表，需人工复核"})
+            elif nm in pending:
+                results.append({"key": nm, "action": "DELETED",
+                                "ad_names": ",".join(ad_names_of(nm)),
+                                "detail": "最终验证确认已不在素材库"})
+                state["deleted"][nm] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+        deleted_n = sum(1 for r in results if r.get("action") == "DELETED")
+        failed_n = sum(1 for r in results if r.get("action") == "FAILED_VERIFY")
+        log(f"[{acc.get('name')}] 最终：已删除 {deleted_n}/{len(target_rows)}，"
+            f"验证失败 {failed_n} 个")
     finally:
         ctx.close()
     return results
