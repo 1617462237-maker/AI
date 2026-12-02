@@ -724,13 +724,12 @@ def collect_material_pages(page, max_pages=100, collect_all=True):
     return list(collected.values())
 
 
-def pick_row_checkbox_by_text(page, name):
-    """按素材名文本的 y 坐标点击同行行首 checkbox（force click 穿透自定义组件）。
+def locate_text_y(page, name):
+    """定位素材名文本的当前视口 y 中心（精确定位：优先全等文本，其次首个可见匹配）。
 
-    表格里 checkbox 在 shadow DOM 的 ks-checkbox 组件内，native input 可能被
-    覆盖导致常规 click 被拦截，故用 force=True；bbox 为 None（隐藏框）自动跳过。
-    只认与文字行 y 中心偏差 <= 30px 的 checkbox，防止误勾相邻行。
-    返回 {"ok": True, "y": checkbox_y} 或 {"ok": False}（y 供勾选后一致性校验）。
+    v10：勾选过程中页面会被「已选 N 项」浮动工具条整体顶移，任何时刻都要
+    重新定位当前坐标，绝不能复用勾选前的旧坐标。
+    返回 y 中心（float）或 None。
     """
     loc = page.get_by_text(name, exact=False)
     bb = None
@@ -753,30 +752,65 @@ def pick_row_checkbox_by_text(page, name):
         if best_match is None:
             bb, best_match = b, k
     if not bb:
-        return {"ok": False}
-    ty = bb["y"] + bb["height"] / 2
+        return None
+    return bb["y"] + bb["height"] / 2
+
+
+def pick_row_checkbox_by_text(page, name):
+    """按素材名文本的 y 坐标点击同行行首 checkbox（force click 穿透自定义组件）。
+
+    v10 修复勾选错位（2026-12-02 实测）：勾完一个后 TikTok 顶部会弹出「已选 N 项」
+    浮动工具条，把下方行整体顶移，勾选瞬间记录的绝对 y 坐标立即作废。
+    因此：每勾一个都重新定位文本与 checkbox；勾选后立即自验证——
+    重新读取该框 checked 状态与文本「当前」y，两者仍同行（偏差 <=30px）才算成功；
+    否则取消该框并重试一次。
+    表格里 checkbox 在 shadow DOM 的 ks-checkbox 组件内，native input 可能被
+    覆盖导致常规 click 被拦截，故用 force=True；bbox 为 None（隐藏框）自动跳过。
+    返回 {"ok": True} 或 {"ok": False}。
+    """
     cbs = page.locator("input[type=checkbox]")
-    best_i, best_d = None, None
-    for i in range(cbs.count()):
+    for attempt in range(2):
+        ty = locate_text_y(page, name)
+        if ty is None:
+            return {"ok": False}
+        best_i, best_d = None, None
+        for i in range(cbs.count()):
+            try:
+                b = cbs.nth(i).bounding_box()
+            except Exception:
+                b = None
+            if not b or b["width"] <= 0:
+                continue
+            cy = b["y"] + b["height"] / 2
+            d = abs(cy - ty)
+            if d <= 30 and (best_d is None or d < best_d):
+                best_i, best_d = i, d
+        if best_i is None:
+            return {"ok": False}
         try:
-            b = cbs.nth(i).bounding_box()
+            cbs.nth(best_i).click(force=True, timeout=8000)
         except Exception:
-            b = None
-        if not b or b["width"] <= 0:
-            continue
-        cy = b["y"] + b["height"] / 2
-        d = abs(cy - ty)
-        if d <= 30 and (best_d is None or d < best_d):
-            best_i, best_d = i, d
-    if best_i is None:
-        return {"ok": False}
-    page.locator("input[type=checkbox]").nth(best_i).click(force=True, timeout=8000)
-    try:
-        cb = page.locator("input[type=checkbox]").nth(best_i).bounding_box()
-        cy = (cb["y"] + cb["height"] / 2) if cb else ty
-    except Exception:
-        cy = ty
-    return {"ok": True, "y": cy}
+            return {"ok": False}
+        page.wait_for_timeout(800)      # 等勾选状态落定 + 工具条动画完成
+        # v10 自验证：框已 checked 且与文本「当前」y 同行（页面整体位移不影响相对关系）
+        try:
+            checked = cbs.nth(best_i).evaluate("e => e.checked")
+            cb = cbs.nth(best_i).bounding_box()
+            ncy = (cb["y"] + cb["height"] / 2) if cb else None
+        except Exception:
+            checked, ncy = False, None
+        nty = locate_text_y(page, name)
+        if (checked and ncy is not None and nty is not None
+                and abs(ncy - nty) <= 30):
+            return {"ok": True}
+        # 勾错/未勾中 → 取消该框重试一次
+        if checked:
+            try:
+                cbs.nth(best_i).click(force=True, timeout=5000)
+            except Exception:
+                pass
+        page.wait_for_timeout(800)
+    return {"ok": False}
 
 
 def uncheck_all_visible(page):
@@ -802,22 +836,29 @@ def uncheck_all_visible(page):
     return undone
 
 
-def verify_checked_rows(page, want_ys, tol=8):
-    """勾选一致性校验：页面上所有 checked 可见 checkbox 的 y 必须与目标 y 一一对应。
+def verify_checked_rows(page, names, tol=30):
+    """勾选一致性校验 v10：按目标文本「当前」y 与 checked checkbox「当前」y 双向匹配。
 
-    返回 (ok, now_ys)。不一致说明勾错行（可能误删非目标素材），调用方必须中止。
+    页面在勾选过程中会被「已选 N 项」工具条整体顶移，勾选瞬间的绝对坐标会漂移，
+    但行内文本与 checkbox 的相对位置始终一致，故校验时重新定位文本当前 y 再比对。
+    返回 (ok, now_ys, want_ys)。
     """
     states = page.locator("input[type=checkbox]").evaluate_all(
         "els => els.map(e => {const r = e.getBoundingClientRect(); "
         "return {c: e.checked, y: r.y + r.height / 2, w: r.width}})")
     now_ys = sorted(round(s["y"]) for s in states if s["c"] and s["w"] > 0)
-    want = sorted(round(y) for y in want_ys)
-    if len(now_ys) != len(want):
-        return False, now_ys
-    for a, b in zip(now_ys, want):
+    want_ys = []
+    for nm in names:
+        ty = locate_text_y(page, nm)
+        if ty is not None:
+            want_ys.append(round(ty))
+    want_ys = sorted(want_ys)
+    if len(now_ys) != len(want_ys):
+        return False, now_ys, want_ys
+    for a, b in zip(now_ys, want_ys):
         if abs(a - b) > tol:
-            return False, now_ys
-    return True, now_ys
+            return False, now_ys, want_ys
+    return True, now_ys, want_ys
 
 
 def click_toolbar_delete(page):
@@ -1013,20 +1054,18 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
             if undone:
                 log(f"  [{tag}] 清除残留勾选 {undone} 个")
                 page.wait_for_timeout(1500)
-            checked_ys = []
             checked = []
             for nm in batch:
                 r = pick_row_checkbox_by_text(page, nm)
                 if r and r.get("ok"):
                     checked.append(nm)
-                    checked_ys.append(r["y"])
             log(f"  [{tag}] 勾选成功 {len(checked)}/{len(batch)}")
             if not checked:
                 return None
-            ok_rows, now_ys = verify_checked_rows(page, checked_ys)
+            ok_rows, now_ys, want_ys = verify_checked_rows(page, checked)
             if not ok_rows:
-                log(f"  [{tag}] 勾选一致性校验失败：目标 y={sorted(round(y) for y in checked_ys)} "
-                    f"实际勾选 y={now_ys} → 中止本批并取消勾选（防误删非目标）")
+                log(f"  [{tag}] 勾选一致性校验失败：目标文本当前y={want_ys} "
+                    f"实际勾选y={now_ys} → 中止本批并取消勾选（防误删非目标）")
                 try:
                     page.screenshot(path=str(shot_dir / f"mismatch_{tag}_{now_str()}.png"))
                 except Exception:
@@ -1128,7 +1167,7 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                                if page.get_by_text(nm, exact=False).count() > 0]
                     if not visible:
                         break
-                    batch = visible[:20]
+                    batch = visible[:8]  # v10：小批次勾选，减少「已选N项」工具条反复顶移页面的扰动
                     tag = f"p{p}r{rnd + 1}"
                     log(f"[{acc.get('name')}] 第{p}页第{rnd + 1}轮删除 {len(batch)} 个: "
                         f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
