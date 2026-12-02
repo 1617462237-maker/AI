@@ -162,6 +162,18 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan --base-url http://
 - 删除前必须截图确认弹窗；确认按钮按 confirm/确认 → 弹窗内 delete → DOM 末尾 delete 的顺序定位，找不到就停止
 - 不确定引用关系 → 跳过，不删除；连续 3 次无法定位元素 → 停止并把卡点写入报告（避免误点危险按钮）
 
+## 网页控制台（小白模式，推荐给不熟悉命令行的用户）
+
+`dashboard/` 目录提供本地网页控制台，双击 `start_dashboard.bat` 启动，自动打开浏览器 `http://127.0.0.1:18788`。功能：
+
+- **账号管理**：网页上粘贴广告后台链接（自动提取 `aadvid`）即可登记账号；账号、登录状态、扫描结果全部可视化
+- **扫描 / 删除**：一键扫描（默认只出报告）；删除需在页面输入「删除」二字二次确认，后端双重校验
+- **模拟演练**：连接本地 mock 后台（`scripts/mock_tiktok_ui.py`），不碰真实 TikTok，用于熟悉流程
+- **数据同步**：页面每 5 秒自动刷新，数据全部来自 `~/.workbuddy/tiktok-cleaner/` 下的 JSON 文件；改文件即同步
+- **环境检测**：页面自动检测 Playwright 是否可用；扫描引擎使用 `~/.workbuddy/binaries/python/envs/default` 下带 playwright 的解释器
+
+服务端 `dashboard/server.py` 为纯标准库实现，无需安装任何依赖；安全铁律与脚本一致（默认只扫描、删除双重确认、只删违规视频素材）。
+
 ## 定时自动运行
 
 用户要求定时巡检时，创建 automation，prompt 内容要点（自包含）：

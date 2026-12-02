@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TikTok 卡审视频清理 · 控制台</title>
+<style>
+:root{
+  --bg:#f5f7fa; --card:#ffffff; --line:#e4e8ee; --text:#1f2733; --sub:#6b7686;
+  --blue:#2563eb; --blue-bg:#eef4ff; --green:#16a34a; --green-bg:#e9f9ef;
+  --red:#dc2626; --red-bg:#fdeeee; --amber:#d97706; --amber-bg:#fef5e7;
+  --radius:14px; --shadow:0 1px 3px rgba(16,24,40,.06),0 4px 14px rgba(16,24,40,.05);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+  font-size:15px;line-height:1.65;padding:24px 16px 60px}
+.wrap{max-width:1080px;margin:0 auto}
+h1{font-size:24px;font-weight:700}
+h2{font-size:17px;font-weight:700;margin-bottom:12px}
+.sub{color:var(--sub);font-size:13.5px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:20px;margin-bottom:18px}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12.5px;font-weight:600}
+.badge.ok{background:var(--green-bg);color:var(--green)}
+.badge.no{background:#f1f3f6;color:var(--sub)}
+.badge.warn{background:var(--amber-bg);color:var(--amber)}
+.badge.err{background:var(--red-bg);color:var(--red)}
+.badge.run{background:var(--blue-bg);color:var(--blue);animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.55}}
+.btn{border:none;border-radius:9px;padding:9px 16px;font-size:14px;font-weight:600;cursor:pointer;
+  background:var(--blue);color:#fff;transition:filter .15s}
+.btn:hover{filter:brightness(1.08)}
+.btn:disabled{background:#c3ccd8;cursor:not-allowed}
+.btn.ghost{background:var(--blue-bg);color:var(--blue)}
+.btn.green{background:var(--green)}
+.btn.red{background:var(--red)}
+.btn.small{padding:6px 12px;font-size:13px}
+.banner{border-radius:var(--radius);padding:14px 18px;margin-bottom:18px;font-weight:600;font-size:14.5px;
+  display:flex;gap:10px;align-items:flex-start}
+.banner.safe{background:var(--green-bg);color:#14532d;border:1px solid #bbe7c9}
+.banner.warn{background:var(--amber-bg);color:#78350f;border:1px solid #f3d9a8}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.stat{padding:16px;border-radius:12px;border:1px solid var(--line);background:#fbfcfe}
+.stat .num{font-size:28px;font-weight:800}
+.stat .lbl{color:var(--sub);font-size:13px;margin-top:2px}
+.acct{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;
+  padding:14px 16px;border:1px solid var(--line);border-radius:12px;margin-bottom:10px;background:#fbfcfe}
+.acct .name{font-weight:700;font-size:15px}
+.acct .id{font-family:Consolas,Menlo,monospace;font-size:12.5px;color:var(--sub);word-break:break-all}
+.acct .ops{display:flex;gap:8px;flex-wrap:wrap}
+input[type=text],input[type=number],textarea{width:100%;padding:10px 12px;border:1px solid var(--line);
+  border-radius:9px;font-size:14px;font-family:inherit;background:#fff}
+input:focus,textarea:focus{outline:2px solid var(--blue);outline-offset:0;border-color:var(--blue)}
+.form-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.form-row>*{flex:1;min-width:180px}
+.hint{font-size:12.5px;color:var(--sub);margin-top:6px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--sub);font-weight:600;font-size:12.5px;background:#f8fafc}
+tr:last-child td{border-bottom:none}
+.tag{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.tag.reject{background:var(--red-bg);color:var(--red)}
+.tag.stuck{background:var(--amber-bg);color:var(--amber)}
+.tag.deleted{background:var(--green-bg);color:var(--green)}
+.tag.skip{background:#f1f3f6;color:var(--sub)}
+.rule{display:flex;gap:12px;padding:14px;border-radius:12px;margin-bottom:10px;border:1px solid var(--line)}
+.rule .ico{font-size:22px;flex-shrink:0}
+.rule .t{font-weight:700;margin-bottom:2px}
+.rule .d{color:var(--sub);font-size:13.5px}
+.logbox{background:#10151d;color:#c9d4e3;border-radius:10px;padding:12px 14px;font-family:Consolas,Menlo,monospace;
+  font-size:12px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-all}
+.danger{border:1.5px solid #f2b8b8}
+.muted{color:var(--sub);font-size:13px}
+.spin{display:inline-block;width:13px;height:13px;border:2px solid #fff;border-top-color:transparent;
+  border-radius:50%;animation:rot .8s linear infinite;vertical-align:-2px}
+@keyframes rot{to{transform:rotate(360deg)}}
+section{margin-bottom:26px}
+.sec-title{display:flex;align-items:center;gap:8px;margin-bottom:14px}
+.sec-title h2{margin:0}
+.footer{color:var(--sub);font-size:12.5px;text-align:center;margin-top:8px}
+.fresh{color:var(--sub);font-size:12px;text-align:right}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <section>
+    <h1>🎬 TikTok 卡审视频清理 · 控制台</h1>
+    <div class="sub">自动找出「被拒审」和「审核卡住超时」的视频素材 → 你确认后，只删除这些违规素材本身。</div>
+    <div class="fresh" id="freshTime"></div>
+  </section>
+
+  <div class="banner safe" id="envBanner">
+    ✅ <span id="envText">正在检查运行环境…</span>
+  </div>
+  <div class="banner warn">
+    🛡️ <span><b>安全承诺：</b>这个工具默认<b>只扫描、不删除</b>。广告、广告组、广告系列<b>一律不碰</b>；正在被广告使用的视频、正常的视频也<b>绝不删除</b>。只有你在页面最下方<b>手动输入「删除」二字</b>，它才会动手，而且只删违规视频素材本身。</span>
+  </div>
+
+  <section>
+    <div class="grid" id="statGrid"></div>
+  </section>
+
+  <!-- 账号 -->
+  <section>
+    <div class="sec-title"><h2>📇 我的账号</h2><span class="badge no" id="acctCount"></span></div>
+    <div class="card">
+      <div id="acctList"></div>
+      <div style="border-top:1px dashed var(--line);margin:14px 0;padding-top:14px">
+        <div style="font-weight:700;margin-bottom:6px">➕ 添加新账号（小白操作：直接粘贴后台网址，编号自动识别）</div>
+        <div class="form-row">
+          <input type="text" id="newName" placeholder="账号名称，比如：账号3、北美号A">
+          <input type="text" id="newLink" placeholder="粘贴 TikTok 广告后台链接（含 aadvid=…）">
+        </div>
+        <button class="btn green" id="btnAdd" onclick="addAccount()">登记这个账号</button>
+        <div class="hint">链接示例：https://ads.tiktok.com/i18n/manage/campaign?aadvid=<b>7711274679440490497</b>&…<br>
+        不想粘贴链接也行：把 aadvid= 后面那串数字手动填进链接框里也可以。</div>
+        <div class="hint" id="addMsg"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 扫描 -->
+  <section>
+    <div class="sec-title"><h2>🔍 扫描检查</h2></div>
+    <div class="card">
+      <div class="muted" style="margin-bottom:10px">扫描 = 只看看有哪些卡审违规视频，<b>不会删除任何东西</b>。放心点。</div>
+      <div class="form-row" style="align-items:flex-end">
+        <div style="flex:2">
+          <div class="muted" style="margin-bottom:4px">扫描哪个账号</div>
+          <select id="scanAccount" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:9px;font-size:14px"></select>
+        </div>
+        <div style="flex:1">
+          <div class="muted" style="margin-bottom:4px">审核卡住多久算超时（小时）</div>
+          <input type="number" id="stuckHours" value="24" min="1" max="240">
+        </div>
+        <div style="flex:1;display:flex;gap:8px">
+          <button class="btn" id="btnScan" onclick="doScan(false)">🔍 开始扫描</button>
+          <button class="btn ghost" id="btnDemo" onclick="doScan(true)">🎭 模拟演练</button>
+        </div>
+      </div>
+      <div class="hint">「模拟演练」连接的是本地假后台（不会碰真实 TikTok），用来熟悉流程、看看扫描结果长什么样。<br>
+      账号还没登录时，请先点账号卡片上的「登录」按钮完成登录，再扫真实的。</div>
+    </div>
+  </section>
+
+  <!-- 运行状态 -->
+  <section id="taskSection" style="display:none">
+    <div class="sec-title"><h2>⏳ 正在运行</h2></div>
+    <div class="card">
+      <div id="taskInfo" style="margin-bottom:8px"></div>
+      <div class="logbox" id="taskLog"></div>
+    </div>
+  </section>
+
+  <!-- 报告 -->
+  <section>
+    <div class="sec-title"><h2>📋 最近一次扫描结果</h2><span class="badge no" id="reportBadge"></span></div>
+    <div class="card" style="overflow-x:auto">
+      <div id="reportBody"></div>
+    </div>
+  </section>
+
+  <!-- 删除 -->
+  <section>
+    <div class="sec-title"><h2>🗑️ 删除违规素材</h2></div>
+    <div class="card danger">
+      <div class="muted" style="margin-bottom:12px">⚠️ 这是<b>唯一的删除入口</b>。它会：先扫描 → 只对「明确拒审」的违规视频素材执行删除；被广告引用的自动跳过；审核中超时的<b>不删</b>（只报告）。</div>
+      <div class="form-row" style="align-items:flex-end">
+        <div style="flex:2">
+          <div class="muted" style="margin-bottom:4px">对哪个账号执行</div>
+          <select id="cleanAccount" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:9px;font-size:14px"></select>
+        </div>
+        <div style="flex:2">
+          <div class="muted" style="margin-bottom:4px">输入「删除」两个字确认</div>
+          <input type="text" id="confirmText" placeholder="在此输入：删除" oninput="syncCleanBtn()">
+        </div>
+        <div style="flex:1;display:flex;gap:8px">
+          <button class="btn red" id="btnClean" onclick="doClean(false)" disabled>执行删除</button>
+          <button class="btn ghost" id="btnCleanDemo" onclick="doClean(true)" disabled>模拟演练</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 规则说明 -->
+  <section>
+    <div class="sec-title"><h2>📖 大白话规则</h2></div>
+    <div class="rule"><div class="ico">✅</div>
+      <div><div class="t">它会删什么</div>
+        <div class="d">只有两种：① 被 TikTok <b>明确拒审</b>的视频素材；② 审核一直卡着、<b>超过设定时间</b>（默认 24 小时）没出结果的视频素材。</div></div></div>
+    <div class="rule"><div class="ico">🚫</div>
+      <div><div class="t">它绝不碰什么</div>
+        <div class="d">广告、广告组、广告系列——<b>一个都不动</b>。正常的视频、暂停中的视频、正在审核还没超时的视频、以及<b>正在被其他广告使用</b>的视频，全部跳过并说明原因。</div></div></div>
+    <div class="rule"><div class="ico">🛡️</div>
+      <div><div class="t">安全设计</div>
+        <div class="d">默认<b>只扫描</b>；删除要输入「删除」二次确认；同一个素材删过就不再重复删；每一步都有截图和报告留底，可随时翻看。</div></div></div>
+    <div class="rule"><div class="ico">🔄</div>
+      <div><div class="t">数据怎么同步</div>
+        <div class="d">这个页面的所有内容都来自本地数据文件。你在页面上登记账号、或者以后新增了账号 / 改了设置，页面每 5 秒自动刷新，随时是最新状态。</div></div></div>
+  </section>
+
+  <div class="footer">TikTok 卡审视频清理 · 本地运行，数据不出你的电脑 · 页面每 5 秒自动同步</div>
+</div>
+
+<script>
+let STATE = null;
+
+async function api(path, body){
+  const opt = body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {};
+  const r = await fetch(path, opt);
+  return await r.json();
+}
+
+function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+function reasonTag(r){
+  if(r==="REJECTED"||r==="REJECT") return '<span class="tag reject">明确拒审</span>';
+  if(r==="STUCK_AUDIT"||r==="STUCK") return '<span class="tag stuck">审核超时</span>';
+  if(r==="AUDITING") return '<span class="tag skip">审核中（未超时）</span>';
+  return '<span class="tag skip">'+esc(r)+'</span>';
+}
+function actionTag(a){
+  if(!a) return '<span class="tag skip">候选</span>';
+  if(a==="DELETED") return '<span class="tag deleted">已删除</span>';
+  if(a==="SKIPPED_IN_USE") return '<span class="tag skip">被广告引用·跳过</span>';
+  if(a==="SKIPPED_UNCERTAIN") return '<span class="tag skip">不确定·跳过</span>';
+  if(a==="ALREADY_PROCESSED") return '<span class="tag skip">已处理过</span>';
+  return '<span class="tag skip">'+esc(a)+'</span>';
+}
+function videoName(r){
+  if(r.video_name) return r.video_name;
+  if(r.name){ const m = String(r.name).match(/([\w\-.%]+\.(mp4|mov|avi|m4v|webm))/i); return m ? m[1] : r.name; }
+  return r.key || r.video_id || "?";
+}
+
+function renderStats(){
+  const s = STATE.stats || {};
+  const items = [
+    {num:s.accounts??0, lbl:"登记的账号"},
+    {num:s.logged_in??0, lbl:"已登录的账号", warn:(s.accounts??0)>0 && s.logged_in===0},
+    {num:s.pending??0, lbl:"上次扫描发现的违规素材"},
+    {num:s.deleted??0, lbl:"累计已删除的素材"},
+  ];
+  document.getElementById("statGrid").innerHTML = items.map(i=>
+    `<div class="stat"><div class="num">${i.num}</div><div class="lbl">${i.lbl}${i.warn?' ⚠️ 请先登录账号':''}</div></div>`).join("");
+}
+
+function renderEnv(){
+  const e = STATE.env || {};
+  const el = document.getElementById("envBanner");
+  const t = document.getElementById("envText");
+  if(e.playwright_ok){
+    el.className = "banner safe";
+    t.innerHTML = "运行环境正常：浏览器自动化引擎已就绪，可以扫描和删除。";
+  } else {
+    el.className = "banner warn";
+    t.innerHTML = "浏览器自动化引擎未安装，只能看页面、登记账号；扫描功能暂不可用（需要我帮你装一下 Playwright）。";
+  }
+}
+
+function acctBadge(a){
+  return a.login_done ? '<span class="badge ok">✅ 已登录</span>' : '<span class="badge no">未登录</span>';
+}
+
+function renderAccounts(){
+  const list = STATE.accounts || [];
+  document.getElementById("acctCount").textContent = `${list.length} 个`;
+  document.getElementById("acctList").innerHTML = list.map((a,i)=>
+    `<div class="acct">
+      <div style="min-width:220px;flex:2">
+        <div class="name">${esc(a.name)} ${acctBadge(a)}</div>
+        <div class="id">广告主 ID：${esc(a.advertiser_id||"—")}</div>
+        ${a.note?`<div class="muted" style="font-size:12px">${esc(a.note)}</div>`:""}
+      </div>
+      <div class="ops">
+        ${a.login_done
+          ? `<button class="btn ghost small" onclick="runLogin('${esc(a.name)}')">重新登录</button>`
+          : `<button class="btn small" onclick="runLogin('${esc(a.name)}')">🔑 登录（打开浏览器窗口）</button>`}
+        <button class="btn ghost small" onclick="pickAndScan('${esc(a.name)}')">🔍 扫描</button>
+      </div>
+    </div>`).join("") || '<div class="muted">还没有登记账号。在上面「添加新账号」里粘贴后台链接即可。</div>';
+
+  const opts = ['<option value="">全部账号</option>'].concat(list.map(a=>`<option value="${esc(a.name)}">${esc(a.name)}（${esc(a.advertiser_id||"")}）</option>`)).join("");
+  document.getElementById("scanAccount").innerHTML = opts;
+  document.getElementById("cleanAccount").innerHTML = opts;
+}
+
+function renderReport(){
+  const rep = (STATE.stats||{}).latest;
+  const badge = document.getElementById("reportBadge");
+  const body = document.getElementById("reportBody");
+  if(!rep || !rep.rows || rep.rows.length===0){
+    badge.textContent = "暂无报告";
+    body.innerHTML = '<div class="muted">还没有扫描过。先点上面「开始扫描」或「模拟演练」试试——扫描只会出报告，不会删任何东西。</div>';
+    return;
+  }
+  badge.textContent = `${rep.file} · ${rep.time}`;
+  const isClean = rep.file.indexOf("clean")>=0;
+  const isBrowser = rep.file.indexOf("browser_")===0;
+  const rows = rep.rows.map(r=>{
+    if(isClean) return `<tr>
+      <td>${esc(r.account||"")}</td><td>${esc(r.key||"")}</td><td>${actionTag(r.action)}</td><td>${esc(r.detail||"")}</td></tr>`;
+    if(isBrowser) return `<tr>
+      <td>${esc(r.account||"")}</td><td>${esc(videoName(r))}</td><td>${reasonTag(r.status)}</td>
+      <td class="muted">${esc(r.reason||"")}</td></tr>`;
+    return `<tr>
+      <td>${esc(r.video_name||r.video_id||"")}</td><td>${reasonTag(r.reason)}</td>
+      <td>${actionTag(r.status==="CANDIDATE"?"":r.status||r.action)}</td>
+      <td class="muted">${esc((r.skipped_reason||r.referencing_ad_names||"")||"")}</td></tr>`;
+  }).join("");
+  const head = isClean
+    ? `<tr><th>账号</th><th>素材</th><th>结果</th><th>说明</th></tr>`
+    : (isBrowser
+      ? `<tr><th>账号</th><th>视频素材</th><th>状态</th><th>说明</th></tr>`
+      : `<tr><th>视频素材</th><th>卡审原因</th><th>状态</th><th>备注</th></tr>`);
+  body.innerHTML = `<table>${head}<tbody>${rows}</tbody></table>
+    <div class="hint">发现「明确拒审」的素材后，可到下方「删除违规素材」区输入「删除」二字执行清理；审核超时的素材默认只报告不删除。</div>`;
+}
+
+function renderTasks(){
+  const ts = (STATE.tasks||[]).filter(t=>t.status==="running");
+  const sec = document.getElementById("taskSection");
+  if(ts.length===0){ sec.style.display="none"; return; }
+  sec.style.display = "";
+  const t = ts[ts.length-1];
+  document.getElementById("taskInfo").innerHTML =
+    `<span class="badge run"><span class="spin"></span> 正在运行</span>&nbsp; <b>${esc(t.kind==="init"?"登录":"扫描")}</b> · ${esc(t.account)} · 开始于 ${esc(t.started)}`;
+  const box = document.getElementById("taskLog");
+  box.innerHTML = (t.log||[]).slice(-40).map(esc).join("\n") || "任务启动中…";
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderFresh(){
+  document.getElementById("freshTime").textContent =
+    `最近同步：${(STATE.env||{}).server_time||""}`;
+}
+
+async function loadState(){
+  try{
+    STATE = await api("/api/state");
+    renderEnv(); renderStats(); renderAccounts(); renderReport(); renderTasks(); renderFresh();
+    syncCleanBtn();
+  }catch(e){ console.error(e); }
+}
+
+function extractAadvid(s){
+  const m = String(s||"").match(/aadvid=(\d+)/) || String(s||"").match(/^(\d{10,25})$/);
+  return m ? m[1] : "";
+}
+
+async function addAccount(){
+  const name = document.getElementById("newName").value.trim();
+  const link = document.getElementById("newLink").value.trim();
+  const aid = extractAadvid(link);
+  const msg = document.getElementById("addMsg");
+  if(!aid){ msg.innerHTML = '<span style="color:var(--red)">没找到广告主 ID：请粘贴含 aadvid=… 的完整链接，或直接填数字。</span>'; return; }
+  const r = await api("/api/account", {name, advertiser_id:aid});
+  if(r.error){ msg.innerHTML = `<span style="color:var(--red)">${esc(r.error)}</span>`; return; }
+  msg.innerHTML = '<span style="color:var(--green)">✅ 已登记！以后直接在这里就能看到它。</span>';
+  document.getElementById("newName").value=""; document.getElementById("newLink").value="";
+  loadState();
+}
+
+function pickAndScan(name){ document.getElementById("scanAccount").value = name; }
+
+function stuckHours(){ const v = parseInt(document.getElementById("stuckHours").value||"24",10); return (v>=1&&v<=240)?v:24; }
+
+async function doScan(demo){
+  const acc = document.getElementById("scanAccount").value;
+  if(!demo && (STATE.env||{}).playwright_ok===false){
+    alert("浏览器自动化引擎未安装，扫描不可用。先让助手帮你装一下 Playwright。"); return;
+  }
+  if(!demo && acc && !(STATE.accounts||[]).find(a=>a.name===acc)?.login_done){
+    if(!confirm(`账号「${acc}」还没登录。\n\n确定要继续吗？没登录的话扫描会失败。\n建议先点账号卡片上的「登录」按钮。`)) return;
+  }
+  const r = await api("/api/scan", {account: acc, demo, stuck_hours: stuckHours()});
+  if(r.error){ alert(r.error); return; }
+  loadState();
+}
+
+async function runLogin(name){
+  if((STATE.env||{}).playwright_ok===false){
+    alert("浏览器自动化引擎未安装，无法打开登录窗口。先让助手帮你装一下 Playwright。"); return;
+  }
+  alert("马上会弹出一个浏览器窗口。\n\n请在窗口里登录你的 TikTok 广告账号（扫码/输账号密码都行）。\n登录成功后这个窗口会自动关闭，页面状态会变成「已登录」。");
+  const r = await api("/api/login", {account: name});
+  if(r.error){ alert(r.error); return; }
+  loadState();
+}
+
+function syncCleanBtn(){
+  const ok = document.getElementById("confirmText")?.value.trim() === "删除";
+  document.getElementById("btnClean").disabled = !ok;
+  document.getElementById("btnCleanDemo").disabled = !ok;
+}
+
+async function doClean(demo){
+  const acc = document.getElementById("cleanAccount").value;
+  const txt = document.getElementById("confirmText").value.trim();
+  if(txt !== "删除"){ alert('必须先在框里输入「删除」两个字。'); return; }
+  if(!demo && (STATE.env||{}).playwright_ok===false){ alert("浏览器自动化引擎未安装。"); return; }
+  if(!demo && !confirm("⚠️ 最后一次确认：\n\n将对「"+(acc||"全部账号")+"」执行真实删除操作，\n只会删除明确拒审的违规视频素材，\n其他任何东西都不会动。\n\n确定执行吗？")) return;
+  const r = await api("/api/clean", {account: acc, demo, confirm_text: txt});
+  if(r.error){ alert(r.error); return; }
+  document.getElementById("confirmText").value = "";
+  loadState();
+}
+
+loadState();
+setInterval(loadState, 5000);
+</script>
+</body>
+</html>
