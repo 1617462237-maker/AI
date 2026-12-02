@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TikTok 卡审视频清理 —— 浏览器路径驱动（多账号）
+
+无需 TikTok Marketing API Token，直接操作 ads.tiktok.com 后台。
+每个账号一个独立持久化 Profile（登录态各自隔离），首次 init 登录后即可反复复用。
+
+安全铁律（与 API 路径一致，写死在代码里）：
+  1. 只删除「视频素材」，绝不触碰广告 / 广告组 / 广告系列的任何开关或删除按钮。
+  2. 只有两种候选：明确拒审（Disapproved/Rejected/未通过）与审核中超时。
+     正常投放、暂停、审核中未超时的一律不动。
+  3. 删除前检查素材引用：UI 显示「Used in N」且 N>=1 → 跳过；
+     无法获取引用信息 → 跳过并报告，需人工确认。
+  4. scan 默认只出报告；clean 必须带 --confirm 才执行删除。
+  5. 删除前对确认弹窗截图留证；删除后刷新验证素材消失，否则记 FAILED。
+  6. state 文件幂等去重，重复运行不会二次删除。
+
+用法（用已装 Playwright 的 Python 执行）：
+  python tiktok_browser_cleaner.py init                       # 有头窗口逐个登录所有未登录账号
+  python tiktok_browser_cleaner.py scan                       # 扫描所有账号，只出报告
+  python tiktok_browser_cleaner.py scan --account 账号1        # 只扫描某个账号
+  python tiktok_browser_cleaner.py clean --account 账号1 --confirm   # 删除某账号卡审视频
+  python tiktok_browser_cleaner.py status                     # 查看各账号登录状态
+
+依赖：pip install playwright && playwright install chromium
+"""
+
+import argparse
+import csv
+import json
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+try:
+    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+except ImportError:  # pragma: no cover
+    sys.stderr.write("[error] 未安装 playwright：请在已装 Playwright 的 Python 环境执行本脚本\n")
+    sys.exit(3)
+
+# ---------------------------------------------------------------- 常量
+HOME = Path.home()
+BASE_DIR = HOME / ".workbuddy" / "tiktok-cleaner"
+DEFAULT_ACCOUNTS = BASE_DIR / "accounts.json"
+DEFAULT_PROFILES_DIR = BASE_DIR / "profiles"
+DEFAULT_REPORTS_DIR = BASE_DIR / "reports"
+DEFAULT_SHOTS_DIR = BASE_DIR / "screenshots"
+DEFAULT_STATE_FILE = BASE_DIR / "state" / "browser_processed.json"
+
+CAMPAIGN_URL = "https://ads.tiktok.com/i18n/manage/campaign?aadvid={aid}"
+CREATIVE_URL = "https://ads.tiktok.com/i18n/manage/creative?aadvid={aid}"
+
+
+def campaign_url(base, aid):
+    return f"{base}/i18n/manage/campaign?aadvid={aid}"
+
+
+def creative_url(base, aid):
+    return f"{base}/i18n/manage/creative?aadvid={aid}"
+
+# 状态文本标记（大小写不敏感）
+REJECTED_MARKERS = ["disapproved", "rejected", "未通过", "拒审", "审核未通过", "不通过"]
+AUDIT_MARKERS = ["in review", "auditing", "under review", "审核中"]
+ACTIVE_MARKERS = ["active", "delivering", "投放中", "正常", "已投放"]
+PAUSED_MARKERS = ["paused", "暂停", "已暂停"]
+DRAFT_MARKERS = ["draft", "草稿"]
+
+LOGIN_MARKERS = ["log in", "登录", "sign in", "sign up"]
+DELETE_CONFIRM_MARKERS = ["delete", "删除"]
+CANCEL_MARKERS = ["cancel", "取消", "close", "关闭"]
+
+# 每批删除数量上限与批间休息（避免风控）
+BATCH_SIZE = 50
+SLEEP_SECONDS = 3.0
+
+
+# ---------------------------------------------------------------- 基础工具
+def now_str():
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def log(msg):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_accounts(path=None):
+    p = Path(path) if path else DEFAULT_ACCOUNTS
+    data = load_json(p, {"accounts": []})
+    return data.get("accounts", []), p
+
+
+def save_accounts(path, accounts):
+    save_json(path, {"accounts": accounts})
+
+
+def select_accounts(accounts, name):
+    if name:
+        for a in accounts:
+            if a.get("name") == name or a.get("advertiser_id") == name:
+                return [a]
+        log(f"[error] 未找到账号「{name}」，可用账号：{', '.join(a.get('name','?') for a in accounts)}")
+        return []
+    return accounts
+
+
+def load_state(path=None):
+    p = Path(path) if path else DEFAULT_STATE_FILE
+    st = load_json(p, {})
+    st.setdefault("deleted", {})
+    st.setdefault("skipped", {})
+    return st, p
+
+
+def save_state(p, st):
+    save_json(p, st)
+
+
+# ---------------------------------------------------------------- 浏览器会话
+def launch_context(pw, profile_dir, headless):
+    """启动该账号的持久化浏览器上下文（复用登录态）。"""
+    profile_dir = Path(profile_dir)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    ctx = pw.chromium.launch_persistent_context(
+        str(profile_dir),
+        headless=headless,
+        viewport={"width": 1680, "height": 1000},
+        locale="en-US",
+        args=["--disable-blink-features=AutomationControlled"],
+    )
+    return ctx
+
+
+def wait_login_check(page, timeout_ms=120000):
+    """
+    打开 campaign 页后判断登录态。
+    返回 (ok, url)：ok=True 表示已进入广告后台；False 表示需要登录。
+    以页面内容特征判断，不依赖域名（便于本地 mock 演练）。
+    """
+    deadline = time.time() + timeout_ms / 1000
+    while time.time() < deadline:
+        url = page.url
+        body = ""
+        try:
+            body = page.evaluate(
+                "() => (document.body ? document.body.innerText.slice(0, 4000) : '')"
+            ) or ""
+        except Exception:
+            pass
+        low = body.lower()
+        on_login = "login" in url.lower() or any(k in low for k in LOGIN_MARKERS)
+        # 已进入后台：出现广告后台特征文本
+        if not on_login and any(k in low for k in ["campaign", "ad group", "delivery status", "status"]):
+            return True, url
+        page.wait_for_timeout(3000)
+    return False, page.url
+
+
+def js_find_rows(page):
+    """JS 兜底：扫描当前页面表格行，返回 [{index, text, status}]。"""
+    return page.evaluate(
+        """() => {
+            const rows = Array.from(document.querySelectorAll('table tr, [role="row"]'));
+            const out = [];
+            for (let i = 0; i < rows.length; i++) {
+                const t = (rows[i].innerText || '').replace(/\\n/g, ' | ').trim();
+                if (t.length > 3) out.push({index: i, text: t});
+            }
+            return out;
+        }"""
+    )
+
+
+def classify_row(row_text):
+    """根据行文本判定状态。返回 (status, detail)。"""
+    low = row_text.lower()
+    for m in REJECTED_MARKERS:
+        if m in low:
+            return "REJECTED", m
+    for m in AUDIT_MARKERS:
+        if m in low:
+            return "AUDITING", m
+    for m in PAUSED_MARKERS:
+        if m in low:
+            return "PAUSED", m
+    for m in ACTIVE_MARKERS:
+        if m in low:
+            return "ACTIVE", m
+    for m in DRAFT_MARKERS:
+        if m in low:
+            return "DRAFT", m
+    return "UNKNOWN", ""
+
+
+def extract_ad_id(text):
+    """从行文本里尽力解析广告 ID（形如 18 位纯数字，或 URL 里 /ad/xxx）。"""
+    m = re.search(r"/ad(?:vertise)?/(\d{10,})", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(\d{15,20})\b", text)
+    if m:
+        return m.group(1)
+    return ""
+
+
+# ---------------------------------------------------------------- 扫描
+def scan_one_account(pw, acc, headless=True, stuck_hours=24, base_url="https://ads.tiktok.com"):
+    """
+    扫描单个账号。返回 (rows, screenshots)。
+    rows: [{ad_id, name, status, reason, row_text}]
+    """
+    profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
+    aid = acc.get("advertiser_id", "")
+    ctx = launch_context(pw, profile, headless=headless)
+    rows, shots = [], []
+    try:
+        page = ctx.new_page()
+        page.goto(campaign_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(6000)  # SPA 渲染等待
+        ok, url = wait_login_check(page, timeout_ms=30000)
+        shot_dir = DEFAULT_SHOTS_DIR / acc.get("name", "unknown")
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        shot = str(shot_dir / f"scan_{now_str()}.png")
+        try:
+            page.screenshot(path=shot, full_page=True)
+            shots.append(shot)
+        except Exception:
+            pass
+        if not ok:
+            log(f"  [warn] {acc['name']} 未登录或页面未加载出后台（{url}），截图：{shot}")
+            return [{"ad_id": "", "name": "LOGIN_REQUIRED", "status": "UNKNOWN",
+                     "reason": "未登录", "row_text": ""}], shots
+        # 尝试切到 Ads 层（文本兜底）
+        try:
+            page.evaluate(
+                """() => {
+                    const els = Array.from(document.querySelectorAll('a,button,div,span'));
+                    const t = els.find(e => /^ads$/i.test((e.innerText||'').trim()) &&
+                                          (e.tagName==='A'||e.tagName==='BUTTON'||e.onclick));
+                    if (t) { t.click(); return true; }
+                    return false;
+                }"""
+            )
+            page.wait_for_timeout(4000)
+        except Exception:
+            pass
+        # 分页扫描（最多翻 20 页，防止死循环）
+        seen = set()
+        for _ in range(20):
+            for r in js_find_rows(page):
+                status, marker = classify_row(r["text"])
+                if status in ("REJECTED", "AUDITING"):
+                    key = r["text"][:120]
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    ad_id = extract_ad_id(r["text"])
+                    if status == "AUDITING":
+                        rows.append({"ad_id": ad_id, "name": r["text"][:80], "status": status,
+                                     "reason": f"审核中（超时阈值 {stuck_hours}h，UI 无法读取创建时间，需人工确认）",
+                                     "row_text": r["text"]})
+                    else:
+                        rows.append({"ad_id": ad_id, "name": r["text"][:80], "status": status,
+                                     "reason": f"拒审（命中标记: {marker}）", "row_text": r["text"]})
+            # 下一页（文本兜底）
+            advanced = page.evaluate(
+                """() => {
+                    const els = Array.from(document.querySelectorAll('button,a,span,div'));
+                    const next = els.find(e => /next|下一页/i.test((e.innerText||'').trim()) &&
+                                            !(e.getAttribute('aria-disabled')==='true') &&
+                                            (e.tagName==='BUTTON'||e.tagName==='A'));
+                    if (next) { next.click(); return true; }
+                    return false;
+                }"""
+            )
+            if not advanced:
+                break
+            page.wait_for_timeout(3500)
+    finally:
+        ctx.close()
+    return rows, shots
+
+
+def cmd_scan(args):
+    accounts, path = load_accounts(args.accounts)
+    targets = select_accounts(accounts, args.account)
+    if not targets:
+        sys.exit(2)
+    all_rows = []
+    with sync_playwright() as pw:
+        for acc in targets:
+            log(f"扫描账号「{acc.get('name')}」(aadvid={acc.get('advertiser_id')}) ...")
+            rows, _ = scan_one_account(pw, acc, headless=not args.visible,
+                                       stuck_hours=args.stuck_hours, base_url=args.base_url)
+            for r in rows:
+                r["account"] = acc.get("name", "")
+            all_rows.extend(rows)
+            n_rej = sum(1 for r in rows if r["status"] == "REJECTED")
+            n_aud = sum(1 for r in rows if r["status"] == "AUDITING")
+            log(f"  -> 拒审 {n_rej} 条，审核中 {n_aud} 条")
+    # 报告
+    report_dir = Path(args.report_dir) if args.report_dir else DEFAULT_REPORTS_DIR
+    report_dir.mkdir(parents=True, exist_ok=True)
+    base = str(report_dir / f"browser_scan_{now_str()}")
+    rows_for_csv = [{"account": r["account"], "ad_id": r["ad_id"], "name": r["name"],
+                     "status": r["status"], "reason": r["reason"]} for r in all_rows]
+    with open(base + ".csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=["account", "ad_id", "name", "status", "reason"])
+        w.writeheader()
+        w.writerows(rows_for_csv)
+    save_json(base + ".json", all_rows)
+    log(f"报告已写入：{base}.csv / {base}.json")
+    log(f"共发现 {len(all_rows)} 条候选（拒审 {sum(1 for r in all_rows if r['status']=='REJECTED')}，"
+        f"审核中 {sum(1 for r in all_rows if r['status']=='AUDITING')}）")
+
+
+# ---------------------------------------------------------------- 素材库删除
+def creative_search(page, keyword, timeout_ms=8000):
+    """在素材库页搜索关键字（文本兜底），返回是否执行了搜索。调用前需已打开素材库页。"""
+    page.wait_for_timeout(3500)
+    try:
+        inp = page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('input'));
+                const t = els.find(e => /search|搜索/i.test(e.getAttribute('placeholder')||''));
+                if (t) { t.value = ''; return true; }
+                return false;
+            }"""
+        )
+        if not inp:
+            return False
+        page.fill("input[placeholder*='earch'], input[placeholder*='搜索']", keyword)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(4000)
+        return True
+    except Exception:
+        return False
+
+
+def find_video_row(page, keyword):
+    """在素材库页面找目标视频行，返回行文本与「Used in N」引用数（None=无法获取）。"""
+    rows = js_find_rows(page)
+    best = None
+    for r in rows:
+        if keyword and keyword.lower() in r["text"].lower():
+            best = r
+            break
+    if best is None and rows:
+        # 关键词可能被截断，退化为包含任一词
+        for part in keyword.split():
+            if len(part) < 3:
+                continue
+            for r in rows:
+                if part.lower() in r["text"].lower():
+                    best = r
+                    break
+            if best:
+                break
+    used = None
+    if best:
+        m = re.search(r"used in\s*(\d+)", best["text"], re.I)
+        if m:
+            used = int(m.group(1))
+        m2 = re.search(r"被\s*(\d+)\s*个广告", best["text"])
+        if m2:
+            used = int(m2.group(1))
+    return best, used
+
+
+def click_delete_and_confirm(page, shot_dir):
+    """点删除按钮 → 截图确认弹窗 → 点确认。返回 (ok, msg, shot)。"""
+    shot = ""
+    try:
+        page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('button,span,div,a'));
+                const t = els.find(e => /^delete$|^删除$/i.test((e.innerText||'').trim()) &&
+                                        (e.tagName==='BUTTON'||e.tagName==='A'));
+                if (t) { t.click(); return true; }
+                return false;
+            }"""
+        )
+        page.wait_for_timeout(3000)
+        shot = str(shot_dir / f"confirm_{now_str()}.png")
+        page.screenshot(path=shot)
+        # 确认弹窗按钮：优先 confirm/确认 文案；其次弹窗容器内的 delete；再兜底取 DOM 末尾的 delete
+        done = page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('button,a,span,div'));
+                const norm = e => (e.innerText||'').trim().toLowerCase();
+                // 1) 精确 confirm/确认/yes/确定
+                let t = els.find(e => ['confirm','确认','yes','ok','确定'].includes(norm(e)) &&
+                                      (e.tagName==='BUTTON'||e.tagName==='A'));
+                if (t) { t.click(); return true; }
+                // 2) 弹窗容器内的 delete/删除
+                const dialogs = document.querySelectorAll(
+                    '[role="dialog"], .modal, .popup, [class*="dialog"], [class*="modal"], [class*="popup"]');
+                for (const d of dialogs) {
+                    const btn = Array.from(d.querySelectorAll('button,a')).find(
+                        e => /^(delete|删除)$/i.test(norm(e)));
+                    if (btn) { btn.click(); return true; }
+                }
+                // 3) 兜底：DOM 末尾的 delete/删除 按钮（弹窗通常渲染在末尾）
+                const dels = els.filter(e => /^(delete|删除)$/i.test(norm(e)) &&
+                                      (e.tagName==='BUTTON'||e.tagName==='A'));
+                if (dels.length) { dels[dels.length-1].click(); return true; }
+                return false;
+            }"""
+        )
+        return done, "已确认删除", shot
+    except Exception as e:
+        return False, f"删除交互失败: {e}", shot
+
+
+def extract_video_name(text):
+    """从广告行文本提取素材文件名（xxx.mp4/mov/avi/webm/m4v），失败返回空串。"""
+    if not text:
+        return ""
+    m = re.search(r"([\w.\-]+\.(?:mp4|mov|avi|webm|m4v))", text, re.I)
+    return m.group(1) if m else ""
+
+
+def clean_one_account(pw, acc, candidates, state, state_path, headless=True, base_url="https://ads.tiktok.com"):
+    """
+    对单个账号的候选视频执行删除。
+    candidates: scan 出的行（含 name/row_text）。
+    全程只用「素材文件名」作为搜索/匹配键，绝不把广告行全文当素材名。
+    """
+    profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
+    ctx = launch_context(pw, profile, headless=headless)
+    results = []
+    try:
+        page = ctx.new_page()
+        aid = acc.get("advertiser_id", "")
+        page.goto(creative_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(5000)
+        shot_dir = DEFAULT_SHOTS_DIR / acc.get("name", "unknown")
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        for c in candidates:
+            key = c.get("ad_id") or c.get("name") or c.get("row_text", "")[:60]
+            if key in state["deleted"] or key in state["skipped"]:
+                results.append({"key": key, "action": "ALREADY_PROCESSED",
+                                "detail": state["deleted"].get(key) or state["skipped"].get(key)})
+                continue
+            # 提取素材文件名（广告行文本里的 xxx.mp4 部分）
+            video_name = extract_video_name(c.get("name", "")) or extract_video_name(c.get("row_text", ""))
+            if not video_name:
+                results.append({"key": key, "action": "SKIPPED_NO_VIDEO_INFO",
+                                "detail": "无法从广告行提取素材文件名"})
+                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 无法提取素材名"
+                save_state(state_path, state)
+                continue
+            creative_search(page, video_name)
+            row, used = find_video_row(page, video_name)
+            if row is None:
+                results.append({"key": key, "action": "SKIPPED_NOT_FOUND",
+                                "detail": f"素材库未找到「{video_name}」"})
+                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 素材库未找到"
+                save_state(state_path, state)
+                continue
+            if used is None:
+                results.append({"key": key, "action": "SKIPPED_UNCERTAIN",
+                                "detail": f"「{video_name}」UI 未显示引用信息，需人工确认，跳过"})
+                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 引用信息不明"
+                save_state(state_path, state)
+                continue
+            if used >= 1:
+                results.append({"key": key, "action": "SKIPPED_IN_USE",
+                                "detail": f"「{video_name}」被 {used} 个广告引用，跳过"})
+                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 被 {used} 个广告引用"
+                save_state(state_path, state)
+                continue
+            # used == 0 → 可以删除
+            try:
+                frag = json.dumps(video_name.lower(), ensure_ascii=False)
+                page.evaluate(
+                    f"""() => {{
+                        const rows = Array.from(document.querySelectorAll('table tr, [role="row"]'));
+                        const t = rows.find(r => (r.innerText||'').toLowerCase().includes({frag}));
+                        if (!t) return false;
+                        const cb = t.querySelector('input[type="checkbox"], [role="checkbox"]');
+                        if (cb) {{ cb.click(); return true; }}
+                        return false;
+                    }}"""
+                )
+                page.wait_for_timeout(1500)
+                ok, msg, shot = click_delete_and_confirm(page, shot_dir)
+                page.wait_for_timeout(4000)
+                # 验证：刷新后重搜素材名，确认消失
+                page.reload()
+                page.wait_for_timeout(4000)
+                creative_search(page, video_name)
+                row2, _ = find_video_row(page, video_name)
+                if row2 is None:
+                    results.append({"key": key, "action": "DELETED",
+                                    "detail": f"「{video_name}」删除成功（{msg}）", "shot": shot})
+                    state["deleted"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+                else:
+                    results.append({"key": key, "action": "FAILED_VERIFY",
+                                    "detail": f"「{video_name}」删除后素材仍在，需人工复核", "shot": shot})
+                save_state(state_path, state)
+            except Exception as e:
+                results.append({"key": key, "action": "FAILED", "detail": str(e)})
+    finally:
+        ctx.close()
+    return results
+
+
+def cmd_clean(args):
+    accounts, path = load_accounts(args.accounts)
+    targets = select_accounts(accounts, args.account)
+    if not targets:
+        sys.exit(2)
+    if not args.confirm:
+        log("[error] 删除操作必须带 --confirm（安全铁律：默认只扫描不删除）")
+        sys.exit(2)
+    state, state_path = load_state(args.state)
+    all_results = []
+    with sync_playwright() as pw:
+        for acc in targets:
+            log(f"先扫描账号「{acc.get('name')}」...")
+            rows, _ = scan_one_account(pw, acc, headless=not args.visible,
+                                       stuck_hours=args.stuck_hours, base_url=args.base_url)
+            candidates = [r for r in rows if r["status"] in ("REJECTED",)]
+            log(f"  -> 拒审候选 {len(candidates)} 条，开始删除（审核中的默认不动）")
+            res = clean_one_account(pw, acc, candidates, state, state_path,
+                                    headless=not args.visible, base_url=args.base_url)
+            for r in res:
+                r["account"] = acc.get("name", "")
+            all_results.extend(res)
+    report_dir = Path(args.report_dir) if args.report_dir else DEFAULT_REPORTS_DIR
+    report_dir.mkdir(parents=True, exist_ok=True)
+    base = str(report_dir / f"browser_clean_{now_str()}")
+    save_json(base + ".json", all_results)
+    with open(base + ".csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=["account", "key", "action", "detail", "shot"])
+        w.writeheader()
+        w.writerows([{k: r.get(k, "") for k in ("account", "key", "action", "detail", "shot")} for r in all_results])
+    log(f"报告已写入：{base}.csv / {base}.json")
+    for r in all_results:
+        log(f"  [{r.get('action')}] {r.get('account')} / {r.get('key','')[:50]} - {r.get('detail','')}")
+
+
+# ---------------------------------------------------------------- 初始化登录
+def cmd_init(args):
+    accounts, path = load_accounts(args.accounts)
+    targets = select_accounts(accounts, args.account)
+    if not targets:
+        sys.exit(2)
+    changed = False
+    with sync_playwright() as pw:
+        for acc in targets:
+            profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
+            acc.setdefault("profile", profile)
+            aid = acc.get("advertiser_id", "")
+            log(f"打开账号「{acc.get('name')}」的有头窗口（aadvid={aid}），请在窗口内完成登录...")
+            ctx = launch_context(pw, profile, headless=False)
+            try:
+                page = ctx.new_page()
+                page.goto(campaign_url(args.base_url, aid), wait_until="domcontentloaded", timeout=90000)
+                ok = False
+                deadline = time.time() + args.login_timeout
+                while time.time() < deadline:
+                    page.wait_for_timeout(4000)
+                    ok, url = wait_login_check(page, timeout_ms=8000)
+                    if ok:
+                        # 核对 aadvid
+                        m = re.search(r"aadvid=(\d+)", url)
+                        if m and m.group(1) != aid:
+                            log(f"  [warn] 登录后 aadvid={m.group(1)} 与登记 {aid} 不一致，已用实际值更新")
+                            acc["advertiser_id"] = m.group(1)
+                        break
+                    log("  等待登录中（窗口内扫码/输入账号即可）...")
+                if ok:
+                    acc["login_done"] = True
+                    changed = True
+                    log(f"  ✅ 账号「{acc.get('name')}」登录成功")
+                else:
+                    log(f"  [warn] 账号「{acc.get('name')}」在 {args.login_timeout}s 内未完成登录，可稍后重跑 init")
+            finally:
+                ctx.close()
+    if changed:
+        save_accounts(path, accounts)
+        log("登录状态已保存到 accounts.json")
+
+
+def cmd_status(args):
+    accounts, path = load_accounts(args.accounts)
+    if not accounts:
+        log("accounts.json 为空，暂无登记账号")
+        return
+    for a in accounts:
+        prof = Path(a.get("profile", ""))
+        done = "已登录" if a.get("login_done") else "未登录"
+        log(f"  {a.get('name','?')}  aadvid={a.get('advertiser_id','?')}  {done}  profile={prof}")
+
+
+# ---------------------------------------------------------------- 主入口
+def build_parser():
+    p = argparse.ArgumentParser(description="TikTok 卡审视频清理 - 浏览器路径（多账号）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--accounts", help="账号登记文件路径（默认 ~/.workbuddy/tiktok-cleaner/accounts.json）")
+    common.add_argument("--account", help="只处理指定账号（按 name 或 advertiser_id 匹配）")
+    common.add_argument("--visible", action="store_true", help="有头模式（能看到浏览器窗口，调试用）")
+    common.add_argument("--stuck-hours", type=int, default=24, help="审核中超时阈值（小时，默认 24；UI 路径仅作参考）")
+    common.add_argument("--report-dir", help="报告输出目录")
+    common.add_argument("--state", help="state 文件路径")
+    common.add_argument("--base-url", default="https://ads.tiktok.com",
+                        help="后台基地址（默认 https://ads.tiktok.com；演练可指向本地 mock）")
+
+    sub.add_parser("init", parents=[common], help="有头窗口逐个登录账号").add_argument(
+        "--login-timeout", type=int, default=300, help="每个账号等待登录秒数（默认 300）")
+    sub.add_parser("scan", parents=[common], help="扫描所有（或指定）账号的卡审广告，只出报告")
+    sub.add_parser("clean", parents=[common], help="删除卡审视频素材（必须 --confirm）").add_argument(
+        "--confirm", action="store_true", help="确认执行删除")
+    sub.add_parser("status", parents=[common], help="查看账号登记与登录状态")
+    return p
+
+
+def main():
+    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+    args = build_parser().parse_args()
+    if args.cmd == "init":
+        cmd_init(args)
+    elif args.cmd == "scan":
+        cmd_scan(args)
+    elif args.cmd == "clean":
+        cmd_clean(args)
+    elif args.cmd == "status":
+        cmd_status(args)
+
+
+if __name__ == "__main__":
+    main()

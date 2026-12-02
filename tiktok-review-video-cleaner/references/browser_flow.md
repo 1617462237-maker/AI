@@ -1,68 +1,117 @@
-# 浏览器自动化流程（无 API Token 时的兜底路径）
+# 浏览器路径详细流程（多账号）
 
-适用：没有 TikTok Marketing API 权限，但本机浏览器（Playwright 持久化 profile）保留着 ads.tiktok.com 登录态。
+驱动脚本：`scripts/tiktok_browser_cleaner.py`（基于 Playwright `launch_persistent_context`，
+每个账号一个独立 Profile 目录，登录态互不干扰）。
 
-前置：先加载 `browser-agent` 技能，按该技能说明启动常驻服务（Playwright chromium，复用用户数据目录 `user-data-dir`，确保已登录 TikTok Ads Manager）。
+依赖：Playwright 已安装的 Python 环境（如 `~/.workbuddy/binaries/python/envs/default`），
+首次需 `playwright install chromium`。
 
-## 0. 总体原则
+## 0. 账号模型
 
-- 每一步动作后立即 snapshot/screenshot 验证结果，再决定下一步。
-- 任何「删除」动作前先截图留证，删除后刷新页面确认素材消失。
-- 选择器（CSS）失效时，一律改用 JS 文本匹配兜底（见 §5）。
-- UI 模式下拿不到「审核中」广告的创建时间 → **只处理明确拒审的广告**；若页面能看到时间列，再按 `stuck_hours` 开启超时判定。
+`~/.workbuddy/tiktok-cleaner/accounts.json`：
 
-## 1. 进入广告列表
+```json
+{
+  "accounts": [
+    {"name": "账号1", "advertiser_id": "7711274679440490497",
+     "profile": "C:/Users/HP/.workbuddy/tiktok-cleaner/profiles/account_1",
+     "login_done": false, "note": ""}
+  ]
+}
+```
 
-1. 打开：`https://ads.tiktok.com/i18n/manage/campaign?aadvid=<广告主ID>`（广告主 ID 取自 URL `aadvid=`，用户当前账号 `7711274679440490497`）。
-2. 等待表格渲染：等待出现包含「Campaign / 广告」文本的表格区，或等待 `.campaign-table` 类元素（不同版本类名可能变化，以文本兜底为准）。
-3. 若出现地域/语言选择或账号切换页，按当前已登录账号继续即可。
+- `name`：账号别名（中文/英文均可，用于报告与截图目录）
+- `advertiser_id`：后台 URL `aadvid=` 参数值；init 登录成功后会自动核对修正
+- `profile`：持久化目录。**一个账号一个目录**，绝对不要复用（复用会串号）
+- `login_done`：init 成功登录后置 true
 
-## 2. 筛选卡审广告
+新增账号流程：在 `accounts` 数组追加一条（profile 用 `account_N` 递增）→ 跑 `init` 登录一次 → 完成。
 
-1. 找到状态筛选器（通常表头「Status / 状态」旁有筛选按钮），勾选：
-   - 「未通过 / Disapproved / Rejected / 拒审」（处理）
-   - 「审核中 / In Review / Auditing」（仅当能读取创建时间时纳入超时判定）
-2. 若 UI 没有明确的拒审筛选项，退化为：加载完整广告列表，逐行用文本匹配查找状态徽标文本（`Disapproved`、`Rejected`、`未通过`、`拒审`）。
-3. 逐条提取：广告 ID（行内可见或通过行链接 `.../ad/<ad_id>` 解析）、广告名、状态、创建时间（如有）。
-4. 汇总成候选清单（本地 JSON），格式与 API 路径报告一致（`ad_id, ad_name, reason=REJECTED` 等）。
+## 1. init：首次登录（有头窗口）
 
-## 3. 提取广告引用的视频
+```
+python tiktok_browser_cleaner.py init [--account 账号名] [--login-timeout 300]
+```
 
-对每条候选广告：
+每个未登录账号依次弹出可见浏览器窗口 → 人工登录 → 脚本检测登录成功
+（页面出现广告后台特征文本且非登录页）→ 核对 aadvid → 标记 login_done。
 
-1. 点击进入广告编辑/详情页，定位视频素材组件。
-2. 从视频组件中读取视频文件名；若有「素材库 ID / video_id」直接记录，否则记录文件名作为匹配键。
-3. 关闭详情页回到列表，处理下一条。
-4. 若详情页过重难以自动化，可跳过素材定位，改为在素材库页按「被拒审广告使用」间接定位（见 §4 兜底）。
+登录超时（默认 300s/账号）未完成时跳过该账号，可重跑 init 补登录。
 
-## 4. 到素材库删除视频
+## 2. scan：巡检（无头，只读）
 
-1. 进入素材库：`https://ads.tiktok.com/i18n/manage/creative?aadvid=<广告主ID>`（或后台「Assets → Videos」菜单）。
-2. 用素材名/文件名搜索目标视频（优先用从广告详情提取的文件名）。
-3. **删除前检查**：确认该视频只被卡审广告引用。若素材库行上有「被 N 个广告使用」提示且 N>1，或不确定引用关系 → 跳过该视频，在报告中记 `SKIPPED_IN_USE_UNCERTAIN`。
-4. 勾选目标视频（单条或多条，**每批 ≤ 50**），点击删除（Delete / 删除）。
-5. 确认弹窗：截图留证 → 点击确认。
-6. 刷新素材库，确认目标视频已消失；仍在则记 `FAILED` 并截图。
-7. 批间等待 ≥ 3 秒，避免风控。
+```
+python tiktok_browser_cleaner.py scan [--account X] [--visible]
+```
 
-## 5. 选择器失效的兜底
+流程：打开 `https://ads.tiktok.com/i18n/manage/campaign?aadvid=<ID>` →
+等待 SPA 渲染 → 尝试切到 Ads 层（文本兜底）→ JS 遍历 `table tr / [role="row"]` →
+按状态文本分类 → 翻页（Next 按钮文本兜底，最多 20 页）→ 写报告 + 全页截图。
 
-TikTok 后台改版频繁，CSS 选择器经常失效。统一策略：
+状态判定（`classify_row`，大小写不敏感）：
 
-1. 首选 CSS 选择器；
-2. 失败 → 用 `page.evaluate` + JS 遍历 DOM，按 `innerText` 精确/包含匹配目标文本（按钮文案、状态文案、文件名），返回元素信息（tag、text、坐标）；
-3. 再失败 → 全页 snapshot（截图 + 可访问性树文本），人工判断当前页面状态后重新规划；
-4. 连续 3 次无法定位 → 停止，把卡点写入报告，不要盲试（避免误点危险按钮）。
+| 命中文本 | 分类 |
+|----------|------|
+| Disapproved / Rejected / 未通过 / 拒审 | **REJECTED（候选）** |
+| In review / Auditing / 审核中 | AUDITING（候选，需人工确认超时） |
+| Active / Delivering / 投放中 | ACTIVE（不动） |
+| Paused / 暂停 | PAUSED（不动） |
+| Draft / 草稿 | DRAFT（不动） |
+
+UI 路径拿不到审核中广告的创建时间，因此**审核超时判定降级为「列出 + 人工确认」**；
+`clean` 只处理明确拒审的广告。
+
+## 3. clean：删除（必须 --confirm）
+
+```
+python tiktok_browser_cleaner.py clean --account X --confirm
+```
+
+对每条拒审候选：
+
+1. 从广告行文本提取素材文件名（正则 `[\w.\-]+\.(mp4|mov|avi|webm|m4v)`）
+2. 素材库 `https://ads.tiktok.com/i18n/manage/creative?aadvid=<ID>` 搜索框填入素材名并回车
+3. 定位素材行，解析引用数：
+   - `Used in N` / `被 N 个广告使用`，N≥1 → `SKIPPED_IN_USE`（跳过）
+   - 解析不到 → `SKIPPED_UNCERTAIN`（跳过，安全优先）
+   - N=0 → 继续删除
+4. 勾选该行 checkbox → 点 Delete → **确认弹窗截图**（`screenshots/<账号>/confirm_*.png`）
+   → 点确认按钮（定位顺序：confirm/确认 → 弹窗容器内 delete → DOM 末尾 delete）
+5. reload 素材库 → 重搜素材名 → 消失则 `DELETED`，仍在则 `FAILED_VERIFY`（截图留证）
+6. 结果写 state（`deleted`/`skipped` 两个表，幂等），重复运行全部 `ALREADY_PROCESSED`
+
+## 4. 选择器失效兜底策略
+
+TikTok 后台改版频繁，脚本所有交互都以「文本匹配 JS」兜底：
+
+1. 首选 CSS 选择器（搜索框 `input[placeholder*=earch]` 等）
+2. 失败 → `page.evaluate` + JS 遍历 DOM，按 `innerText` 精确/包含匹配目标文本
+3. 再失败 → 全页截图写入报告，人工判断
+4. 连续 3 次无法定位 → 停止，把卡点写入报告，不盲试（避免误点危险按钮）
+
+## 5. 本地演练（mock UI）
+
+`scripts/mock_tiktok_ui.py` 模拟广告列表 + 素材库（含勾选→Delete→Confirm→行消失→持久化）：
+
+```
+python scripts/mock_tiktok_ui.py --port 18766     # 终端 1
+python tiktok_browser_cleaner.py scan  --base-url http://127.0.0.1:18766   # 终端 2
+python tiktok_browser_cleaner.py clean --confirm --base-url http://127.0.0.1:18766
+```
+
+预期结果：拒审且未引用 → DELETED；拒审但被 3 个广告引用 → SKIPPED_IN_USE；
+正常/暂停 → 不出现。重跑 → 全部 ALREADY_PROCESSED。
 
 ## 6. 产物
 
-- 每次执行写报告到 `~/.workbuddy/tiktok-cleaner/reports/browser_YYYYMMDD_HHMMSS.json`：
-  - 每行：`video_id_or_name, reason, referencing_ad_ids, action`（`DELETED` / `SKIPPED_IN_USE_UNCERTAIN` / `FAILED`），附每步截图路径。
-- 删除成功的素材名记入 `~/.workbuddy/tiktok-cleaner/state/processed.json` 的 `deleted`（键为素材名/ID，幂等）。
+- 报告：`~/.workbuddy/tiktok-cleaner/reports/browser_scan_*.csv/json`、`browser_clean_*.csv/json`
+- 截图：`~/.workbuddy/tiktok-cleaner/screenshots/<账号>/scan_*.png`（扫描留证）、`confirm_*.png`（删除弹窗留证）
+- 状态：`~/.workbuddy/tiktok-cleaner/state/browser_processed.json`（`deleted`/`skipped` 幂等表）
 
-## 7. 安全红线（浏览器路径同样适用）
+## 7. 多账号批量注意事项
 
-- 只在素材库删视频，不碰广告/广告组/广告系列的任何开关或删除按钮。
-- 不确定引用关系 → 跳过，不删除。
-- 弹窗内容必须截图；确认按钮文案必须匹配（确认/Delete/删除），误点即事故。
-- 无 token 时无法调用 API 做精确引用检查，因此「被 N 个广告使用」任何 N≥1 的不确定性都按跳过处理，除非素材库明确显示使用数为 0 或只显示单个已拒审广告。
+- 多账号串行处理（一个账号完成后再下一个），避免并发触发风控
+- 每个账号独立 Profile 目录 + 独立截图子目录 + 报告带 `account` 列
+- 账号登录态可能过期：scan 时若检测到未登录，会在报告中记 `LOGIN_REQUIRED`，
+  重跑 `init` 补登录即可，**绝不绕过登录检测直接操作**
+- 不同账号若需要不同代理 IP（防关联），可在后续版本给账号登记加 `proxy` 字段

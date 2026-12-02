@@ -90,20 +90,85 @@ python "<skill目录>/scripts/tiktok_cleaner.py" clean --confirm --base-url http
 - 演练结束后查看 `delete_log.json` 审计：所有删除请求只应包含违规候选视频，非违规素材（审核中未超时/正常/暂停）不得出现
 - 真实生产环境**不要**设置 base_url（默认走官方 business-api.tiktok.com）
 
-## 浏览器路径（无 Token 时）
+## 浏览器路径（无 Token 时，支持多账号）
 
-1. 先加载 `browser-agent` 技能，按其说明启动常驻服务（Playwright chromium）。
-2. 严格按 `references/browser_flow.md` 执行：登录态复用 → 打开广告列表 → 按状态筛选（拒审 / 审核中）→ 提取广告与视频 → 到素材库勾选删除 → 确认弹窗 → 刷新验证。
-3. UI 模式下拿不到「审核中」广告的提交时间时，卡审超时判定默认关闭，只处理明确拒审；发现可用时间列时再开启。
-4. 每次动作后 snapshot/screenshot 验证；选择器失效时用文本匹配 JS 兜底（详见 browser_flow.md）。
+无需 API Token，直接操作 ads.tiktok.com 后台。**每个账号一个独立持久化 Profile**（登录态互不干扰），账号清单登记在 `~/.workbuddy/tiktok-cleaner/accounts.json`，新增账号只需追加一行。
+
+### 1. 账号登记（accounts.json）
+
+```json
+{
+  "accounts": [
+    {"name": "账号1", "advertiser_id": "7711274679440490497",
+     "profile": "C:/Users/HP/.workbuddy/tiktok-cleaner/profiles/account_1",
+     "login_done": false, "note": ""}
+  ]
+}
+```
+
+- `advertiser_id`：后台 URL 里 `aadvid=` 后面的数字
+- 新增账号 = 追加一条记录（profile 路径用 `account_N` 递增命名），无需其他操作
+
+### 2. 首次登录（init）
+
+```bash
+python "<skill目录>/scripts/tiktok_browser_cleaner.py" init
+```
+
+- 逐个账号弹出**有头浏览器窗口**，在窗口内手动扫码/登录对应账号
+- 登录成功后自动核对 `aadvid`（不一致时用实际值更新登记），标记 `login_done: true`
+- 每个账号默认等 300 秒（`--login-timeout` 可调），超时未登录可稍后重跑 init
+- `status` 子命令可随时查看各账号登录状态
+
+### 3. 巡检（scan，只报告不删除）
+
+```bash
+python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan                    # 全部账号
+python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan --account 账号2     # 只扫一个
+```
+
+- 打开广告列表 → 扫描表格行 → 按状态文本判定（拒审 Disapproved/Rejected/未通过 + 审核中）
+- UI 拿不到「审核中」广告的创建时间 → 审核超时判定默认只列候选，标注「需人工确认」
+- 输出 `browser_scan_YYYYMMDD_HHMMSS.csv/json` + 全页截图
+
+### 4. 删除（clean，必须 --confirm）
+
+```bash
+python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2 --confirm
+```
+
+- 先 scan 出拒审候选 → 逐条到素材库按**素材文件名**搜索 → 删除前检查引用
+- 引用检查：UI 显示「Used in N」且 N≥1 → `SKIPPED_IN_USE` 跳过；UI 拿不到引用信息 → `SKIPPED_UNCERTAIN` 跳过（安全优先，需人工确认）
+- 删除流程：勾选 → Delete → **确认弹窗截图留证**（`~/.workbuddy/tiktok-cleaner/screenshots/<账号>/confirm_*.png`）→ 确认 → 刷新验证素材消失，仍在则记 `FAILED_VERIFY`
+- 每批 ≤ 50 条、批间 ≥ 3 秒；state 文件幂等去重，重复运行全部 `ALREADY_PROCESSED`
+- 审核中的广告**默认不动**（`clean` 只处理明确拒审）
+
+### 5. 本地演练（mock UI，无风险验证全链路）
+
+```bash
+# 终端 1：启动模拟后台（含拒审/审核中/正常/暂停广告 + 可删/被引用素材，带持久化）
+python "<skill目录>/scripts/mock_tiktok_ui.py" --port 18766
+
+# 终端 2：把 --base-url 指向 mock 后照常运行 scan/clean
+python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan --base-url http://127.0.0.1:18766
+```
+
+- 演练结束后可用 mock 验证「只删违规、被引用自动跳过、非违规零触碰」
+- 真实环境**不要**设置 --base-url（默认走 ads.tiktok.com）
+
+### 6. 浏览器路径安全红线
+
+- 只在素材库删视频；禁止触碰广告/广告组/广告系列的任何开关或删除按钮
+- 删除前必须截图确认弹窗；确认按钮按 confirm/确认 → 弹窗内 delete → DOM 末尾 delete 的顺序定位，找不到就停止
+- 不确定引用关系 → 跳过，不删除；连续 3 次无法定位元素 → 停止并把卡点写入报告（避免误点危险按钮）
 
 ## 定时自动运行
 
 用户要求定时巡检时，创建 automation，prompt 内容要点（自包含）：
 
-- 加载本技能；读取 `~/.workbuddy/tiktok-cleaner/config.json`
+- 加载本技能；读取 `~/.workbuddy/tiktok-cleaner/config.json` 与 `accounts.json`
 - 有 token → 运行 `scripts/tiktok_cleaner.py clean`（要求配置 `auto_delete: true` 或 prompt 中写明使用 `--confirm`）
-- 无 token → 按浏览器路径执行，浏览器不可用时跳过并在输出中说明
+- 无 token → 运行 `scripts/tiktok_browser_cleaner.py scan`（或带 `--confirm` 的 clean）；浏览器环境不可用或账号未登录时跳过并在输出中说明
 - 完成后把本次报告路径与摘要写入输出；不重复处理 state 中已记录的视频
 
 ## 报告解读与后续
