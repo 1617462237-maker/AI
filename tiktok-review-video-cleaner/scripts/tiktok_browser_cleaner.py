@@ -640,15 +640,23 @@ def rejected_segments_hit(material_name, rejected_names):
     return hits
 
 
-def collect_material_pages(page, max_pages=100, collect_all=True):
+def collect_material_pages(page, max_pages=100, collect_all=True, on_page=None):
     """翻页收集素材列表。collect_all=True 时逐页点击 .pager 页码按钮收集全部素材。
 
     页面 JS 会为列表请求自动附加签名（自研 fetch 会 404/400），因此先挂
     响应监听再 reload，确保第一页响应也被捕获。
     返回 [{"material_name", "video_material_id", "related_creative_nums", "create_time", "page"}]。
+    on_page: 可选回调，每捕获一页响应调用 on_page(已见页数, 已收集素材数)，供进度面板实时上报。
     """
     collected = {}
     pages_seen = set()
+
+    def _report_page():
+        if on_page:
+            try:
+                on_page(len(pages_seen), len(collected))
+            except Exception:
+                pass
 
     def on_resp(resp):
         if MATERIAL_LIST_PATH not in resp.url or resp.status != 200:
@@ -659,6 +667,7 @@ def collect_material_pages(page, max_pages=100, collect_all=True):
             return
         p = j.get("data", {}).get("pagination", {}) or {}
         pages_seen.add(p.get("page") or 1)
+        _report_page()
         for r in j.get("data", {}).get("table", []):
             name = r.get("material_name") or ""
             mid = str(r.get("video_material_id") or "")
@@ -910,9 +919,9 @@ def confirm_delete_modal(page):
     return True
 
 
-def clean_one_account(pw, acc, candidates, state, state_path, headless=True, base_url="https://ads.tiktok.com"):
-    """
-    对单个账号执行「拒审广告 → 违规素材」删除（2026-12-02 跑通流程，v3 修订）。
+def clean_one_account(pw, acc, candidates, state, state_path, headless=True,
+                      base_url="https://ads.tiktok.com", progress=None):
+    """对单个账号执行「拒审广告 → 违规素材」删除（2026-12-02 跑通流程，v3 修订）。
 
     流程：
       1. 创意页被动监听 ad/list，收集所有拒审广告的 creative_video_name 素材名
@@ -925,13 +934,32 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
          删除会让后页行前移进本页，故页内循环到无可见目标才进下一页；
          一轮扫完仍有剩余 → 重新收集剩余目标最新页码再扫，最多 3 轮）
       5. 最终验证：重新全量收集素材库对比，诚实报告 DELETED / FAILED_VERIFY
+
+    progress: 可选回调 progress({"stage": ..., "ts": ..., ...数据字段})，
+        供进度面板实时上报（batch 脚本传入，单跑时可省略）。
     """
     profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
     ctx = launch_context(pw, profile, headless=headless)
     results = []
+
+    def rep(stage, **kw):
+        """进度上报（面板实时刷新），异常不影响主流程。"""
+        if progress:
+            try:
+                progress({"stage": stage, "ts": time.time(), **kw})
+            except Exception:
+                pass
+
+    def counts():
+        d = sum(1 for r in results if r.get("action") == "DELETED")
+        f = sum(1 for r in results if r.get("action") == "FAILED_VERIFY")
+        s = sum(1 for r in results if r.get("action") == "SKIPPED_IN_USE")
+        return d, f, s
+
     try:
         page = ctx.new_page()
         aid = acc.get("advertiser_id", "")
+        rep("start", msg="打开创意页拉取拒审/卡审名单")
         # 1) 创意页拉取拒审广告素材名单
         page.goto(creative_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
         page.wait_for_timeout(8000)
@@ -950,6 +978,8 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
         log(f"[{acc.get('name')}] 拒审/卡审广告引用素材名 {len(rejected_names)} 个"
             f"（拒审 {n_rej} 个、卡审 {n_stk} 个）: "
             f"{', '.join(list(rejected_names)[:12])}{'...' if len(rejected_names) > 12 else ''}")
+        rep("rejected_list", rejected=len(rejected_names), rej=n_rej, stk=n_stk,
+            msg=f"拒审/卡审名单 {len(rejected_names)} 个（拒审 {n_rej}、卡审 {n_stk}）")
         if not rejected_names:
             return [{"key": "no_rejected", "action": "SKIPPED_NO_TARGET",
                      "detail": "未获取到拒审/卡审广告素材名单"}]
@@ -972,8 +1002,15 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
             if "creative-library" in page.url and "/i18n/login" not in page.url:
                 break
         page.wait_for_timeout(5000)
-        materials = collect_material_pages(page)
+
+        def _on_collect_page(n_pages, n_materials):
+            rep("collecting", pages=n_pages, materials=n_materials,
+                msg=f"收集素材库中：已翻 {n_pages} 页 / {n_materials} 个素材")
+
+        materials = collect_material_pages(page, on_page=_on_collect_page)
         log(f"[{acc.get('name')}] 素材库共收集 {len(materials)} 个素材")
+        rep("collected", materials=len(materials),
+            msg=f"素材库收集完成：{len(materials)} 个素材")
         # 3) 筛选目标：核心段包含匹配 + related_creative_nums == 0
         target_rows = []   # (name, page)
         in_use_skipped = []
@@ -986,6 +1023,8 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
             else:
                 in_use_skipped.append(name)
         log(f"[{acc.get('name')}] 待删素材 {len(target_rows)} 个")
+        rep("targets", targets=len(target_rows), skipped_in_use=len(in_use_skipped),
+            msg=f"筛选完成：待删 {len(target_rows)} 个，被引用跳过 {len(in_use_skipped)} 个")
         _name_to_id = {(m.get("material_name") or "").strip(): m.get("video_material_id")
                        for m in materials}
         _target_ids = [_name_to_id.get(nm) for nm, _ in target_rows]
@@ -1142,8 +1181,10 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                 page_of = {nm: p for nm, p in target_rows}
             else:
                 log(f"[{acc.get('name')}] 重新收集剩余 {len(pending)} 个目标的最新页码（第 {big_round + 1} 轮扫描）")
+                rep("recollecting", round=big_round + 1, pending=len(pending),
+                    msg=f"第 {big_round + 1} 轮：重新收集剩余 {len(pending)} 个目标的最新页码")
                 try:
-                    mats_now = collect_material_pages(page)
+                    mats_now = collect_material_pages(page, on_page=_on_collect_page)
                     page_of = {(m.get("material_name") or "").strip(): (m.get("page") or 1)
                                for m in mats_now}
                 except Exception:
@@ -1171,6 +1212,11 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                     tag = f"p{p}r{rnd + 1}"
                     log(f"[{acc.get('name')}] 第{p}页第{rnd + 1}轮删除 {len(batch)} 个: "
                         f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
+                    _d, _f, _s = counts()
+                    rep("deleting", page=p, rnd=rnd + 1, round=big_round + 1,
+                        batch=len(batch), pending=len(pending),
+                        deleted=_d, failed=_f, skipped_in_use=_s,
+                        msg=f"第 {big_round + 1} 轮扫描 · 第 {p} 页 · 第 {rnd + 1} 批删除 {len(batch)} 个")
                     st = do_delete(batch, tag)
                     if st and st.get("status") == "check_mismatch":
                         # 勾选错位：不做任何删除判定，断页重新收集（防误删 + 防死循环）
@@ -1181,6 +1227,10 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                         if page.get_by_text(nm, exact=False).count() == 0:
                             mark_deleted(nm)
                     save_state(state_path, state)
+                    _d, _f, _s = counts()
+                    rep("batch_done", page=p, pending=len(pending),
+                        deleted=_d, failed=_f, skipped_in_use=_s,
+                        msg=f"本批完成：已删 {_d} 个，剩 {len(pending)} 个待处理")
                     if st and st.get("status") in ("api_rejected", "api_error"):
                         # 限流/风控（50002 未知错误）或异常错误码：冷却后断页，
                         # 让下一大轮重新收集素材库再继续（避免无限重试同一批）
@@ -1189,6 +1239,10 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                         page.wait_for_timeout(120000)
                         break
             log(f"[{acc.get('name')}] 第 {big_round + 1} 轮扫描结束，剩余 pending {len(pending)} 个")
+            _d, _f, _s = counts()
+            rep("round_end", round=big_round + 1, pending=len(pending),
+                deleted=_d, failed=_f, skipped_in_use=_s,
+                msg=f"第 {big_round + 1} 轮扫描结束：已删 {_d}，剩 {len(pending)} 个")
 
         # 5) 最终验证：重新全量收集对比（诚实计数，不再用 innerText 猜测）
         try:
@@ -1220,6 +1274,8 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
         failed_n = sum(1 for r in results if r.get("action") == "FAILED_VERIFY")
         log(f"[{acc.get('name')}] 最终：已删除 {deleted_n}/{len(target_rows)}，"
             f"验证失败 {failed_n} 个")
+        rep("verified", deleted=deleted_n, failed=failed_n, pending=len(pending),
+            msg=f"最终验证：已删 {deleted_n}，验证失败 {failed_n}")
     finally:
         ctx.close()
     return results

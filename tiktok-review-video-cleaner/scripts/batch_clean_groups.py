@@ -16,18 +16,26 @@
   直到某轮扫出「无目标」为止（MAX_ROUNDS 轮安全阀防死循环）
 - 错峰启动：各线程间隔 STAGGER_S 秒先后启动，避免多页面同一瞬间并发打 API 触发 TikTok 风控
 - 遇 chrome-error 风控自动长冷却重试一次；重试后仍风控停该账号
+- v11 实时进度（2026-12-03 用户要求）：核心脚本各阶段上报 progress 回调，
+  本脚本聚合写 reports/progress.json；配套 progress_server.py（常驻 HTTP 服务 reports 目录）
+  + progress.html（自动刷新面板），浏览器打开 http://127.0.0.1:8765/progress.html
+  可实时看到每个账号的阶段/轮数/删除数/待删数/跳过数
 - 输出：
     reports/browser_clean_<ts>.json / .csv    （dashboard 页面自动同步展示）
     reports/batch_summary_<ts>.json / .txt    （每组 aadvid + 广告名称 + 删除/跳过统计）
     reports/batch_progress.log               （实时进度）
+    reports/progress.json                    （v11：实时进度快照，进度面板轮询）
 用法：
     python batch_clean_groups.py --groups "账号1,账号1-广告组4,..."
     python batch_clean_groups.py --all       # 默认：账号1 下全部 8 个广告组
     python batch_clean_groups.py --groups "..." --round-gap 30 --max-rounds 8 --workers 6
+    # 进度面板：先起服务 python progress_server.py <reports目录> 8765
+    # 再打开 http://127.0.0.1:8765/progress.html
 """
 import argparse
 import csv
 import json
+import os
 import re
 import shutil
 import sys
@@ -103,6 +111,31 @@ GROUPS_DEFAULT = [
 
 _LOG_LOCK = threading.Lock()   # v8：多线程写日志/进度文件互斥
 
+# v11：实时进度快照（progress_server.py + progress.html 轮询展示）
+PROGRESS = {}          # 账号名 -> 进度 dict（各 worker 线程更新）
+_PROG_LOCK = threading.Lock()
+PROGRESS_FILE = None   # reports/progress.json 绝对路径（main 里初始化）
+_PROGRESS_META = {"started_at": "", "total": 0, "done": False}
+
+# v11：stage -> 面板展示状态文案
+STAGE_TEXT = {
+    "start": "启动中",
+    "rejected_list": "已获取拒审/卡审名单",
+    "collecting": "收集素材库中",
+    "collected": "素材库收集完成",
+    "targets": "筛选目标完成",
+    "deleting": "删除中",
+    "batch_done": "删除中",
+    "recollecting": "重新收集页码",
+    "cooling": "冷却等待中",
+    "round_end": "本轮扫描结束",
+    "verified": "最终验证中",
+    "done": "已完成",
+    "stopped_rate_limit": "已停止（风控）",
+    "stopped_login": "已停止（登录失效）",
+    "error": "异常",
+}
+
 
 def now_str():
     return datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -117,6 +150,41 @@ def plog(msg):
                 f.write(line + "\n")
         except Exception:
             pass
+
+
+def write_progress_snapshot():
+    """把当前各账号进度原子写入 reports/progress.json（进度面板每 2s 轮询）。"""
+    if not PROGRESS_FILE:
+        return
+    with _PROG_LOCK:
+        payload = {
+            "meta": dict(_PROGRESS_META, updated_at=datetime.now().strftime("%H:%M:%S")),
+            "accounts": {k: dict(v) for k, v in PROGRESS.items()},
+        }
+        tmp = PROGRESS_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp, PROGRESS_FILE)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
+def update_progress(gname, aadvid="", **kw):
+    """更新某账号进度并写快照。kw 里 stage 会映射成中文 status_text。"""
+    with _PROG_LOCK:
+        a = PROGRESS.setdefault(gname, {})
+        a.setdefault("aadvid", aadvid)
+        stage = kw.get("stage")
+        if stage:
+            a["status_text"] = STAGE_TEXT.get(stage, stage)
+            a["stage"] = stage
+        a.update({k: v for k, v in kw.items() if k != "stage"})
+        a["updated_at"] = datetime.now().strftime("%H:%M:%S")
+    write_progress_snapshot()
 
 
 def summarize(acc, res):
@@ -153,14 +221,22 @@ def clean_account_worker(acc, round_gap, max_rounds, state, state_path, stagger_
     登录失效/风控只停本账号（并行模式下不影响其他账号线程）。
     """
     gname = acc.get("name")
+    aid = acc.get("advertiser_id", "")
     acc_results = []     # 该账号所有轮次结果（合并后写报告）
     t_acc0 = time.time()
     rounds_done = 0
     rate_limited_stop = False
     login_expired_stop = False
 
+    # v11：进度回调（核心脚本各阶段实时上报 → 聚合写 progress.json）
+    def _on_progress(p):
+        q = dict(p)
+        q.setdefault("round", rounds_done or 1)
+        update_progress(gname, aadvid=aid, **q)
+
     # 错峰启动：避免多页面同一瞬间并发打 API 触发 TikTok 风控
     if stagger_s > 0:
+        update_progress(gname, aadvid=aid, stage="start", msg=f"错峰等待 {stagger_s}s 后启动")
         plog(f"[stagger] 「{gname}」错峰等待 {stagger_s}s 后启动（防并发风控）")
         time.sleep(stagger_s)
 
@@ -169,12 +245,16 @@ def clean_account_worker(acc, round_gap, max_rounds, state, state_path, stagger_
         with sync_playwright() as pw:
             for rnd in range(1, max_rounds + 1):
                 rounds_done = rnd
+                update_progress(gname, aadvid=aid, stage="start",
+                                round=rnd, msg=f"第 {rnd} 轮扫描清理")
                 plog(f"[{gname}] 第 {rnd}/{max_rounds} 轮扫描清理...")
                 t0 = time.time()
                 try:
                     res = core.clean_one_account(pw, acc, [], state, state_path,
-                                                 headless=True, base_url="https://ads.tiktok.com")
+                                                 headless=True, base_url="https://ads.tiktok.com",
+                                                 progress=_on_progress)
                 except Exception as e:
+                    update_progress(gname, aadvid=aid, stage="error", msg=f"第 {rnd} 轮异常: {e}")
                     plog(f"[error] 「{gname}」第 {rnd} 轮异常: {e}")
                     res = [{"key": "", "action": "GROUP_ERROR", "detail": str(e)}]
                 for r in res:
@@ -189,13 +269,17 @@ def clean_account_worker(acc, round_gap, max_rounds, state, state_path, stagger_
 
                 # 风控 → 长冷却重试一次（重试结果计入本轮）
                 if stat["rate_limited"]:
+                    update_progress(gname, aadvid=aid, stage="cooling",
+                                    msg=f"触发风控，长冷却 {RATE_LIMIT_COOLDOWN_S}s 后重试")
                     plog(f"[cool] 「{gname}」触发风控，长冷却 {RATE_LIMIT_COOLDOWN_S}s 后重试一次")
                     time.sleep(RATE_LIMIT_COOLDOWN_S)
                     plog(f"[{gname}] 第 {rnd} 轮风控重试...")
                     try:
                         res2 = core.clean_one_account(pw, acc, [], state, state_path,
-                                                      headless=True, base_url="https://ads.tiktok.com")
+                                                      headless=True, base_url="https://ads.tiktok.com",
+                                                      progress=_on_progress)
                     except Exception as e:
+                        update_progress(gname, aadvid=aid, stage="error", msg=f"重试异常: {e}")
                         plog(f"[error] 「{gname}」重试异常: {e}")
                         res2 = [{"key": "", "action": "GROUP_ERROR", "detail": str(e)}]
                     for r in res2:
@@ -207,12 +291,16 @@ def clean_account_worker(acc, round_gap, max_rounds, state, state_path, stagger_
                          f"异常 {stat['group_error']}")
                     if stat["rate_limited"]:
                         # 重试后仍风控：不再空转该账号（其他账号线程不受影响）
+                        update_progress(gname, aadvid=aid, stage="stopped_rate_limit",
+                                        msg="重试后仍风控，停止该账号")
                         plog(f"[stop] 「{gname}」重试后仍风控，停止该账号的循环扫删")
                         rate_limited_stop = True
                         break
 
                 # 登录失效 → 只停本账号（并行模式下其他账号各自独立登录态，继续跑）
                 if stat["login_expired"]:
+                    update_progress(gname, aadvid=aid, stage="stopped_login",
+                                    msg="登录态失效，停止本账号（需重新 init 登录）")
                     plog(f"[stop] 「{gname}」登录态失效，停止本账号（需重新 init 登录，其他账号不受影响）")
                     login_expired_stop = True
                     break
@@ -220,19 +308,31 @@ def clean_account_worker(acc, round_gap, max_rounds, state, state_path, stagger_
                 # v7 循环判定：
                 #   无目标（名单为空） 或 本轮没有删除且没有验证失败 → 账号已干净，停止循环
                 if stat["no_target"] > 0 or (stat["deleted"] == 0 and stat["failed_verify"] == 0):
+                    update_progress(gname, aadvid=aid, stage="done",
+                                    msg=f"已无卡审/拒审目标，循环结束（共 {rnd} 轮）")
                     plog(f"[{gname}] 本轮已无卡审/拒审目标，循环结束（共 {rnd} 轮）")
                     break
                 # 本轮删了素材（或删后仍需复核）→ 平台有冷却期，等 round-gap 秒再全量重扫
                 if rnd < max_rounds:
+                    update_progress(gname, aadvid=aid, stage="cooling",
+                                    msg=f"本轮删 {stat['deleted']} 个，等 {round_gap}s 冷却期后再扫")
                     plog(f"[cool] 「{gname}」本轮删除 {stat['deleted']} 个（验证失败 {stat['failed_verify']}），"
                          f"等 {round_gap}s 冷却期后再扫描是否有新目标...")
                     time.sleep(round_gap)
                 else:
+                    update_progress(gname, aadvid=aid, stage="done",
+                                    msg=f"已达最大 {max_rounds} 轮仍有残留，见报告 FAILED_VERIFY")
                     plog(f"[warn] 「{gname}」已达最大 {max_rounds} 轮仍有残留，"
                          f"剩余情况见报告 FAILED_VERIFY，需人工复核")
     except Exception as e:
+        update_progress(gname, aadvid=aid, stage="error", msg=f"worker 线程异常: {e}")
         plog(f"[error] 「{gname}」worker 线程异常: {e}")
         acc_results.append({"key": "", "action": "GROUP_ERROR", "detail": str(e)})
+
+    # 正常走完循环但未显式上报结束状态时补一个（如无目标提前返回等分支）
+    cur = PROGRESS.get(gname) or {}
+    if cur.get("stage") not in ("done", "stopped_rate_limit", "stopped_login", "error"):
+        update_progress(gname, aadvid=aid, stage="done", msg=f"结束（共 {rounds_done} 轮）")
 
     final_stat = summarize(acc, acc_results)
     final_stat["rounds"] = rounds_done
@@ -247,7 +347,7 @@ def clean_account_worker(acc, round_gap, max_rounds, state, state_path, stagger_
 
 
 def main():
-    global PROGRESS_LOG
+    global PROGRESS_LOG, PROGRESS_FILE, PROGRESS, _PROGRESS_META
     ap = argparse.ArgumentParser()
     ap.add_argument("--groups", default=",".join(GROUPS_DEFAULT),
                     help="逗号分隔的广告组名（默认 8 个广告组）")
@@ -282,6 +382,9 @@ def main():
     report_dir = Path(args.report_dir) if args.report_dir else core.DEFAULT_REPORTS_DIR
     report_dir.mkdir(parents=True, exist_ok=True)
     PROGRESS_LOG = str(report_dir / "batch_progress.log")
+    PROGRESS_FILE = str(report_dir / "progress.json")
+    _PROGRESS_META = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                      "total": len(targets), "done": False}
 
     state, state_path = core.load_state(args.state)
 
@@ -316,6 +419,12 @@ def main():
         plog("[error] 没有账号能创建登录态副本")
         sys.exit(2)
     targets = prepared
+
+    # v11：初始化各账号进度（面板即刻可见「等待启动」状态）
+    for acc in targets:
+        update_progress(acc.get("name"), aadvid=acc.get("advertiser_id", ""),
+                        stage="start", msg="等待启动", round=0)
+    write_progress_snapshot()
 
     # v8：线程池并行，每个账号一个独立浏览器实例（多开页面同时扫描+刷新）
     results_by_name = {}
@@ -392,6 +501,10 @@ def main():
     plog(f"报告已写入: {base}.json/.csv")
     plog(f"汇总已写入: {sbase}.json/.txt")
     plog(f"全部完成：{len(per_group)} 个广告组，累计删除 {total_deleted} 个违规素材")
+
+    # v11：写最终快照（面板显示「全部完成」）
+    _PROGRESS_META["done"] = True
+    write_progress_snapshot()
 
     # v9：清理登录态副本目录（磁盘回收；主 profile 原件从未被并行实例使用）
     try:

@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TikTok 违规素材清理 · 实时进度</title>
+<style>
+:root {
+  --bg: #f5f6f8; --card: #ffffff; --text: #1a1d23; --muted: #6b7280;
+  --border: #e5e7eb; --accent: #2563eb; --ok: #16a34a; --warn: #d97706;
+  --danger: #dc2626; --chip: #f3f4f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111318; --card: #1a1d24; --text: #e5e7eb; --muted: #9ca3af;
+    --border: #2d3138; --accent: #3b82f6; --ok: #22c55e; --warn: #f59e0b;
+    --danger: #ef4444; --chip: #23262e;
+  }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: var(--bg); color: var(--text); padding: 20px 24px 40px; }
+h1 { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok);
+  box-shadow: 0 0 0 0 rgba(34,197,94,.5); animation: pulse 1.6s infinite; }
+.dot.stopped { background: var(--muted); animation: none; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(34,197,94,.45); }
+  70% { box-shadow: 0 0 0 8px rgba(34,197,94,0); } 100% { box-shadow: 0 0 0 0 rgba(34,197,94,0); } }
+.sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+.banner { margin: 14px 0; padding: 10px 14px; border-radius: 8px; font-size: 14px;
+  display: none; }
+.banner.ok { display: block; background: rgba(22,163,74,.12); color: var(--ok);
+  border: 1px solid rgba(22,163,74,.35); }
+.banner.err { display: block; background: rgba(220,38,38,.12); color: var(--danger);
+  border: 1px solid rgba(220,38,38,.35); }
+.stats { display: flex; gap: 12px; margin: 16px 0; flex-wrap: wrap; }
+.stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 18px; min-width: 120px; }
+.stat .num { font-size: 26px; font-weight: 800; line-height: 1.1; }
+.stat .lbl { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.stat .num.del { color: var(--ok); } .stat .num.skip { color: var(--warn); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+  padding: 14px 16px; transition: border-color .3s; }
+.card.active { border-color: var(--accent); }
+.card.done { border-color: var(--ok); }
+.card.stopped, .card.error { border-color: var(--danger); }
+.c-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.c-name { font-weight: 700; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { flex-shrink: 0; font-size: 11px; font-weight: 600; padding: 3px 9px;
+  border-radius: 999px; background: var(--chip); color: var(--muted); white-space: nowrap; }
+.badge.run { background: rgba(59,130,246,.15); color: var(--accent); }
+.badge.ok { background: rgba(34,197,94,.15); color: var(--ok); }
+.badge.warn { background: rgba(245,158,11,.15); color: var(--warn); }
+.badge.err { background: rgba(239,68,68,.15); color: var(--danger); }
+.aadvid { font-size: 11px; color: var(--muted); margin-top: 3px; word-break: break-all; }
+.bar-wrap { height: 6px; background: var(--chip); border-radius: 999px; margin: 12px 0 10px; overflow: hidden; }
+.bar { height: 100%; background: var(--accent); border-radius: 999px; width: 0%;
+  transition: width .6s ease; }
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.kpi { text-align: center; background: var(--chip); border-radius: 8px; padding: 7px 2px; }
+.kpi .v { font-size: 17px; font-weight: 700; }
+.kpi .k { font-size: 10px; color: var(--muted); margin-top: 2px; }
+.kpi .v.g { color: var(--ok); } .kpi .v.o { color: var(--warn); } .kpi .v.r { color: var(--danger); }
+.msg { font-size: 12px; color: var(--muted); margin-top: 10px; line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.upd { font-size: 11px; color: var(--muted); margin-top: 6px; text-align: right; }
+</style>
+</head>
+<body>
+<h1><span class="dot" id="liveDot"></span>TikTok 违规素材清理 · 实时进度</h1>
+<div class="sub" id="subLine">等待数据…</div>
+
+<div class="banner ok" id="doneBanner">✅ 任务已全部完成，以下为最终结果（详细统计见 batch_summary 报告）</div>
+<div class="banner err" id="offBanner">⚠️ 进度服务连接中断——清理进程可能已结束。下方为最后一次收到的进度数据。</div>
+
+<div class="stats" id="statsRow"></div>
+<div class="grid" id="grid"></div>
+
+<script>
+const REFRESH_MS = 2000;
+let failCount = 0;
+let lastData = null;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function fmtElapsed(startedAt) {
+  try {
+    const t0 = new Date(startedAt.replace(" ", "T")).getTime();
+    if (isNaN(t0)) return "";
+    const s = Math.max(0, Math.floor((Date.now() - t0) / 1000));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    return `${h}h ${m}m ${sec}s`;
+  } catch (e) { return ""; }
+}
+
+function statusBadge(acc) {
+  const st = acc.stage || "start";
+  if (st === "done") return ["已完成", "ok"];
+  if (st === "stopped_rate_limit") return ["已停·风控", "warn"];
+  if (st === "stopped_login") return ["已停·登录失效", "err"];
+  if (st === "error") return ["异常", "err"];
+  if (st === "cooling") return ["冷却中", "warn"];
+  return [acc.status_text || "运行中", "run"];
+}
+
+function cardCls(st) {
+  if (st === "done") return "card done";
+  if (st === "stopped_rate_limit" || st === "stopped_login" || st === "error") return "card stopped";
+  return "card active";
+}
+
+function render(data) {
+  lastData = data;
+  const meta = data.meta || {};
+  const accs = data.accounts || {};
+  const names = Object.keys(accs);
+
+  const live = !meta.done && names.length > 0;
+  document.getElementById("liveDot").className = "dot" + (live ? "" : " stopped");
+  document.getElementById("doneBanner").style.display = meta.done ? "block" : "none";
+  document.getElementById("offBanner").style.display = "none";
+  document.getElementById("subLine").textContent = meta.done
+    ? `任务结束 · 开始 ${meta.started_at || ""} · 更新于 ${meta.updated_at || ""}`
+    : `运行中 · ${meta.total || names.length} 个账号并行 · 开始 ${meta.started_at || ""} · 更新于 ${meta.updated_at || ""} · 每 2 秒自动刷新`;
+
+  let totDel = 0, totSkip = 0, totFail = 0, totPend = 0, actCount = 0;
+  for (const n of names) {
+    const a = accs[n];
+    totDel += a.deleted || 0;
+    totSkip += a.skipped_in_use || 0;
+    totFail += a.failed || 0;
+    totPend += a.pending || 0;
+    if (a.stage !== "done" && a.stage !== "stopped_rate_limit" &&
+        a.stage !== "stopped_login" && a.stage !== "error") actCount++;
+  }
+
+  document.getElementById("statsRow").innerHTML = `
+    <div class="stat"><div class="num del">${totDel}</div><div class="lbl">已删除素材</div></div>
+    <div class="stat"><div class="num skip">${totSkip}</div><div class="lbl">被引用跳过</div></div>
+    <div class="stat"><div class="num">${totPend}</div><div class="lbl">剩余待处理</div></div>
+    <div class="stat"><div class="num ${totFail ? "r" : ""}">${totFail}</div><div class="lbl">验证失败</div></div>
+    <div class="stat"><div class="num">${actCount}/${names.length}</div><div class="lbl">活跃账号</div></div>
+    <div class="stat"><div class="num">${esc(fmtElapsed(meta.started_at))}</div><div class="lbl">已运行时长</div></div>`;
+
+  let html = "";
+  for (const n of names) {
+    const a = accs[n];
+    const [bTxt, bCls] = statusBadge(a);
+    const targets = a.targets || 0;
+    const deleted = a.deleted || 0;
+    const doneCount = deleted + (a.failed || 0) + (a.skipped_in_use || 0);
+    const base = targets > 0 ? targets : (doneCount || 0);
+    const pct = base > 0 ? Math.min(100, Math.round(doneCount / base * 100)) : 100;
+    const page = a.page ? `第${a.page}页` : "";
+    const rnd = a.rnd ? `第${a.rnd}批` : "";
+    const loc = [page, rnd].filter(Boolean).join(" ");
+    html += `
+    <div class="${cardCls(a.stage)}">
+      <div class="c-head">
+        <div class="c-name">${esc(n)}</div>
+        <span class="badge ${bCls}">${esc(bTxt)}</span>
+      </div>
+      <div class="aadvid">aadvid: ${esc(a.aadvid)}${a.round ? ` · 第 ${a.round} 轮扫删${loc ? " · " + loc : ""}` : ""}</div>
+      <div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div>
+      <div class="kpis">
+        <div class="kpi"><div class="v g">${deleted}</div><div class="k">已删</div></div>
+        <div class="kpi"><div class="v">${a.pending || 0}</div><div class="k">待删</div></div>
+        <div class="kpi"><div class="v o">${a.skipped_in_use || 0}</div><div class="k">跳过</div></div>
+        <div class="kpi"><div class="v ${a.failed ? "r" : ""}">${a.failed || 0}</div><div class="k">验证失败</div></div>
+      </div>
+      <div class="msg">${esc(a.msg || "")}</div>
+      <div class="upd">更新于 ${esc(a.updated_at || "")}</div>
+    </div>`;
+  }
+  document.getElementById("grid").innerHTML = html || "<div class='sub'>暂无账号数据</div>";
+}
+
+async function tick() {
+  try {
+    const r = await fetch("progress.json?t=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error("http " + r.status);
+    const data = await r.json();
+    failCount = 0;
+    render(data);
+  } catch (e) {
+    failCount++;
+    if (lastData) {
+      document.getElementById("offBanner").style.display = "block";
+      if (failCount % 5 === 0) console.warn("进度轮询失败:", e);
+    }
+  }
+}
+
+tick();
+setInterval(tick, REFRESH_MS);
+</script>
+</body>
+</html>
