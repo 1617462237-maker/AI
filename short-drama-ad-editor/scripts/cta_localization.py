@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""v2.2.1 共享 CTA 语言/文案/口播/排版策略。仅做策略，不做生成调用。
+"""v2.2.2 共享 CTA 语言/文案/口播/排版策略。仅做策略，不做生成调用。
 
-与 v2.7 的区别：多语言识别与口播校验一律「降级不阻断」。
-未知/未标语种 → 降级英语并标记 degraded；同语种口播缺失 → 降级英语并标记，
-流程继续，不再把整剧 blocked。
+与 v2.2.1 的区别（多语言轨道 B CTA 优化）：
+  1. 语言库从 9 语种扩到 ElevenLabs 多语言全量（29 语种）。
+  2. 「降级英语」一律取消：只要素材文件夹标注了某种语言，就生成该语言的文字+口播；
+     只有「完全无标注」才默认英语。已识别但库外语言 → 标记待处理（补译文），绝不英语顶替。
+  3. 新增男女双声线（Liam / Laura）与 ElevenLabs TTS 参数。
 """
 import re
 from pathlib import Path
 
+# ── 语种库（29 种，ElevenLabs 多语言覆盖范围）──────────────────────────────
+# 每个 profile：locale / aliases(中英别名+代码+locale) / lines(分行) / text(整句) / emphasis(强调词)
 PROFILES = {
     "en": {"locale": "en-US", "aliases": ["英语", "英文", "english", "en", "en-us"],
            "lines": ["Watch the next episodes", "for", "FREE"],
@@ -26,7 +30,7 @@ PROFILES = {
     "es": {"locale": "es-ES", "aliases": ["西班牙语", "西语", "spanish", "es", "es-es"],
            "lines": ["Mira los próximos episodios", "GRATIS"],
            "text": "¡Mira los próximos episodios gratis!", "emphasis": "GRATIS"},
-    "pt": {"locale": "pt-BR", "aliases": ["葡萄牙语", "葡语", "portuguese", "pt", "pt-br"],
+    "pt": {"locale": "pt-BR", "aliases": ["葡萄牙语", "葡语", "portuguese", "pt", "pt-br", "pt-pt"],
            "lines": ["Assista aos próximos episódios", "GRÁTIS"],
            "text": "Assista aos próximos episódios grátis!", "emphasis": "GRÁTIS"},
     "ja": {"locale": "ja-JP", "aliases": ["日语", "日文", "japanese", "ja", "ja-jp"],
@@ -35,26 +39,117 @@ PROFILES = {
     "ko": {"locale": "ko-KR", "aliases": ["韩语", "韩文", "korean", "ko", "ko-kr"],
            "lines": ["다음 에피소드를", "무료로 시청하세요"],
            "text": "다음 에피소드를 무료로 시청하세요!", "emphasis": "무료로 시청하세요"},
+    "fr": {"locale": "fr-FR", "aliases": ["法语", "法文", "french", "fr", "fr-fr"],
+           "lines": ["Regardez les prochains épisodes", "GRATUITEMENT"],
+           "text": "Regardez les prochains épisodes gratuitement !", "emphasis": "GRATUITEMENT"},
+    "de": {"locale": "de-DE", "aliases": ["德语", "德文", "german", "de", "de-de"],
+           "lines": ["Sieh dir die nächsten Folgen", "KOSTENLOS"],
+           "text": "Sieh dir die nächsten Folgen kostenlos an!", "emphasis": "KOSTENLOS"},
+    "ru": {"locale": "ru-RU", "aliases": ["俄语", "俄文", "russian", "ru", "ru-ru"],
+           "lines": ["Смотрите следующие серии", "БЕСПЛАТНО"],
+           "text": "Смотрите следующие серии бесплатно!", "emphasis": "БЕСПЛАТНО"},
+    "ar": {"locale": "ar-SA", "aliases": ["阿拉伯语", "阿拉伯文", "arabic", "ar", "ar-sa"],
+           "lines": ["شاهد الحلقات القادمة", "مجانًا"],
+           "text": "شاهد الحلقات القادمة مجانًا!", "emphasis": "مجانًا"},
+    "it": {"locale": "it-IT", "aliases": ["意大利语", "意语", "italian", "it", "it-it"],
+           "lines": ["Guarda i prossimi episodi", "GRATIS"],
+           "text": "Guarda i prossimi episodi gratis!", "emphasis": "GRATIS"},
+
+    "fil": {"locale": "fil-PH", "aliases": ["菲律宾语", "菲语", "他加禄语", "filipino", "tagalog", "fil", "tl", "fil-ph"],
+            "lines": ["Panoorin ang mga susunod na episode", "LIBRE"],
+            "text": "Panoorin ang mga susunod na episode nang libre!", "emphasis": "LIBRE"},
+    "tr": {"locale": "tr-TR", "aliases": ["土耳其语", "土语", "turkish", "tr", "tr-tr"],
+           "lines": ["Sonraki bölümleri izle", "ÜCRETSİZ"],
+           "text": "Sonraki bölümleri ücretsiz izle!", "emphasis": "ÜCRETSİZ"},
+    "zh": {"locale": "zh-CN", "aliases": ["中文", "汉语", "普通话", "chinese", "zh", "zh-cn", "zh-tw"],
+           "lines": ["免费观看后续剧集", "免费"],
+           "text": "免费观看后续剧集！", "emphasis": "免费"},
+    "nl": {"locale": "nl-NL", "aliases": ["荷兰语", "荷语", "dutch", "nl", "nl-nl"],
+           "lines": ["Bekijk de volgende afleveringen", "GRATIS"],
+           "text": "Bekijk de volgende afleveringen gratis!", "emphasis": "GRATIS"},
+    "pl": {"locale": "pl-PL", "aliases": ["波兰语", "波语", "polish", "pl", "pl-pl"],
+           "lines": ["Oglądaj kolejne odcinki", "ZA DARMO"],
+           "text": "Oglądaj kolejne odcinki za darmo!", "emphasis": "ZA DARMO"},
+    "hi": {"locale": "hi-IN", "aliases": ["印地语", "印度语", "hindi", "hi", "hi-in"],
+           "lines": ["अगले एपिसोड देखें", "मुफ़्त में"],
+           "text": "अगले एपिसोड मुफ़्त में देखें!", "emphasis": "मुफ़्त में"},
+    "sv": {"locale": "sv-SE", "aliases": ["瑞典语", "瑞语", "swedish", "sv", "sv-se"],
+           "lines": ["Se nästa avsnitt", "GRATIS"],
+           "text": "Se nästa avsnitt gratis!", "emphasis": "GRATIS"},
+    "da": {"locale": "da-DK", "aliases": ["丹麦语", "丹语", "danish", "da", "da-dk"],
+           "lines": ["Se de næste afsnit", "GRATIS"],
+           "text": "Se de næste afsnit gratis!", "emphasis": "GRATIS"},
+    "no": {"locale": "nb-NO", "aliases": ["挪威语", "挪语", "norwegian", "no", "nb", "nb-no"],
+           "lines": ["Se de neste episodene", "GRATIS"],
+           "text": "Se de neste episodene gratis!", "emphasis": "GRATIS"},
+    "fi": {"locale": "fi-FI", "aliases": ["芬兰语", "芬语", "finnish", "fi", "fi-fi"],
+           "lines": ["Katso seuraavat jaksot", "ILMAISEKSI"],
+           "text": "Katso seuraavat jaksot ilmaiseksi!", "emphasis": "ILMAISEKSI"},
+    "el": {"locale": "el-GR", "aliases": ["希腊语", "希语", "greek", "el", "el-gr"],
+           "lines": ["Δείτε τα επόμενα επεισόδια", "ΔΩΡΕΑΝ"],
+           "text": "Δείτε τα επόμενα επεισόδια δωρεάν!", "emphasis": "ΔΩΡΕΑΝ"},
+    "uk": {"locale": "uk-UA", "aliases": ["乌克兰语", "乌语", "ukrainian", "uk", "uk-ua"],
+           "lines": ["Дивіться наступні серії", "БЕЗКОШТОВНО"],
+           "text": "Дивіться наступні серії безкоштовно!", "emphasis": "БЕЗКОШТОВНО"},
+    "cs": {"locale": "cs-CZ", "aliases": ["捷克语", "捷语", "czech", "cs", "cs-cz"],
+           "lines": ["Sledujte další epizody", "ZDARMA"],
+           "text": "Sledujte další epizody zdarma!", "emphasis": "ZDARMA"},
+    "hu": {"locale": "hu-HU", "aliases": ["匈牙利语", "匈语", "hungarian", "hu", "hu-hu"],
+           "lines": ["Nézd meg a következő részeket", "INGYEN"],
+           "text": "Nézd meg a következő részeket ingyen!", "emphasis": "INGYEN"},
+    "ro": {"locale": "ro-RO", "aliases": ["罗马尼亚语", "罗语", "romanian", "ro", "ro-ro"],
+           "lines": ["Urmărește episoadele următoare", "GRATUIT"],
+           "text": "Urmărește episoadele următoare gratuit!", "emphasis": "GRATUIT"},
 }
 
-# 已识别但未配置的语种标记：明确提示降级，不静默当英语
-KNOWN_UNSUPPORTED = {
-    "法语": "fr", "法文": "fr", "德语": "de", "德文": "de", "俄语": "ru", "俄文": "ru",
-    "阿拉伯语": "ar", "意大利语": "it", "菲律宾语": "fil", "土耳其语": "tr",
-    "中文": "zh", "汉语": "zh", "普通话": "zh", "乌尔都语": "ur", "孟加拉语": "bn",
-    "french": "fr", "german": "de", "russian": "ru", "arabic": "ar",
-    "italian": "it", "filipino": "fil", "turkish": "tr", "chinese": "zh",
+# ── 声线（男女双声线）与 TTS 参数 ──────────────────────────────────────────
+VOICES = {
+    "male": {"id": "TX3LPaxmHKxFdv7VOQHJ", "name": "Liam"},
+    "female": {"id": "FGY2WhTYpPnrIDTdsKH5", "name": "Laura"},
 }
+
+# ElevenLabs 多语言兜底声线（某语言主声线不支持时按序回退，仍输出目标语言）
+FALLBACK_VOICES = {
+    "male": [
+        {"id": "pNInz6obpgDQGcFmaJgB", "name": "Adam"},
+        {"id": "ErXwobaYiN019PkySvjV", "name": "Antoni"},
+    ],
+    "female": [
+        {"id": "21m00Tcm4TlvDq8ikWAM", "name": "Rachel"},
+        {"id": "EXAVITQu4vr4xnSDxMaL", "name": "Bella"},
+    ],
+}
+
+TTS_DEFAULTS = {
+    "model_id": "eleven_v3",
+    "voice_settings": {"stability": 0.5, "speed": 1.12},
+    "output_format": "mp3_44100_128",
+    "excited_tag": "[excited]",
+}
+
+# ── 字体映射（Windows 字体；含中文/西里尔/阿拉伯/希腊/泰/日/韩/天城文）─────
+FONT_MAP = {
+    "th": ["tahoma.ttf", "leelawui.ttf", "arial.ttf"],
+    "ja": ["meiryo.ttc", "msgothic.ttc", "yugothib.ttc", "arial.ttf"],
+    "ko": ["malgun.ttf", "malgunsl.ttf", "arial.ttf"],
+    "zh": ["msyh.ttc", "simhei.ttf", "simsun.ttc", "arial.ttf"],
+    "hi": ["nirmala.ttf", "mangal.ttf", "arial.ttf"],
+    "ar": ["arial.ttf", "tahoma.ttf", "segoeui.ttf"],
+    "ru": ["arial.ttf", "tahoma.ttf"],
+    "uk": ["arial.ttf", "tahoma.ttf"],
+    "el": ["arial.ttf", "tahoma.ttf"],
+}
+DEFAULT_FONTS = ["arial.ttf", "tahoma.ttf", "segoeui.ttf"]
 
 
 def normalize_language(value, strict=True):
-    """解析语种标注。strict=False 时未知语种返回 None，由调用方降级英语。"""
+    """解析语种标注。strict=False 未知返回 None；strict=True 未知抛错（需补译文，不降级英语）。"""
     token = str(value).strip().casefold().replace("_", "-")
     for code, profile in PROFILES.items():
         if token in profile["aliases"] or token == profile["locale"].casefold():
             return code
     if strict:
-        raise ValueError(f"未配置的CTA语言标注: {value}；本版降级英语并在状态标记 degraded")
+        raise ValueError(f"未配置的CTA语言标注: {value}；需补充该语言译文，不降级英语")
     return None
 
 
@@ -69,12 +164,6 @@ def _tags(name):
                     found.add(code)
             elif re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", lower):
                 found.add(code)
-    for marker in KNOWN_UNSUPPORTED:
-        if re.search(r"[\u4e00-\u9fff]", marker):
-            if marker in lower:
-                unsupported.add(marker)
-        elif re.search(r"(?<![a-z0-9])" + marker + r"(?![a-z0-9])", lower):
-            unsupported.add(marker)
     for tag in re.findall(r"(?:语言|language|lang)\s*[:=：]\s*([^\]\[()（）,，;；]+)", lower):
         code = normalize_language(tag.strip(), strict=False)
         if code:
@@ -88,18 +177,38 @@ def _tags(name):
             found.add(code)
         elif token.endswith(("语", "文")) or re.fullmatch(r"[a-z]{2}(?:-[a-z]{2})?", token):
             unsupported.add(token)
+    # 识别形如「XX语/XX文」的语言标注（按分隔符切段，段内以语/文结尾且全CJK）。
+    # 库外语言（如 斯瓦希里语）→ 标记待补译文，绝不静默默认英语。
+    for seg in re.split(r"[^A-Za-z0-9\u4e00-\u9fff]+", lower):
+        seg = seg.strip()
+        if not seg or len(seg) > 8:
+            continue
+        if re.fullmatch(r"[\u4e00-\u9fff]{1,7}[语文]", seg):
+            code = normalize_language(seg, strict=False)
+            if code:
+                found.add(code)
+            else:
+                unsupported.add(seg)
     return found, unsupported
 
 
 def resolve_language(source_path, explicit=None):
-    """解析目标语种，永不抛错：未知/冲突/未标注 → 降级英语并标记 degraded。"""
+    """解析目标语种，永不抛错。
+
+    返回 dict：code / locale / source / status / detected_raw / reason。
+    status ∈ ok | default_english | pending_translation | conflict。
+    - 仅「完全无标注」才 default_english（默认英语）。
+    - 库外语言 → pending_translation（待补译文），绝不降级英语。
+    - 冲突 → conflict（待人工确认）。
+    """
     if explicit and explicit != "auto":
         code = normalize_language(explicit, strict=False)
         if code:
             return {"code": code, "locale": PROFILES[code]["locale"], "source": "explicit",
-                    "degraded": False, "degraded_reason": None}
-        return {"code": "en", "locale": "en-US", "source": "explicit",
-                "degraded": True, "degraded_reason": f"显式语种未配置({explicit})，降级英语"}
+                    "status": "ok", "detected_raw": [str(explicit)], "reason": None}
+        return {"code": None, "locale": None, "source": "explicit", "status": "pending_translation",
+                "detected_raw": [str(explicit)], "reason": f"显式语种未配置({explicit})，需补充译文"}
+
     parts = [p for p in str(source_path).replace("\\", "/").rstrip("/").split("/") if p]
     name = parts[-1] if parts else ""
     codes, unsupported = _tags(name)
@@ -112,36 +221,70 @@ def resolve_language(source_path, explicit=None):
             origin = "language_parent"
         elif parent.endswith(("语", "文")) or re.fullmatch(r"[a-z]{2}(?:-[a-z]{2})?", parent.casefold()):
             unsupported.add(parent)
+
     if len(codes) > 1:
-        return {"code": "en", "locale": "en-US", "source": "folder",
-                "degraded": True, "degraded_reason": f"冲突语种标注{sorted(codes)}，降级英语"}
+        return {"code": None, "locale": None, "source": "folder", "status": "conflict",
+                "detected_raw": sorted(codes), "reason": f"冲突语种标注{sorted(codes)}，需人工确认"}
     if unsupported:
-        return {"code": "en", "locale": "en-US", "source": "folder",
-                "degraded": True, "degraded_reason": f"已识别未支持语种{sorted(unsupported)}，降级英语"}
+        return {"code": None, "locale": None, "source": "folder", "status": "pending_translation",
+                "detected_raw": sorted(unsupported), "reason": f"已识别未配置语种{sorted(unsupported)}，需补充译文"}
     if codes:
         code = next(iter(codes))
         return {"code": code, "locale": PROFILES[code]["locale"], "source": origin,
-                "degraded": False, "degraded_reason": None}
+                "status": "ok", "detected_raw": None, "reason": None}
     return {"code": "en", "locale": "en-US", "source": "default_english",
-            "degraded": True, "degraded_reason": "素材文件夹无语言标注，默认英语"}
+            "status": "default_english", "detected_raw": None,
+            "reason": "素材文件夹无语言标注，默认英语"}
+
+
+def excited_text(profile):
+    """拼出带 [excited] 标签的 TTS 文案（句首 + 强调词前）。"""
+    lines = [ln for ln in profile.get("lines", []) if ln]
+    if not lines:
+        return f"[excited] {profile['text'].strip()}"
+    main = " ".join(lines).strip()
+    emphasis = profile.get("emphasis")
+    if emphasis:
+        if emphasis in main:
+            idx = main.index(emphasis)
+            return f"[excited] {main[:idx].strip()} [excited] {main[idx:].strip()}"
+        return f"[excited] {main} [excited] {emphasis}"
+    return f"[excited] {main}"
 
 
 def build_cta_config(source_path, explicit=None):
+    """构建 CTA 配置。库外语言 → pending=True（待补译文），不降级英语。"""
     language = resolve_language(source_path, explicit)
+    if language["status"] in ("pending_translation", "conflict"):
+        return {"language": language.get("code"), "locale": language.get("locale"),
+                "detected_from": language["source"], "status": language["status"],
+                "pending": True, "pending_reason": language["reason"],
+                "detected_raw": language.get("detected_raw"),
+                "text": None, "lines": [], "emphasis": None,
+                "voice_locale": None, "voice_style": "energetic_male",
+                "start_seconds": 0.5, "voice_status": "pending_translation",
+                "genders": ["male", "female"], "excited_text": None,
+                "tts": {}, "fontfile": None}
     profile = PROFILES[language["code"]]
+    tts = {}
+    for gender in ("male", "female"):
+        voice = VOICES[gender]
+        tts[gender] = {"voice_id": voice["id"], "voice_name": voice["name"],
+                       "text": excited_text(profile), "model_id": TTS_DEFAULTS["model_id"],
+                       "voice_settings": dict(TTS_DEFAULTS["voice_settings"]),
+                       "output_format": TTS_DEFAULTS["output_format"]}
     return {"language": language["code"], "locale": profile["locale"],
-            "detected_from": language["source"], "text": profile["text"],
-            "lines": list(profile["lines"]), "emphasis": profile["emphasis"],
-            "voice_locale": profile["locale"], "voice_style": "energetic_male",
-            "start_seconds": 0.5, "voice_status": "degraded_to_en" if language["degraded"] else "pending",
-            "degraded": language["degraded"], "degraded_reason": language["degraded_reason"],
-            "fontfile": None,
-            "voice_request": {"text": profile["text"], "locale": profile["locale"],
-                              "style": "energetic_male", "review_required": True}}
+            "detected_from": language["source"], "status": language["status"],
+            "pending": False, "pending_reason": None,
+            "text": profile["text"], "lines": list(profile["lines"]),
+            "emphasis": profile["emphasis"], "voice_locale": profile["locale"],
+            "voice_style": "energetic_male", "start_seconds": 0.5,
+            "voice_status": "pending", "genders": ["male", "female"],
+            "excited_text": excited_text(profile), "tts": tts, "fontfile": None}
 
 
 def validate_voiceover(cta, voiceover_path, declared_language):
-    """校验口播；返回 (ok, reason) 而不是抛异常，供调用方降级英语。"""
+    """校验外部口播；返回 (ok, reason)。缺文件/语种未知 → False，不降级英语（由调用方决定自动TTS）。"""
     if not voiceover_path or not Path(voiceover_path).is_file():
         return False, "同语种CTA口播文件缺失"
     if not declared_language:
@@ -160,8 +303,7 @@ def _font(cta):
         if not path.is_file():
             raise ValueError(f"CTA字体不存在: {path}")
         return path
-    names = {"th": ["tahoma.ttf", "leelawui.ttf"], "ja": ["meiryo.ttc", "msgothic.ttc"],
-             "ko": ["malgun.ttf"]}.get(cta["language"], ["arial.ttf", "tahoma.ttf"])
+    names = FONT_MAP.get(cta["language"], DEFAULT_FONTS)
     for name in names:
         path = Path("C:/Windows/Fonts") / name
         if path.is_file():

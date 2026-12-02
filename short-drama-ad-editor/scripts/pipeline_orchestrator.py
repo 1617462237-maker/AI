@@ -8,7 +8,7 @@
 
   - 状态原子写 + .bak 回退、单剧实例锁、媒体 .part 原子落盘
   - 子进程超时重试、worker 自适应、拼接侧车缓存、结构化日志
-  - 多语言 CTA（缺同语种口播/未标语种 → 降级英语并标记，不 blocked）
+  - 多语言 CTA（29语种；外部口播优先/缺失自动TTS，绝不降级英语，库外语言待补译文）
   - 防串剧轻量指纹（警告 + 记录，不整批拒绝）
 
 不引入的门禁：210条强制封面、plan-auto 自动选段候选门禁、
@@ -327,10 +327,15 @@ def parallel_items(items, callback, workers):
     return results, errors
 
 
-# ── 多语言 CTA（降级不阻断）────────────────────────────────────────────────
+# ── 多语言 CTA（外部口播优先 / 缺失自动TTS，绝不降级英语）──────────────────
 
 def resolve_cta(state):
-    """解析 CTA 语种与口播；缺同语种口播/未标语种 → 降级英语并标记，不 blocked。"""
+    """解析 CTA 语种与口播来源。
+
+    - 库外语言 → voice_status=pending_translation（待补译文），暂停该剧，不降级英语。
+    - 外部 --voiceover 优先（历史为激昂男声，用于男声母版）。
+    - 缺失时男/女均走自动 ElevenLabs TTS。
+    """
     from cta_localization import build_cta_config, validate_voiceover
     project = state["project"]
     cta = state.get("cta")
@@ -338,14 +343,22 @@ def resolve_cta(state):
         cta = build_cta_config(project["source_dir"], explicit=project.get("language"))
         state["cta"] = cta
 
+    if cta.get("pending"):
+        cta["voice_status"] = "pending_translation"
+        cta["pending_reason"] = cta.get("pending_reason") or "库外语言待补译文"
+        log_event(project["edit_dir"], "cta_pending_translation", level="warn",
+                  reason=cta["pending_reason"])
+        return cta
+
+    # 外部口播优先：文件存在且语种匹配时，用作男声母版
     ok, reason = validate_voiceover(cta, state.get("voiceover_path"), state.get("voiceover_language"))
     if ok:
         cta["voice_status"] = "ready"
+        cta["external_voice_gender"] = "male"
     else:
-        # 降级：文字保留已识别语种，口播回退英语并明确标记
-        cta["voice_status"] = "degraded_to_en"
-        cta["degraded_reason"] = (cta.get("degraded_reason") or "") + f"; 口播降级: {reason}"
-        log_event(project["edit_dir"], "cta_voice_degraded", level="warn",
+        cta["voice_status"] = "pending"
+        cta["voice_source_note"] = reason
+        log_event(project["edit_dir"], "cta_voice_auto_tts", level="info",
                   language=cta["language"], reason=reason)
     return cta
 
@@ -391,7 +404,8 @@ def has_motion(path):
 # ── 配置管理 ──────────────────────────────────────────────────────────────
 
 def init_config(source_dir, output_dir, date_str, abbr="SYY",
-                voiceover_path=None, workers=8, language=None, voiceover_language=None):
+                voiceover_path=None, workers=8, language=None, voiceover_language=None,
+                no_tts=False):
     """生成项目配置 pipeline_state.json（含 project_id 与源 SHA 指纹）。"""
     source = Path(source_dir).resolve()
     output = Path(output_dir).resolve()
@@ -426,6 +440,7 @@ def init_config(source_dir, output_dir, date_str, abbr="SYY",
             "workers": workers,
             "project_id": project_identity(source),
             "language": language,
+            "no_tts": no_tts,
         },
         "voiceover_path": voiceover_path,
         "voiceover_language": voiceover_language,
@@ -516,10 +531,12 @@ def print_status(edit_dir):
 
     cta = s.get("cta") or {}
     if cta:
-        print(f"\n  🌐 CTA: {cta.get('language')} / {cta.get('locale')} "
-              f"(voice={cta.get('voice_status')})")
-        if cta.get("degraded_reason"):
-            print(f"     ⚠️ {cta['degraded_reason']}")
+        lang = cta.get("language") or "待补译文"
+        loc = cta.get("locale") or "-"
+        print(f"\n  🌐 CTA: {lang} / {loc} (voice={cta.get('voice_status')})")
+        reason = cta.get("pending_reason") or cta.get("degraded_reason") or cta.get("voice_source_note")
+        if reason:
+            print(f"     ⚠️ {reason}")
 
     if s.get("fingerprint_warnings"):
         print(f"\n  ⚠️ 指纹警告:")
@@ -544,6 +561,9 @@ def print_status(edit_dir):
             target = 10 if key == "cover_videos" else 200
             bar = "█" * (done * 10 // max(1, target)) + "░" * (10 - done * 10 // max(1, target))
             print(f"     [{bar}] {label}: {done}/{target}")
+        elif isinstance(val, dict):
+            parts = [f"{g}={Path(str(v)).name}" for g, v in val.items() if v]
+            print(f"     ✅ {label}: " + ", ".join(parts))
         elif val and Path(str(val)).exists():
             print(f"     ✅ {label}: {val}")
         else:
@@ -566,53 +586,47 @@ def print_status(edit_dir):
 
 # ── 轨道B: 片尾母版预生成 ─────────────────────────────────────────────────
 
-def launch_cta_master(state):
-    """生成动态CTA母版（真实无CTA动态背景 + 匹配语言口播；缺口播降级英语）。"""
+def _resolve_voice_for_gender(state, cta, gender):
+    """返回 (voice_path, voice_duration)。外部口播优先(男)，缺失自动 ElevenLabs TTS。"""
+    from tts_voiceover import ensure_voiceover
+    p = state["project"]
+    if gender == "male" and cta.get("external_voice_gender") == "male":
+        ext = state.get("voiceover_path")
+        if ext and Path(str(ext)).is_file():
+            return str(Path(ext).resolve()), probe_audio_duration(ext)
+    if p.get("no_tts"):
+        raise ValueError(f"缺{gender}口播且已禁用自动TTS(--no-tts)")
+    cache_dir = Path(p["edit_dir"]) / "voice_cache"
+    path, duration = ensure_voiceover(cta, gender, cache_dir, api_key=None)
+    if not path:
+        raise ValueError(f"{gender}口播缺失且自动TTS失败: {duration}")
+    return path, duration
+
+
+def _build_cta_master(state, cta, gender, voice_path, voice_duration, bg_path):
+    """为单个 gender 生成 CTA 母版并缓存；返回产物路径。"""
     from cta_localization import cta_video_filter
-    cta = resolve_cta(state)
     p = state["project"]
     edit = Path(p["edit_dir"])
-
-    background = state["artifacts"].get("cta_background")
-    if not background:
-        # v2.2 兜底：用源片首集作为真实动态背景
-        sources = [s for s in state["sources"] if "error" not in s]
-        if not sources:
-            print("⚠️  无可用动态背景，跳过CTA母版预生成")
-            return False
-        background = sources[0]["path"]
-    if isinstance(background, dict) and background.get("contains_cta") is True:
-        raise ValueError("CTA背景已含CTA，禁止重复叠加")
-    bg_path = artifact_path(state, background)
-    _, issues = validate_video(bg_path, check_audio=True, max_duration=float("inf"), check_format=False)
-    if issues or not has_motion(bg_path):
-        raise ValueError(f"CTA背景不是验收合格的有音轨动态视频: {issues}")
-
-    voice_path = state.get("voiceover_path")
-    if not voice_path or not Path(str(voice_path)).exists():
-        print("⚠️  未找到口播音轨，跳过CTA母版预生成（渲染时用占位音轨）")
-        return False
-    voice = Path(str(voice_path)).resolve()
-    voice_duration = probe_audio_duration(voice)
     duration = math.ceil(max(5.0, 0.5 + voice_duration) * 30) / 30
     if duration > 12:
-        raise ValueError("口播过长，无法为至少3秒高光保留15秒总长预算")
-
-    key_data = {"cta": {k: v for k, v in cta.items() if k not in ("voice_status", "degraded_reason")},
-                "voice_path": str(voice), "voice_sha256": sha256_file(voice),
-                "voice_language": state.get("voiceover_language"),
+        raise ValueError(f"{gender}口播过长，无法为至少3秒高光保留15秒总长预算")
+    voice = Path(voice_path).resolve()
+    skip_keys = ("voice_status", "degraded_reason", "external_voice_gender", "voice_source_note", "tts")
+    key_data = {"cta": {k: v for k, v in cta.items() if k not in skip_keys},
+                "gender": gender, "voice_path": str(voice), "voice_sha256": sha256_file(voice),
+                "voice_language": cta["language"],
                 "background": str(bg_path.resolve()), "background_sha256": sha256_file(bg_path),
-                "duration": duration, "version": "2.2.1"}
+                "duration": duration, "version": "2.2.2"}
     cache_key = hashlib.sha256(json.dumps(key_data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    out_dir = edit / "cta_master_pregen" / cta["locale"]
+    out_dir = edit / "cta_master_pregen" / cta["locale"] / gender
     out_file = out_dir / f"CTA_{cache_key}.mp4"
 
     if out_file.exists():
         _, errors = validate_video(out_file)
         if not errors:
-            state["artifacts"]["cta_master"] = str(out_file)
-            save_state(state)
-            return True
+            print(f"   ♻️ 复用{gender} CTA母版: {out_file.name}")
+            return str(out_file)
         _safe_unlink(out_file)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -638,11 +652,43 @@ def launch_cta_master(state):
     _, errors = validate_video(part) if rc == 0 else (None, [err[-300:]])
     if errors:
         _safe_unlink(part)
-        raise ValueError(f"CTA母版生成或验收失败: {errors}")
+        raise ValueError(f"{gender} CTA母版生成或验收失败: {errors}")
     os.replace(part, out_file)
-    state["artifacts"]["cta_master"] = str(out_file)
+    print(f"   ✅ {gender} CTA母版预生成完成: {out_file}")
+    return str(out_file)
+
+
+def launch_cta_master(state):
+    """生成男/女双 CTA 母版（真实动态背景 + 目标语言口播；外部口播优先，缺失自动 TTS）。"""
+    cta = resolve_cta(state)
+    p = state["project"]
+
+    if cta.get("pending"):
+        save_state(state)
+        raise ValueError(f"CTA待补译文，暂停本剧（不降级英语）: {cta.get('pending_reason')}")
+
+    background = state["artifacts"].get("cta_background")
+    if not background:
+        # v2.2 兜底：用源片首集作为真实动态背景
+        sources = [s for s in state["sources"] if "error" not in s]
+        if not sources:
+            print("⚠️  无可用动态背景，跳过CTA母版预生成")
+            return False
+        background = sources[0]["path"]
+    if isinstance(background, dict) and background.get("contains_cta") is True:
+        raise ValueError("CTA背景已含CTA，禁止重复叠加")
+    bg_path = artifact_path(state, background)
+    _, issues = validate_video(bg_path, check_audio=True, max_duration=float("inf"), check_format=False)
+    if issues or not has_motion(bg_path):
+        raise ValueError(f"CTA背景不是验收合格的有音轨动态视频: {issues}")
+
+    masters = {}
+    for gender in cta.get("genders", ["male", "female"]):
+        voice_path, voice_duration = _resolve_voice_for_gender(state, cta, gender)
+        masters[gender] = _build_cta_master(state, cta, gender, voice_path, voice_duration, bg_path)
+
+    state["artifacts"]["cta_master"] = masters
     save_state(state)
-    print(f"   ✅ CTA母版预生成完成: {out_file}")
     return True
 
 
@@ -805,12 +851,10 @@ def launch_cover_spec(state):
     if not gen_script.exists():
         print("   ⚠️ generate_cover_videos.py 不存在, 跳过")
         return None
-    cta = state.get("cta") or resolve_cta(state)
     rc, out, err = run_quiet([
         sys.executable, str(gen_script), "spec",
         "--drama", p["drama_name"],
         "--output", str(spec_path),
-        "--language", cta.get("locale", "en-US"),
     ])
     if rc == 0:
         state["artifacts"]["cover_spec"] = str(spec_path)
@@ -899,6 +943,20 @@ def load_ranked_slots(state):
     counts = {style: sum(s["style"] == style for s in normalized) for style in STYLE_NAMES}
     if counts != {"dynamic": 100, "pause": 50, "spinner": 50}:
         raise ValueError(f"槽位类型分布错误: {counts}")
+
+    # 男女分配：动态槽位按 index 升序，前 50 男 / 后 50 女；
+    # 若奇数多出归男；男女都必须出现（n>=2 时强制各至少 1 条）。
+    dynamic = sorted([s for s in normalized if s["style"] == "dynamic"], key=lambda s: s["index"])
+    n = len(dynamic)
+    male_count = (n + 1) // 2
+    for i, s in enumerate(dynamic):
+        s["gender"] = "male" if i < male_count else "female"
+    if n >= 2:
+        if not any(s["gender"] == "female" for s in dynamic):
+            dynamic[-1]["gender"] = "female"
+        if not any(s["gender"] == "male" for s in dynamic):
+            dynamic[0]["gender"] = "male"
+
     return sorted(normalized, key=lambda s: s["index"])
 
 
@@ -916,7 +974,12 @@ def slot_inputs(state, slot):
     highlight = require_in_edit(state, artifact_path(state, value))
     style = slot["style"]
     if style == "dynamic":
-        tail_value = artifacts.get("cta_master")
+        cta_master = artifacts.get("cta_master")
+        if isinstance(cta_master, dict):
+            gender = slot.get("gender", "male")
+            tail_value = cta_master.get(gender) or cta_master.get("male") or cta_master.get("female")
+        else:
+            tail_value = cta_master
     else:
         tail_value = artifacts.get("freeze_tails_by_slot", {}).get(str(slot["index"]))
     if not tail_value:
@@ -1173,6 +1236,7 @@ def main():
     p_init.add_argument("--language", help="素材语言或locale")
     p_init.add_argument("--voiceover-language", help="口播声明的语言或locale")
     p_init.add_argument("--workers", type=int, default=8, help="并行worker数")
+    p_init.add_argument("--no-tts", action="store_true", help="禁用自动TTS，仅使用外部口播")
 
     p_status = sub.add_parser("status", help="查看管道状态")
     p_status.add_argument("--edit", required=True, help="edit目录路径")
@@ -1218,7 +1282,8 @@ def main():
 
         if args.command == "init":
             init_config(args.source, args.output, args.date, args.abbr,
-                        args.voiceover, args.workers, args.language, args.voiceover_language)
+                        args.voiceover, args.workers, args.language, args.voiceover_language,
+                        args.no_tts)
 
         elif args.command == "status":
             print_status(args.edit)

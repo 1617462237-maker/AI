@@ -1,20 +1,20 @@
 ---
 name: short-drama-ad-editor
-description: v2.2.1 五轨管道——以 v2.2 轻量五轨为绝对核心骨架（200高光必交+10封面可选），吸收12.01稳定性地基（原子写/单剧锁/超时重试/侧车日志）、多语言CTA本地化（缺口播降级英语并标记，不再blocked）、防串剧轻量指纹（警告记录不整批拒绝）。稳定优先，并发次要。
+description: v2.2.2 五轨管道——以 v2.2 轻量五轨为绝对核心骨架（200高光必交+10封面可选），吸收12.01稳定性地基（原子写/单剧锁/超时重试/侧车日志）、多语言CTA本地化（29语种库+ElevenLabs男/女双声线自动TTS+外部口播优先，绝不降级英语，库外语言暂停提示补译文）、防串剧轻量指纹（警告记录不整批拒绝）。稳定优先，并发次要。
 agent_created: true
-version: 2.2.1
+version: 2.2.2
 ---
 
-# 短剧广告五轨管道 (v2.2.1)
+# 短剧广告五轨管道 (v2.2.2)
 
-> **本版定位**：以 v2.2 为绝对核心框架。12.01 三次升级（v2.5→v2.6→v2.7）中，只吸收**增强稳定、不新增门禁**的优点；重门禁（210强制、自动选段候选门禁、转写来源绑定、整批拒绝）一律不引入。
+> **本版定位**：以 v2.2 为绝对核心框架。12.01 三次升级（v2.5→v2.6→v2.7）中，只吸收**增强稳定、不新增门禁**的优点；重门禁（210强制、自动选段候选门禁、转写来源绑定、整批拒绝）一律不引入。v2.2.2 在 v2.2.1 基础上，将多语言 CTA 从「9 语种 + 缺口播降级英语」升级为「29 语种库 + ElevenLabs 男/女双声线自动 TTS + 外部口播优先 + 绝不降级英语」。
 
-## 一、v2.2.1 相对 v2.2 吸收了什么（一句话总览）
+## 一、v2.2.2 相对 v2.2 吸收了什么（一句话总览）
 
 | 来源 | 吸收的优点 | 吸收方式 |
 |------|-----------|----------|
 | v2.7 稳定性地基 | 原子写+`.bak`回退、单剧实例锁、`.part`原子落盘、超时重试、worker自适应、拼接侧车、结构化日志 | 完整吸收（纯稳定性，不增加门禁） |
-| v2.5 多语言CTA | 语种识别 + 本地化文案 + 同语种口播 | 吸收，但**缺口播/未标语种→降级英语+明确标记**，不 blocked |
+| v2.5/v2.2.2 多语言CTA | 语种识别 + 本地化文案 + 同语种口播 + 男/女双声线自动TTS | v2.2.2 升级：**29语种库 + ElevenLabs TTS + 外部口播优先 + 绝不降级英语**；库外语言暂停提示补译文 |
 | v2.6 防串剧 | project_id + 源SHA256指纹 | 吸收，但改为**警告+记录**，不整批拒绝 |
 | v2.5/v2.7 内容质量 | 真实旋转圈`has_motion`、真实无CTA动态背景、CTA混音规范 | 完整吸收 |
 
@@ -37,15 +37,32 @@ version: 2.2.1
 
 ---
 
-## 三、多语言 CTA（吸收 v2.5，降级不阻断）
+## 三、多语言 CTA（v2.2.2：29 语种 + 男/女双声线，绝不降级英语）
 
-- 先读素材文件夹语言标注：`剧名[泰语]`、`剧名-印尼语`、`剧名[th]`、`剧名[id-ID]` 或专门语言父文件夹。无标注默认英语。`--language` 显式配置优先。
-- CTA **字幕与口播同步切换同一目标语种**，适用于 100 条动态片尾；暂停/旋转尾仍无 CTA、静音。
-- 内置语种：英语 / 泰语 / 印尼语 / 越南语 / 马来语 / 西语 / 葡语 / 日语 / 韩语（见 `cta_localization.py`）。
+### 3.1 语言识别与库
+- 先读素材文件夹语言标注：`剧名[泰语]`、`剧名-印尼语`、`剧名[th]`、`剧名[id-ID]`、中文「XX语/XX文」或专门语言父文件夹。**无标注才默认英语**。`--language` 显式配置优先。
+- 内置 **29 语种**（`cta_localization.py` 的 `PROFILES`）：英语 en、泰语 th、印尼语 id、越南语 vi、马来语 ms、西语 es、葡语 pt-BR、日语 ja、韩语 ko、法语 fr、德语 de、俄语 ru、阿拉伯语 ar、意大利语 it、菲律宾语 fil、土耳其语 tr、中文 zh、荷兰语 nl、波兰语 pl、印地语 hi、瑞典语 sv、丹麦语 da、挪威语 no、芬兰语 fi、希腊语 el、乌克兰语 uk、捷克语 cs、匈牙利语 hu、罗马尼亚语 ro。
+- **库外语言（如斯瓦希里语）**：`resolve_language` 返回 `pending_translation`，流程**暂停并提示用户补该语言译文与口播**——**不自动翻译、不降级英语、不冒充默认英语**。
+
+### 3.2 口播来源（外部优先 → 自动 TTS，绝不降级英语）
+- **外部口播优先**：`--voiceover` 提供的同语种音轨先用于**男声母版**（历史 CTA 多为激昂男声）。外部口播缺失时，男声母版改走自动 TTS。
+- **自动 TTS（ElevenLabs）**：女声母版、以及缺失的男声母版，通过 `tts_voiceover.py` 调用 ElevenLabs `POST /v1/text-to-speech/{voice_id}` 生成。
+  - 男声主声线 **Liam** `TX3LPaxmHKxFdv7VOQHJ`，女声主声线 **Laura** `FGY2WhTYpPnrIDTdsKH5`；主声线失败自动切兜底声线（男 Adam/Antoni，女 Rachel/Bella）。
+  - 参数：`model_id=eleven_v3`、`voice_settings={stability:0.5, speed:1.12}`、`output_format=mp3_44100_128`、文案前缀 `[excited]` 标签（激昂有感染力）。
+  - API Key 加载顺序：显式参数 → 环境变量 `ELEVENLABS_API_KEY` → skill 根目录 `.env` → `video-use/.env`。
+  - `--no-tts` 可禁用自动 TTS（仅用外部口播）；此时缺对应性别口播直接报错，不降级。
+- **绝不降级英语**：TTS 再失败或库外语言 → `pending_translation` 或报错，**不换英语**。
+
+### 3.3 男/女双母版与槽位分配
+- CTA 动态母版按 `<locale>/<male|female>` 独立生成并缓存：`cta_master_pregen/<locale>/<male|female>/`。
+- 100 条动态片尾槽位：**前 50 条男声、后 50 条女声**；奇数多出归男；男、女至少各出现一次。
+- 暂停/旋转尾仍无 CTA、静音。
+
+### 3.4 文案与排版
+- CTA 字幕与口播**同步切换同一目标语种**，仅适用于动态片尾。
 - 文案示例：英语 `Watch the next episodes for free!`；泰语 `ดูตอนต่อไปฟรี!`；印尼语 `Tonton episode selanjutnya gratis!`。当地"免费"黄字放大黑描边，其余白字黑描边，无矩形黑底，按本地语自然分行。
-- 字幕和口播从片尾第 **0.5 秒**同步进入；**先测量本语言实际口播时长**，不沿用英语假设。口播过长改自然短句/重配音，不截词、不暴力加速。
-- **降级策略（本版关键区别）**：同语种口播未就绪、或语种未标注时，**降级为英语口播 + 在 `pipeline_state.json` 的 `cta.voice_status` 标记 `degraded_to_en` 并在日志记录**，流程继续；**不再把整剧 blocked**。仅在语种明确为非英语但无对应口播、且用户要求严格阻断时才保持 pending。
-- 口播与动态背景缓存按语种、文案、声线/音频内容分离；复用前核对语种。
+- 字幕与口播从片尾第 **0.5 秒**同步进入；**先测量本语言实际口播时长**，不沿用英语假设。口播过长改自然短句/重配音，不截词、不暴力加速。
+- 口播缓存按 `locale + gender + 文案 + model_id + voice_id` 生成 SHA256 命名，存 `voice_cache/<locale>/<gender>/`；动态背景缓存也按语种分离，复用前核对语种。
 
 ---
 
@@ -95,11 +112,11 @@ version: 2.2.1
 - **输出父目录**（导出目标）
 - **交付日期** `YYYY.MM.DD`
 - **人名缩写**（默认 `SYY`）
-- **CTA语种**（按素材文件夹标注识别，未标注默认英语；`--language` 明确覆盖）
-- **CTA口播音轨路径及语种**（同语种复用；缺则降级英语并标记）
+- **CTA语种**（按素材文件夹标注识别，未标注才默认英语；`--language` 明确覆盖；库外语言暂停提示补译文）
+- **CTA口播音轨路径及语种**（外部优先用于男声母版；缺则自动 ElevenLabs TTS；`--no-tts` 禁用自动 TTS）
 - **并发worker数**（默认8，自动收敛到 CPU 核数）
 
-> 初始化命令：`python scripts/pipeline_orchestrator.py init --source "C:/path/to/drama[泰语]" --output "C:/path/to/export" --date 2026.12.01 --voiceover "C:/path/to/cta_th.aac" --language th`
+> 初始化命令：`python scripts/pipeline_orchestrator.py init --source "C:/path/to/drama[泰语]" --output "C:/path/to/export" --date 2026.12.01 --voiceover "C:/path/to/cta_th.aac" --language th`（缺外部口播时自动 TTS；禁用自动 TTS 追加 `--no-tts`）
 
 ---
 
@@ -143,7 +160,7 @@ version: 2.2.1
 
 | 产物 | 说明 |
 |------|------|
-| CTA动态母版 | 720×1280, 30fps，同语种文字+口播0.5秒同步进入，时长按实测口播（0.5+口播时长，向上取整到帧） |
+| CTA动态母版 | 720×1280, 30fps，同语种文字+口播0.5秒同步进入，时长按实测口播（0.5+口播时长，向上取整到帧）；**男/女双母版**（男 Liam / 女 Laura 自动 TTS，外部口播优先喂男声） |
 | 暂停图标模板 | 白色半透明双竖线，居中，透明PNG |
 | 旋转加载圈模板 | 正式片尾必须是**真实旋转动画**（`rotate=a=2*PI*1.15*t`），不能四张相同静态圆圈冒充旋转 |
 
@@ -221,9 +238,11 @@ version: 2.2.1
 
 ```bash
 # 前置：初始化管道配置（含 project_id + 源SHA 指纹）
+# 口播外部优先（喂男声母版）；缺外部口播自动 ElevenLabs TTS（男/女双声线）
 python scripts/pipeline_orchestrator.py init \
     --source "C:/path/to/drama" --output "C:/path/to/export" \
-    --date 2026.12.01 --abbr SYY --voiceover "C:/path/to/voice.aac"
+    --date 2026.12.01 --abbr SYY --voiceover "C:/path/to/voice.aac" --language th
+# （可选）禁用自动 TTS：追加 --no-tts
 
 # 查看管道状态
 python scripts/pipeline_orchestrator.py status --edit "C:/path/to/drama/edit"
