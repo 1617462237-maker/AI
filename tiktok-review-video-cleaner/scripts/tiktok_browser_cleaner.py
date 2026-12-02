@@ -720,6 +720,7 @@ def pick_row_checkbox_by_text(page, name):
     表格里 checkbox 在 shadow DOM 的 ks-checkbox 组件内，native input 可能被
     覆盖导致常规 click 被拦截，故用 force=True；bbox 为 None（隐藏框）自动跳过。
     只认与文字行 y 中心偏差 <= 30px 的 checkbox，防止误勾相邻行。
+    返回 {"ok": True, "y": checkbox_y} 或 {"ok": False}（y 供勾选后一致性校验）。
     """
     loc = page.get_by_text(name, exact=False)
     bb = None
@@ -742,7 +743,7 @@ def pick_row_checkbox_by_text(page, name):
         if best_match is None:
             bb, best_match = b, k
     if not bb:
-        return False
+        return {"ok": False}
     ty = bb["y"] + bb["height"] / 2
     cbs = page.locator("input[type=checkbox]")
     best_i, best_d = None, None
@@ -758,9 +759,55 @@ def pick_row_checkbox_by_text(page, name):
         if d <= 30 and (best_d is None or d < best_d):
             best_i, best_d = i, d
     if best_i is None:
-        return False
+        return {"ok": False}
     page.locator("input[type=checkbox]").nth(best_i).click(force=True, timeout=8000)
-    return True
+    try:
+        cb = page.locator("input[type=checkbox]").nth(best_i).bounding_box()
+        cy = (cb["y"] + cb["height"] / 2) if cb else ty
+    except Exception:
+        cy = ty
+    return {"ok": True, "y": cy}
+
+
+def uncheck_all_visible(page):
+    """取消页面所有可见且已勾选的 checkbox（防上一批残留勾选被带入下一批删除）。
+
+    只点 bbox 可见的框（隐藏框是全选/表头框，点它可能全选所有行——危险）。
+    """
+    cbs = page.locator("input[type=checkbox]")
+    n = cbs.count()
+    undone = 0
+    for i in range(n):
+        try:
+            checked = cbs.nth(i).evaluate("e => e.checked")
+            b = cbs.nth(i).bounding_box()
+        except Exception:
+            continue
+        if checked and b and b["width"] > 0:
+            try:
+                cbs.nth(i).click(force=True, timeout=5000)
+                undone += 1
+            except Exception:
+                pass
+    return undone
+
+
+def verify_checked_rows(page, want_ys, tol=8):
+    """勾选一致性校验：页面上所有 checked 可见 checkbox 的 y 必须与目标 y 一一对应。
+
+    返回 (ok, now_ys)。不一致说明勾错行（可能误删非目标素材），调用方必须中止。
+    """
+    states = page.locator("input[type=checkbox]").evaluate_all(
+        "els => els.map(e => {const r = e.getBoundingClientRect(); "
+        "return {c: e.checked, y: r.y + r.height / 2, w: r.width}})")
+    now_ys = sorted(round(s["y"]) for s in states if s["c"] and s["w"] > 0)
+    want = sorted(round(y) for y in want_ys)
+    if len(now_ys) != len(want):
+        return False, now_ys
+    for a, b in zip(now_ys, want):
+        if abs(a - b) > tol:
+            return False, now_ys
+    return True, now_ys
 
 
 def click_toolbar_delete(page):
@@ -938,17 +985,38 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                 return False
 
         def do_delete(batch, tag):
-            """勾选可见批次 → 工具栏删除 → 确认弹窗 → 等刷新。
+            """勾选可见批次 → 一致性校验 → 工具栏删除 → 确认弹窗 → 等刷新。
 
             返回 None（未执行/未提交）或 dict:
-              status: "ok" | "api_rejected" | "api_error" | "modal_fail"
+              status: "ok" | "check_mismatch" | "api_rejected" | "api_error" | "modal_fail"
               ids: 本次删除请求提交的素材 id 列表（完整，供审计比对）
               resp: API 响应原文（截断 2000）
             """
-            checked = [nm for nm in batch if pick_row_checkbox_by_text(page, nm)]
+            # 防残留：上一批删除后页面若保留勾选，会连同本批一起提交 → 误删非目标
+            undone = uncheck_all_visible(page)
+            if undone:
+                log(f"  [{tag}] 清除残留勾选 {undone} 个")
+                page.wait_for_timeout(1500)
+            checked_ys = []
+            checked = []
+            for nm in batch:
+                r = pick_row_checkbox_by_text(page, nm)
+                if r and r.get("ok"):
+                    checked.append(nm)
+                    checked_ys.append(r["y"])
             log(f"  [{tag}] 勾选成功 {len(checked)}/{len(batch)}")
             if not checked:
                 return None
+            ok_rows, now_ys = verify_checked_rows(page, checked_ys)
+            if not ok_rows:
+                log(f"  [{tag}] 勾选一致性校验失败：目标 y={sorted(round(y) for y in checked_ys)} "
+                    f"实际勾选 y={now_ys} → 中止本批并取消勾选（防误删非目标）")
+                try:
+                    page.screenshot(path=str(shot_dir / f"mismatch_{tag}_{now_str()}.png"))
+                except Exception:
+                    pass
+                uncheck_all_visible(page)
+                return {"status": "check_mismatch", "ids": [], "resp": None}
             try:
                 page.screenshot(path=str(shot_dir / f"delete_{tag}_{now_str()}.png"))
             except Exception:
@@ -1049,6 +1117,11 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                     log(f"[{acc.get('name')}] 第{p}页第{rnd + 1}轮删除 {len(batch)} 个: "
                         f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
                     st = do_delete(batch, tag)
+                    if st and st.get("status") == "check_mismatch":
+                        # 勾选错位：不做任何删除判定，断页重新收集（防误删 + 防死循环）
+                        log(f"[{acc.get('name')}] 勾选错位，中断本页，稍后重新收集再试")
+                        page.wait_for_timeout(30000)
+                        break
                     for nm in batch:
                         if page.get_by_text(nm, exact=False).count() == 0:
                             mark_deleted(nm)
