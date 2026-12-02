@@ -511,15 +511,18 @@ MATERIAL_DELETE_PATH = "/api/v3/i18n/material/video/delete/"
 
 
 def fetch_rejected_ad_video_names(page, aid):
-    """被动监听页面自身发出的广告列表请求，解析拒审广告引用的素材名集合。
+    """被动监听页面自身发出的广告列表请求，解析拒审/卡审广告引用的素材名集合。
 
     TikTok 页面 JS 会为列表请求自动附加 msToken/X-Bogus/X-Gnarly 签名并带
     csrf body，自研 fetch 无法伪造（无签名 404、缺 csrf 400），因此只监听
     页面自身响应；reload 触发首屏请求，翻页靠点击 .pager 页码按钮。
-    拒审判定：status==41 或 aggregative_audit_result==3。
+    判定（v6 扩大，覆盖卡审）：
+      拒审 rejected：status==41 或 aggregative_audit_result==3
+      卡审 stuck   ：status==2  或 aggregative_audit_result==2（审核中卡住）
     返回 (names, ad_name_map)：
       names       {素材名小写: [ad_id, ...]}
-      ad_name_map {ad_id: 广告名称}（仅拒审广告，字段优先 ad_name/name/ad_title，兜底 ad_id）
+      ad_name_map {ad_id: {"name": 广告名称, "kind": rejected|stuck}}
+      （字段优先 ad_name/name/ad_title，兜底 ad_id）
     """
     names = {}
     ad_name_map = {}
@@ -539,12 +542,19 @@ def fetch_rejected_ad_video_names(page, aid):
         for row in j.get("data", {}).get("table", []):
             status = row.get("status")
             audit = row.get("aggregative_audit_result")
-            if status != 41 and audit != 3:
+            if status == 41 or audit == 3:
+                kind = "rejected"
+            elif status == 2 or audit == 2:
+                kind = "stuck"
+            else:
                 continue
             ad_id = str(row.get("ad_id") or "")
             if ad_id:
-                ad_name_map[ad_id] = str(row.get("ad_name") or row.get("name")
-                                         or row.get("ad_title") or ad_id)
+                ad_name_map[ad_id] = {
+                    "name": str(row.get("ad_name") or row.get("name")
+                                or row.get("ad_title") or ad_id),
+                    "kind": kind,
+                }
             cvs = str(row.get("creative_video_name") or "")
             for part in cvs.split(","):
                 part = part.strip().lower()
@@ -892,18 +902,24 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
             return [{"key": aid, "action": "GROUP_LOGIN_EXPIRED",
                      "detail": "登录态失效（跳转登录页），需重新 init 登录"}]
         rejected_names, ad_name_map = fetch_rejected_ad_video_names(page, aid)
-        log(f"[{acc.get('name')}] 拒审广告引用素材名 {len(rejected_names)} 个: "
+        n_rej = sum(1 for v in ad_name_map.values()
+                    if isinstance(v, dict) and v.get("kind") == "rejected")
+        n_stk = sum(1 for v in ad_name_map.values()
+                    if isinstance(v, dict) and v.get("kind") == "stuck")
+        log(f"[{acc.get('name')}] 拒审/卡审广告引用素材名 {len(rejected_names)} 个"
+            f"（拒审 {n_rej} 个、卡审 {n_stk} 个）: "
             f"{', '.join(list(rejected_names)[:12])}{'...' if len(rejected_names) > 12 else ''}")
         if not rejected_names:
             return [{"key": "no_rejected", "action": "SKIPPED_NO_TARGET",
-                     "detail": "未获取到拒审广告素材名单"}]
+                     "detail": "未获取到拒审/卡审广告素材名单"}]
 
         def ad_names_of(material_name):
-            """素材被哪些拒审广告引用 → 广告名称列表（去重保序，核心段匹配）。"""
+            """素材被哪些拒审/卡审广告引用 → 广告名称列表（去重保序，核心段匹配）。"""
             seen = []
             for seg in rejected_segments_hit(material_name, rejected_names):
                 for i in rejected_names.get(seg, []):
-                    n = ad_name_map.get(i, i)
+                    info = ad_name_map.get(i, i)
+                    n = info.get("name") or i if isinstance(info, dict) else info
                     if n not in seen:
                         seen.append(n)
             return seen
