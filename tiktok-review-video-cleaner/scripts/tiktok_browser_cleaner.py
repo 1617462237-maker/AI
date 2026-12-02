@@ -630,7 +630,7 @@ def rejected_segments_hit(material_name, rejected_names):
     return hits
 
 
-def collect_material_pages(page, max_pages=20, collect_all=True):
+def collect_material_pages(page, max_pages=100, collect_all=True):
     """翻页收集素材列表。collect_all=True 时逐页点击 .pager 页码按钮收集全部素材。
 
     页面 JS 会为列表请求自动附加签名（自研 fetch 会 404/400），因此先挂
@@ -819,11 +819,13 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
     流程：
       1. 创意页被动监听 ad/list，收集所有拒审广告的 creative_video_name 素材名
          （candidates 仅用于日志参考；以 ad/list 实时数据为准）
-      2. 素材管理页翻页收集全部素材（名/id/related_creative_nums/页码）
+      2. 素材管理页翻页收集全部素材（名/id/related_creative_nums/页码；页数上限 100）
       3. 目标 = 核心段包含匹配拒审名单 且 related_creative_nums == 0
          （核心段匹配：忽略大小写/类型词/序号差异；被其他创意引用的素材跳过——安全铁律）
-      4. 按页删除：点到目标页 → 勾选可见目标（force-click 行首 checkbox）→ 工具栏删除
-         → 确认弹窗 → 等刷新；页内多轮直到无可见目标，再全局 drain 回第 1 页补漏
+      4. 逐页扫描删除：从第 1 页起逐页扫，每页多轮删「pending 中当前可见」目标
+         （force-click 行首 checkbox → 工具栏删除 → 确认弹窗 → 等刷新；
+         删除会让后页行前移进本页，故页内循环到无可见目标才进下一页；
+         一轮扫完仍有剩余 → 重新收集剩余目标最新页码再扫，最多 3 轮）
       5. 最终验证：重新全量收集素材库对比，诚实报告 DELETED / FAILED_VERIFY
     """
     profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
@@ -880,6 +882,10 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
             else:
                 in_use_skipped.append(name)
         log(f"[{acc.get('name')}] 待删素材 {len(target_rows)} 个")
+        _name_to_id = {(m.get("material_name") or "").strip(): m.get("video_material_id")
+                       for m in materials}
+        _target_ids = [_name_to_id.get(nm) for nm, _ in target_rows]
+        log(f"[{acc.get('name')}] 目标素材 id({len(_target_ids)}): {_target_ids}")
         for n in in_use_skipped:
             results.append({"key": n, "action": "SKIPPED_IN_USE",
                             "ad_names": ",".join(ad_names_of(n)),
@@ -932,7 +938,13 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                 return False
 
         def do_delete(batch, tag):
-            """勾选可见批次 → 工具栏删除 → 确认弹窗 → 等刷新。返回 (api_ok, 事件)。"""
+            """勾选可见批次 → 工具栏删除 → 确认弹窗 → 等刷新。
+
+            返回 None（未执行/未提交）或 dict:
+              status: "ok" | "api_rejected" | "api_error" | "modal_fail"
+              ids: 本次删除请求提交的素材 id 列表（完整，供审计比对）
+              resp: API 响应原文（截断 2000）
+            """
             checked = [nm for nm in batch if pick_row_checkbox_by_text(page, nm)]
             log(f"  [{tag}] 勾选成功 {len(checked)}/{len(batch)}")
             if not checked:
@@ -962,18 +974,30 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
             page.wait_for_timeout(8000)
             events = list(delete_events)
             delete_events.clear()
+            ids, code, resp_raw = [], None, None
             for e in events:
-                log(f"  [{tag}] 删除API: {json.dumps(e, ensure_ascii=False)[:300]}")
-            api_ok = False
-            for e in reversed(events):
                 try:
-                    j = json.loads(e.get("resp") or "")
-                    if j.get("code") == 0 and (j.get("data", {}) or {}).get("fail") == []:
-                        api_ok = True
-                        break
+                    j = json.loads(e.get("req") or "{}")
+                    ids = list(j.get("ids") or [])
                 except Exception:
-                    continue
-            return api_ok
+                    pass
+                try:
+                    jr = json.loads(e.get("resp") or "")
+                    if jr.get("code") is not None:
+                        code = jr.get("code")
+                        resp_raw = json.dumps(jr, ensure_ascii=False)[:2000]
+                except Exception:
+                    pass
+            log(f"  [{tag}] 删除API ids({len(ids)}): {ids}")
+            log(f"  [{tag}] 删除API code={code} resp={resp_raw}")
+            if code == 0:
+                return {"status": "ok", "ids": ids, "resp": resp_raw}
+            if code == 50002:
+                return {"status": "api_rejected", "ids": ids, "resp": resp_raw}
+            if code is not None:
+                return {"status": "api_error", "ids": ids, "resp": resp_raw}
+            # 没有捕获到删除请求（可能弹窗未真正提交）
+            return {"status": "modal_fail", "ids": ids, "resp": None}
 
         def mark_deleted(nm):
             pending.discard(nm)
@@ -983,54 +1007,60 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
             state["deleted"][nm] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
 
         pending = {nm for nm, _ in target_rows}
-        by_page = {}
-        for nm, p in target_rows:
-            by_page.setdefault(p, []).append(nm)
 
-        # 4a) 逐页删除：页内多轮直到该页无可见目标（删行会把后页行拉进本页）
-        for p in sorted(by_page):
-            page_names = by_page[p]
-            if not any(nm in pending for nm in page_names):
-                continue
-            if not click_pager(p):
-                if p == 1:
-                    goto_page1()
-                else:
-                    log(f"[{acc.get('name')}] 无法定位第 {p} 页（页码已缩减），交给 drain/最终验证")
-                    continue
-            for rnd in range(5):
-                visible = [nm for nm in page_names if nm in pending
-                           and page.get_by_text(nm, exact=False).count() > 0]
-                if not visible:
-                    break
-                batch = visible[:20]
-                tag = f"p{p}r{rnd + 1}"
-                log(f"[{acc.get('name')}] 第{p}页第{rnd + 1}轮删除 {len(batch)} 个: "
-                    f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
-                do_delete(batch, tag)
-                for nm in batch:
-                    if page.get_by_text(nm, exact=False).count() == 0:
-                        mark_deleted(nm)
-                save_state(state_path, state)
-
-        # 4b) 全局 drain：回第 1 页，删掉因前移漏掉的目标
-        for rnd in range(6):
+        # 4) 逐页扫描删除：从第 1 页起逐页扫描，每页多轮删「pending 中当前可见」的目标。
+        #    删除会让后页行前移进本页，所以页内循环到无可见目标才进下一页；
+        #    一轮扫完仍有 pending（页码缩减/前移漏网）→ 重新收集剩余目标页码再扫。
+        MAX_SCAN_ROUNDS = 3
+        for big_round in range(MAX_SCAN_ROUNDS):
             if not pending:
                 break
-            goto_page1()
-            visible = [nm for nm in sorted(pending)
-                       if page.get_by_text(nm, exact=False).count() > 0]
-            if not visible:
-                break
-            batch = visible[:20]
-            tag = f"drain{rnd + 1}"
-            log(f"[{acc.get('name')}] drain第{rnd + 1}轮删除 {len(batch)} 个: "
-                f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
-            do_delete(batch, tag)
-            for nm in batch:
-                if page.get_by_text(nm, exact=False).count() == 0:
-                    mark_deleted(nm)
-            save_state(state_path, state)
+            if big_round == 0:
+                page_of = {nm: p for nm, p in target_rows}
+            else:
+                log(f"[{acc.get('name')}] 重新收集剩余 {len(pending)} 个目标的最新页码（第 {big_round + 1} 轮扫描）")
+                try:
+                    mats_now = collect_material_pages(page)
+                    page_of = {(m.get("material_name") or "").strip(): (m.get("page") or 1)
+                               for m in mats_now}
+                except Exception:
+                    page_of = None
+                if not page_of:
+                    break
+            for p in sorted(set(page_of.values())):
+                if not pending:
+                    break
+                if not click_pager(p):
+                    if p == 1:
+                        goto_page1()
+                    else:
+                        log(f"[{acc.get('name')}] 无法定位第 {p} 页（页码已缩减），继续下一页")
+                        continue
+                page.wait_for_timeout(4000)  # 等翻页后的列表请求与渲染完成
+                for rnd in range(8):
+                    if not pending:
+                        break
+                    visible = [nm for nm in sorted(pending)
+                               if page.get_by_text(nm, exact=False).count() > 0]
+                    if not visible:
+                        break
+                    batch = visible[:20]
+                    tag = f"p{p}r{rnd + 1}"
+                    log(f"[{acc.get('name')}] 第{p}页第{rnd + 1}轮删除 {len(batch)} 个: "
+                        f"{batch[:5]}{'...' if len(batch) > 5 else ''}")
+                    st = do_delete(batch, tag)
+                    for nm in batch:
+                        if page.get_by_text(nm, exact=False).count() == 0:
+                            mark_deleted(nm)
+                    save_state(state_path, state)
+                    if st and st.get("status") in ("api_rejected", "api_error"):
+                        # 限流/风控（50002 未知错误）或异常错误码：冷却后断页，
+                        # 让下一大轮重新收集素材库再继续（避免无限重试同一批）
+                        log(f"[{acc.get('name')}] 删除 API 返回异常（{st.get('status')}），"
+                            f"冷却 120s 后中断本页，稍后重新收集再试")
+                        page.wait_for_timeout(120000)
+                        break
+            log(f"[{acc.get('name')}] 第 {big_round + 1} 轮扫描结束，剩余 pending {len(pending)} 个")
 
         # 5) 最终验证：重新全量收集对比（诚实计数，不再用 innerText 猜测）
         try:
