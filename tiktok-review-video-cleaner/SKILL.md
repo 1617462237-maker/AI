@@ -183,11 +183,14 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2
 
 ```bash
 python "<skill目录>/scripts/batch_clean_groups.py" --groups "账号1-广告组1,...,账号1-广告组8"
+# v7 循环扫删（推荐）：--round-gap 30（默认）--max-rounds 8（默认）
+python "<skill目录>/scripts/batch_clean_groups.py" --groups "账号1,账号1-广告组4,..." --round-gap 30 --max-rounds 8
 ```
 
 - headless 后台运行不弹窗口；浏览器启动带 `--headless=new` + 反自动化检测加固（隐藏 `navigator.webdriver`、伪装 UA），否则页面 fetch 会 403
 - 每组之间默认冷却 90 秒防限流；单组遇 `chrome-error` 风控自动长冷却 600 秒后重试一次；登录态失效则停止后续组
-- 输出：`reports/browser_clean_<ts>.json/csv`（结果行含 `ad_names` 拒审广告名称，dashboard 页面自动同步展示）+ `reports/batch_summary_<ts>.json/txt`（每组 aadvid、删除/跳过统计）+ `reports/batch_progress.log`（实时进度）
+- **v7 循环扫删（用户 2026-12-02 要求）**：平台在素材删除后有冷却期，删完一遍后仍可能冒出新的卡审/拒审素材。因此**每个账号在删完一轮后等 30 秒（`--round-gap`）再全量重扫一遍，若发现新目标继续删，直到某轮扫出「无目标」才停止**；`--max-rounds`（默认 8）为安全阀防死循环。每轮完整重跑「拒审/卡审名单 → 素材库收集 → 删除 → 验证」全流程
+- 输出：`reports/browser_clean_<ts>.json/csv`（结果行含 `ad_names` 拒审广告名称，dashboard 页面自动同步展示）+ `reports/batch_summary_<ts>.json/txt`（每组 aadvid、删除/跳过统计、循环轮数）+ `reports/batch_progress.log`（实时进度）
 
 ### 7. 本地演练（mock UI，无风险验证全链路）
 
