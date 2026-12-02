@@ -92,35 +92,61 @@ python "<skill目录>/scripts/tiktok_cleaner.py" clean --confirm --base-url http
 
 ## 浏览器路径（无 Token 时，支持多账号）
 
-无需 API Token，直接操作 ads.tiktok.com 后台。**每个账号一个独立持久化 Profile**（登录态互不干扰），账号清单登记在 `~/.workbuddy/tiktok-cleaner/accounts.json`，新增账号只需追加一行。
+无需 API Token，直接操作 ads.tiktok.com 后台。**每个总账号一个独立持久化 Profile**（登录态互不干扰），账号清单登记在 `~/.workbuddy/tiktok-cleaner/accounts.json`。
 
-### 1. 账号登记（accounts.json）
+### 总账号与广告组（重要概念）
+
+- **总账号** = 用户登录的那一个（商务中心/主账户），登录一次即可；`is_master: true` 标记
+- **广告组** = 总账号下挂的子账户，每个有自己的 `advertiser_id`（URL 里 `aadvid=` 的数字）
+- **广告组不需要单独登录**：与总账号共享同一 Profile/登录态，工具靠 URL 里的 `aadvid` 参数自动定位到对应广告组
+- 登记广告组时用 `parent` 字段指向总账号并复用其 `profile`
 
 ```json
 {
   "accounts": [
     {"name": "账号1", "advertiser_id": "7711274679440490497",
      "profile": "C:/Users/HP/.workbuddy/tiktok-cleaner/profiles/account_1",
-     "login_done": false, "note": ""}
+     "login_done": true, "is_master": true, "note": "总账号"},
+    {"name": "账号1-广告组1", "advertiser_id": "7711274846971068436",
+     "profile": "C:/Users/HP/.workbuddy/tiktok-cleaner/profiles/account_1",
+     "parent": "账号1", "login_done": true,
+     "note": "与总账号共享登录态"}
   ]
 }
 ```
 
-- `advertiser_id`：后台 URL 里 `aadvid=` 后面的数字
-- 新增账号 = 追加一条记录（profile 路径用 `account_N` 递增命名），无需其他操作
+- 扫描/删除时若打开页面后 URL 里的实际 `aadvid` 与登记不符（登录态无权访问该广告组），输出 `GROUP_NOT_FOUND` 警告行并跳过，**绝不把别的广告组的数据当成这个的**
+- `init` 登录时若实际 `aadvid` 与登记不同，只提示不覆盖（防止子账户互踩）；仅当登记值为空时才回填
 
-### 2. 首次登录（init）
+### 1. 发现广告组（discover，推荐先用）
+
+```bash
+python "<skill目录>/scripts/tiktok_browser_cleaner.py" discover --account 账号1 --save
+```
+
+- 用已登录 Profile 打开后台 → 点账户切换器（`[class*="accountSwitch"]`，CSS-Modules 哈希类名）→ 抓弹层里所有 `aadvid` 链接
+- `--save` 把新发现的广告组自动登记进 accounts.json（共享总账号登录态）
+- 结果为只读操作，不会改动后台任何东西；输出 `discover_YYYYMMDD_HHMMSS.json`
+- 注意：有头模式（`--visible`）比 headless 稳（TikTok 反无头浏览器）；两次真实访问之间建议间隔 ≥1 分钟，避免触发限流
+
+### 2. 账号登记（accounts.json）
+
+- `advertiser_id`：后台 URL 里 `aadvid=` 后面的数字
+- 新增独立账号 = 追加一条记录（profile 路径用 `account_N` 递增命名）
+- 新增广告组 = 追加一条记录，`parent` 指向总账号、`profile` 复用总账号的路径
+
+### 3. 首次登录（init）
 
 ```bash
 python "<skill目录>/scripts/tiktok_browser_cleaner.py" init
 ```
 
 - 逐个账号弹出**有头浏览器窗口**，在窗口内手动扫码/登录对应账号
-- 登录成功后自动核对 `aadvid`（不一致时用实际值更新登记），标记 `login_done: true`
+- 登录成功后核对 `aadvid`（登记值非空时只提示不覆盖；为空时回填实际值），标记 `login_done: true`
 - 每个账号默认等 300 秒（`--login-timeout` 可调），超时未登录可稍后重跑 init
-- `status` 子命令可随时查看各账号登录状态
+- `status` 子命令可随时查看各账号登录状态（含归属总账号）
 
-### 3. 巡检（scan，只报告不删除）
+### 4. 巡检（scan，只报告不删除）
 
 ```bash
 python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan                    # 全部账号
@@ -128,10 +154,11 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan --account 账号2 
 ```
 
 - 打开广告列表 → 扫描表格行 → 按状态文本判定（拒审 Disapproved/Rejected/未通过 + 审核中）
+- 登录判定同时支持中英文界面特征（「广告管理平台」「投放状态」/ campaign、delivery status）
 - UI 拿不到「审核中」广告的创建时间 → 审核超时判定默认只列候选，标注「需人工确认」
 - 输出 `browser_scan_YYYYMMDD_HHMMSS.csv/json` + 全页截图
 
-### 4. 删除（clean，必须 --confirm）
+### 5. 删除（clean，必须 --confirm）
 
 ```bash
 python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2 --confirm
@@ -143,7 +170,7 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2
 - 每批 ≤ 50 条、批间 ≥ 3 秒；state 文件幂等去重，重复运行全部 `ALREADY_PROCESSED`
 - 审核中的广告**默认不动**（`clean` 只处理明确拒审）
 
-### 5. 本地演练（mock UI，无风险验证全链路）
+### 6. 本地演练（mock UI，无风险验证全链路）
 
 ```bash
 # 终端 1：启动模拟后台（含拒审/审核中/正常/暂停广告 + 可删/被引用素材，带持久化）
@@ -156,7 +183,7 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan --base-url http://
 - 演练结束后可用 mock 验证「只删违规、被引用自动跳过、非违规零触碰」
 - 真实环境**不要**设置 --base-url（默认走 ads.tiktok.com）
 
-### 6. 浏览器路径安全红线
+### 7. 浏览器路径安全红线
 
 - 只在素材库删视频；禁止触碰广告/广告组/广告系列的任何开关或删除按钮
 - 删除前必须截图确认弹窗；确认按钮按 confirm/确认 → 弹窗内 delete → DOM 末尾 delete 的顺序定位，找不到就停止
@@ -166,10 +193,12 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan --base-url http://
 
 `dashboard/` 目录提供本地网页控制台，双击 `start_dashboard.bat` 启动，自动打开浏览器 `http://127.0.0.1:18788`。功能：
 
-- **账号管理**：网页上粘贴广告后台链接（自动提取 `aadvid`）即可登记账号；账号、登录状态、扫描结果全部可视化
+- **账号管理**：网页上粘贴广告后台链接（自动提取 `aadvid`）即可登记；支持「总账号 + 广告组」层级（广告组挂到总账号下共享登录态，无需单独登录）
+- **发现广告组**：点账号卡片上的「🔎 发现广告组」自动弹出浏览器窗口抓取该登录态下的所有广告组并登记
 - **扫描 / 删除**：一键扫描（默认只出报告）；删除需在页面输入「删除」二字二次确认，后端双重校验
 - **模拟演练**：连接本地 mock 后台（`scripts/mock_tiktok_ui.py`），不碰真实 TikTok，用于熟悉流程
-- **数据同步**：页面每 5 秒自动刷新，数据全部来自 `~/.workbuddy/tiktok-cleaner/` 下的 JSON 文件；改文件即同步
+- **给 AI 助手留言**：页面上留言写入 `~/.workbuddy/tiktok-cleaner/inbox.json`，AI 助手下次对话读取该文件即可同步看到（网页 → 助手的同步入口）
+- **数据同步**：页面每 5 秒自动刷新，数据全部来自 `~/.workbuddy/tiktok-cleaner/` 下的 JSON 文件；助手改文件 → 页面刷新即同步；网页改数据 → 助手读文件即同步，双向共用一份数据
 - **环境检测**：页面自动检测 Playwright 是否可用；扫描引擎使用 `~/.workbuddy/binaries/python/envs/default` 下带 playwright 的解释器
 
 服务端 `dashboard/server.py` 为纯标准库实现，无需安装任何依赖；安全铁律与脚本一致（默认只扫描、删除双重确认、只删违规视频素材）。

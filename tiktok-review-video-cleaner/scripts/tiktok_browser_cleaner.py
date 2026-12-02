@@ -69,6 +69,10 @@ PAUSED_MARKERS = ["paused", "暂停", "已暂停"]
 DRAFT_MARKERS = ["draft", "草稿"]
 
 LOGIN_MARKERS = ["log in", "登录", "sign in", "sign up"]
+
+# 已进入广告后台的页面特征（中英文界面都要覆盖）
+BACKEND_MARKERS = ["campaign", "ad group", "delivery status", "status",
+                   "广告管理平台", "广告组", "投放状态", "广告系列"]
 DELETE_CONFIRM_MARKERS = ["delete", "删除"]
 CANCEL_MARKERS = ["cancel", "取消", "close", "关闭"]
 
@@ -164,8 +168,8 @@ def wait_login_check(page, timeout_ms=120000):
             pass
         low = body.lower()
         on_login = "login" in url.lower() or any(k in low for k in LOGIN_MARKERS)
-        # 已进入后台：出现广告后台特征文本
-        if not on_login and any(k in low for k in ["campaign", "ad group", "delivery status", "status"]):
+        # 已进入后台：出现广告后台特征文本（中英文界面都认）
+        if not on_login and any(k in low for k in BACKEND_MARKERS):
             return True, url
         page.wait_for_timeout(3000)
     return False, page.url
@@ -245,6 +249,16 @@ def scan_one_account(pw, acc, headless=True, stuck_hours=24, base_url="https://a
             log(f"  [warn] {acc['name']} 未登录或页面未加载出后台（{url}），截图：{shot}")
             return [{"ad_id": "", "name": "LOGIN_REQUIRED", "status": "UNKNOWN",
                      "reason": "未登录", "row_text": ""}], shots
+        # 广告组定位核对：TikTok 靠 URL 里 aadvid 参数切换广告组。
+        # 若打开后 URL 里的实际 aadvid 与登记不符，说明登录态无权访问该广告组（或链接失效），
+        # 此时绝不把别的广告组的数据当成这个的，直接报告“无法定位”并跳过。
+        m_url = re.search(r"aadvid=(\d+)", url)
+        if aid and m_url and m_url.group(1) != aid:
+            log(f"  [warn] {acc['name']} 广告组定位失败：目标 aadvid={aid}，实际打开 {m_url.group(1)}"
+                f"（登录态无权访问该广告组，或登记链接已失效）")
+            return [{"ad_id": "", "name": "GROUP_NOT_FOUND", "status": "UNKNOWN",
+                     "reason": f"无法定位广告组（登记 {aid}，实际 {m_url.group(1)}）",
+                     "row_text": ""}], shots
         # 尝试切到 Ads 层（文本兜底）
         try:
             page.evaluate(
@@ -579,11 +593,16 @@ def cmd_init(args):
                     page.wait_for_timeout(4000)
                     ok, url = wait_login_check(page, timeout_ms=8000)
                     if ok:
-                        # 核对 aadvid
+                        # 核对 aadvid：总账号登录后可能默认跳到某个广告组。
+                        # 已登记的值绝不自动覆盖（否则子账户会互相踩）；只有登记值为空时才回填。
                         m = re.search(r"aadvid=(\d+)", url)
                         if m and m.group(1) != aid:
-                            log(f"  [warn] 登录后 aadvid={m.group(1)} 与登记 {aid} 不一致，已用实际值更新")
-                            acc["advertiser_id"] = m.group(1)
+                            if aid:
+                                log(f"  [warn] 登录后当前页面 aadvid={m.group(1)}，与登记 {aid} 不同——"
+                                    f"登录态可能默认跳到总账号，已保留登记值")
+                            else:
+                                log(f"  登记 aadvid 为空，已回填实际值 {m.group(1)}")
+                                acc["advertiser_id"] = m.group(1)
                         break
                     log("  等待登录中（窗口内扫码/输入账号即可）...")
                 if ok:
@@ -607,7 +626,103 @@ def cmd_status(args):
     for a in accounts:
         prof = Path(a.get("profile", ""))
         done = "已登录" if a.get("login_done") else "未登录"
-        log(f"  {a.get('name','?')}  aadvid={a.get('advertiser_id','?')}  {done}  profile={prof}")
+        parent = f"  归属总账号={a['parent']}" if a.get("parent") else ""
+        log(f"  {a.get('name','?')}  aadvid={a.get('advertiser_id','?')}  {done}  profile={prof}{parent}")
+
+
+def cmd_discover(args):
+    """用已登录账号的 profile 打开后台，抓取页面里所有 aadvid 链接，发现该登录态下的广告组（子账户）。
+
+    背景：TikTok 一个登录（总账号/商务中心）下可以挂多个广告组，每个广告组有自己的 aadvid，
+    切换只靠 URL 参数。已登录的总账号不需要为每个广告组重新登录——共享同一个浏览器登录态即可。
+    """
+    accounts, path = load_accounts(args.accounts)
+    targets = select_accounts(accounts, args.account)
+    if not targets:
+        sys.exit(2)
+    found_all = []   # [{master, master_aid, profile, ids}]
+    with sync_playwright() as pw:
+        for acc in targets:
+            profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
+            aid = acc.get("advertiser_id", "")
+            log(f"发现「{acc.get('name')}」登录态下的广告组 ...")
+            ctx = launch_context(pw, profile, headless=not args.visible)
+            ids = []
+            try:
+                page = ctx.new_page()
+                page.goto(campaign_url(args.base_url, aid), wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(10000)  # SPA 完整渲染等待（后台较重）
+                ok, url = wait_login_check(page, timeout_ms=45000)
+                if not ok:
+                    log(f"  [warn] 「{acc.get('name')}」未登录或页面未加载完成（{url}），跳过；"
+                        f"若已登录，可稍后重试（页面加载慢/偶发风控验证）")
+                    continue
+                # 尝试展开账户切换器（best-effort）：
+                # TikTok 后台切换器是 CSS-Modules 哈希类名，用前缀匹配：
+                #   [class*="accountSwitch"] / account-manage-wrap / advertiser_name
+                # 兜底点 “Switch account / 切换账户” 类按钮
+                try:
+                    page.evaluate(
+                        """() => {
+                            const sel = document.querySelector(
+                                '[class*="accountSwitch"], [class*="account-switch"], ' +
+                                '.account-manage-wrap, [class*="account-manage"], ' +
+                                '.advertiser_name, [class*="advertiser_name"]');
+                            if (sel) { sel.click(); return true; }
+                            const els = Array.from(document.querySelectorAll('div,span,button,a'));
+                            const t = els.find(e => {
+                                const tx = (e.innerText||'').trim();
+                                return /^(switch account|switch accounts|切换账户|切换账号)$/i.test(tx) &&
+                                       (e.tagName==='BUTTON' || e.tagName==='A' || e.onclick);
+                            });
+                            if (t) { t.click(); return true; }
+                            return false;
+                        }"""
+                    )
+                    page.wait_for_timeout(4000)
+                except Exception:
+                    pass
+                # 抓页面里所有带 aadvid 的链接（导航/切换器里的账户入口）
+                hrefs = page.evaluate(
+                    """() => Array.from(document.querySelectorAll('a[href]'))
+                        .map(a => a.href).filter(h => /aadvid=\\d/.test(h))""")
+                for h in hrefs:
+                    for m in re.findall(r"aadvid=(\d+)", h):
+                        if m not in ids:
+                            ids.append(m)
+            finally:
+                ctx.close()
+            if ids:
+                log(f"  ✅ 发现 {len(ids)} 个广告组：{', '.join(ids)}")
+            else:
+                log("  [warn] 页面里没抓到广告组链接（可能切换器没展开，或该登录下只有一个广告组）。"
+                    "也可以直接把各广告组的后台链接发出来登记。")
+            found_all.append({"master": acc.get("name"), "master_aid": aid,
+                              "profile": profile, "ids": ids})
+
+    if args.save:
+        changed = False
+        for f in found_all:
+            for gid in f["ids"]:
+                if not any(a.get("advertiser_id") == gid for a in accounts):
+                    n = len([a for a in accounts if a.get("parent") == f["master"]]) + 1
+                    accounts.append({
+                        "name": f"{f['master']}-广告组{n}",
+                        "advertiser_id": gid,
+                        "profile": f["profile"],
+                        "parent": f["master"],
+                        "login_done": True,
+                        "note": "自动发现：与总账号共享登录态，无需单独登录",
+                    })
+                    changed = True
+        if changed:
+            save_accounts(path, accounts)
+            log("已把新发现的广告组登记进 accounts.json（共享总账号登录态）")
+
+    report_dir = Path(args.report_dir) if args.report_dir else DEFAULT_REPORTS_DIR
+    report_dir.mkdir(parents=True, exist_ok=True)
+    save_json(str(report_dir / f"discover_{now_str()}.json"), {"time": now_str(), "groups": found_all})
+    log(f"发现结果已写入 {report_dir / ('discover_' + now_str() + '.json')}")
 
 
 # ---------------------------------------------------------------- 主入口
@@ -631,6 +746,8 @@ def build_parser():
     sub.add_parser("clean", parents=[common], help="删除卡审视频素材（必须 --confirm）").add_argument(
         "--confirm", action="store_true", help="确认执行删除")
     sub.add_parser("status", parents=[common], help="查看账号登记与登录状态")
+    sub.add_parser("discover", parents=[common], help="用已登录账号发现其下的广告组（子账户）").add_argument(
+        "--save", action="store_true", help="把发现的广告组自动登记进 accounts.json（共享总账号登录态）")
     return p
 
 
@@ -649,6 +766,8 @@ def main():
         cmd_clean(args)
     elif args.cmd == "status":
         cmd_status(args)
+    elif args.cmd == "discover":
+        cmd_discover(args)
 
 
 if __name__ == "__main__":

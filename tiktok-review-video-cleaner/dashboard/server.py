@@ -34,6 +34,7 @@ REPORTS_DIR = DATA / "reports"
 STATE_DIR = DATA / "state"
 SCREENSHOTS_DIR = DATA / "screenshots"
 LOG_FILE = DATA / "dashboard_log.json"
+INBOX_FILE = DATA / "inbox.json"          # 网页留言板：用户在网页上的留言写这里，AI 助手对话时读取即可同步
 MOCK_PORT = 18766
 PORT = 18788
 
@@ -143,6 +144,9 @@ def _worker(task_id, kind, account, extra):
         cmd += ["--account", account]
     if kind == "clean":
         cmd += ["--confirm"]
+    if kind == "discover":
+        # 真实后台抓广告组：用有头窗口（headless 易触发风控），并把结果自动登记
+        cmd += ["--save", "--visible"]
     if extra.get("stuck_hours"):
         cmd += ["--stuck-hours", str(int(extra["stuck_hours"]))]
     cmd += ["--report-dir", str(REPORTS_DIR), "--state", str(STATE_DIR / "processed.json")]
@@ -170,6 +174,11 @@ def _worker(task_id, kind, account, extra):
 # ---------------------------------------------------------------- 数据读取与统计
 def read_accounts():
     return load_json(ACCOUNTS_FILE, {"accounts": []}).get("accounts", [])
+
+def read_inbox():
+    """最近 20 条网页留言（AI 助手同步入口）。"""
+    notes = load_json(INBOX_FILE, {"notes": []}).get("notes", [])
+    return notes[-20:]
 
 def read_config():
     cfg = load_json(CONFIG_FILE, {})
@@ -250,6 +259,7 @@ class Handler(BaseHTTPRequestHandler):
                 "reports": list_reports()[:20],
                 "tasks": tasks,
                 "logs": LOGS[-60:],
+                "inbox": read_inbox(),
             })
         elif path == "/api/account":
             self._send({"accounts": read_accounts()})
@@ -262,6 +272,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/account":
             name = str(body.get("name") or "").strip()
             aid = str(body.get("advertiser_id") or "").strip()
+            parent = str(body.get("parent") or "").strip()
             if not name or not re.fullmatch(r"\d{10,25}", aid):
                 self._send({"error": "名称不能为空，广告主 ID 必须是 10~25 位数字（链接里 aadvid= 后面的数字）"}, 400)
                 return
@@ -270,11 +281,23 @@ class Handler(BaseHTTPRequestHandler):
                 if a.get("advertiser_id") == aid or a.get("name") == name:
                     self._send({"error": f"该账号已登记过（{a.get('name')}）"}, 400)
                     return
-            accounts.append({"name": name, "advertiser_id": aid,
-                             "profile": str(DATA / "profiles" / ("account_" + str(len(accounts) + 1))),
-                             "login_done": False, "note": "由网页控制台登记"})
+            if parent:
+                master = next((a for a in accounts if a.get("name") == parent), None)
+                if not master:
+                    self._send({"error": f"总账号「{parent}」不存在，请先登记总账号，再登记它的广告组"}, 400)
+                    return
+                accounts.append({"name": name, "advertiser_id": aid,
+                                 "profile": master.get("profile"),
+                                 "parent": parent,
+                                 "login_done": bool(master.get("login_done")),
+                                 "note": f"挂靠在总账号「{parent}」下，共享登录态（无需单独登录）"})
+                log(f"网页登记广告组：{name}（{aid}）→ 总账号「{parent}」")
+            else:
+                accounts.append({"name": name, "advertiser_id": aid,
+                                 "profile": str(DATA / "profiles" / ("account_" + str(len(accounts) + 1))),
+                                 "login_done": False, "note": "由网页控制台登记"})
+                log(f"网页登记新账号：{name}（{aid}）")
             save_json(ACCOUNTS_FILE, {"accounts": accounts})
-            log(f"网页登记新账号：{name}（{aid}）")
             self._send({"ok": True, "accounts": accounts})
         elif path == "/api/scan":
             account = body.get("account") or None
@@ -290,6 +313,26 @@ class Handler(BaseHTTPRequestHandler):
             tid = run_task("init", account, {"stuck_hours": 24})
             log(f"已为该账号打开登录窗口，请在浏览器窗口里完成登录", tid)
             self._send({"ok": True, "task_id": tid})
+        elif path == "/api/discover":
+            # 发现总账号下的广告组：会弹出浏览器窗口自动抓取，抓到的广告组自动登记（共享登录态）
+            account = body.get("account") or None
+            tid = run_task("discover", account, {})
+            log(f"已启动广告组发现（{account or '全部已登录账号'}），浏览器窗口会自动打开，抓完自动关闭", tid)
+            self._send({"ok": True, "task_id": tid})
+        elif path == "/api/note":
+            # 网页留言板：留言写入 inbox.json，AI 助手下次对话时读取该文件即可同步看到
+            text = str(body.get("text") or "").strip()
+            if not text:
+                self._send({"error": "留言内容不能为空"}, 400)
+                return
+            if len(text) > 500:
+                self._send({"error": "留言太长了（最多 500 字）"}, 400)
+                return
+            notes = load_json(INBOX_FILE, {"notes": []}).get("notes", [])
+            notes.append({"time": now_str(), "text": text})
+            save_json(INBOX_FILE, {"notes": notes[-100:]})
+            log(f"收到网页留言：{text[:60]}")
+            self._send({"ok": True, "notes": notes[-20:]})
         elif path == "/api/clean":
             # 危险操作：必须显式输入「删除」二字（前端 + 后端双重校验）
             if str(body.get("confirm_text") or "").strip() != "删除":

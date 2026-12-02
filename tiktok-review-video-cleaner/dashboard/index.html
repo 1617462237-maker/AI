@@ -48,6 +48,10 @@ h2{font-size:17px;font-weight:700;margin-bottom:12px}
 .acct .name{font-weight:700;font-size:15px}
 .acct .id{font-family:Consolas,Menlo,monospace;font-size:12.5px;color:var(--sub);word-break:break-all}
 .acct .ops{display:flex;gap:8px;flex-wrap:wrap}
+.gchips{display:flex;flex-wrap:wrap;gap:6px}
+.gchip{display:inline-flex;align-items:center;gap:6px;background:var(--blue-bg);color:var(--blue);
+  border-radius:999px;padding:3px 10px;font-size:12.5px;font-weight:600}
+.gchip .gid{font-family:Consolas,Menlo,monospace;font-size:11px;opacity:.7}
 input[type=text],input[type=number],textarea{width:100%;padding:10px 12px;border:1px solid var(--line);
   border-radius:9px;font-size:14px;font-family:inherit;background:#fff}
 input:focus,textarea:focus{outline:2px solid var(--blue);outline-offset:0;border-color:var(--blue)}
@@ -107,14 +111,16 @@ section{margin-bottom:26px}
     <div class="card">
       <div id="acctList"></div>
       <div style="border-top:1px dashed var(--line);margin:14px 0;padding-top:14px">
-        <div style="font-weight:700;margin-bottom:6px">➕ 添加新账号（小白操作：直接粘贴后台网址，编号自动识别）</div>
+        <div style="font-weight:700;margin-bottom:6px">➕ 添加账号 / 广告组（小白操作：直接粘贴后台网址，编号自动识别）</div>
         <div class="form-row">
-          <input type="text" id="newName" placeholder="账号名称，比如：账号3、北美号A">
+          <input type="text" id="newName" placeholder="名称，比如：账号3、北美号A、广告组-美国">
           <input type="text" id="newLink" placeholder="粘贴 TikTok 广告后台链接（含 aadvid=…）">
+          <select id="newParent" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:9px;font-size:14px;background:#fff"></select>
         </div>
-        <button class="btn green" id="btnAdd" onclick="addAccount()">登记这个账号</button>
+        <button class="btn green" id="btnAdd" onclick="addAccount()">登记</button>
         <div class="hint">链接示例：https://ads.tiktok.com/i18n/manage/campaign?aadvid=<b>7711274679440490497</b>&…<br>
-        不想粘贴链接也行：把 aadvid= 后面那串数字手动填进链接框里也可以。</div>
+        <b>总账号</b> = 你登录的那一个；<b>广告组</b> = 总账号里挂的子账户（每个有自己的 aadvid）。<br>
+        登记时在右边选「归属哪个总账号」：广告组会挂到该总账号下，<b>不用再单独登录</b>，工具靠链接里的 aadvid 自动定位到对应广告组。不想粘贴链接，直接把 aadvid= 后面的数字填进链接框也行。</div>
         <div class="hint" id="addMsg"></div>
       </div>
     </div>
@@ -183,6 +189,19 @@ section{margin-bottom:26px}
     </div>
   </section>
 
+  <!-- 留言板 -->
+  <section>
+    <div class="sec-title"><h2>💬 给 AI 助手留言</h2></div>
+    <div class="card">
+      <div class="muted" style="margin-bottom:10px">这个网页上做的<b>任何修改</b>（登记账号、广告组、留言）都会写进本地数据文件。<b>AI 助手下次对话时直接读取这些文件，就同步过去了</b>——想让我帮你做什么，直接在这里留言，也可以回到助手对话框里说。</div>
+      <div class="form-row" style="align-items:flex-end">
+        <textarea id="noteText" rows="2" style="flex:3;min-width:240px" placeholder="例如：帮我登记一个新账号；把账号2 挂到账号1 下面；审核超时时间改成 12 小时；今天帮我扫一遍所有账号…"></textarea>
+        <div style="flex:0 0 auto"><button class="btn" onclick="sendNote()">✉️ 发给助手</button></div>
+      </div>
+      <div id="noteList" class="muted" style="margin-top:10px"></div>
+    </div>
+  </section>
+
   <!-- 规则说明 -->
   <section>
     <div class="sec-title"><h2>📖 大白话规则</h2></div>
@@ -197,7 +216,7 @@ section{margin-bottom:26px}
         <div class="d">默认<b>只扫描</b>；删除要输入「删除」二次确认；同一个素材删过就不再重复删；每一步都有截图和报告留底，可随时翻看。</div></div></div>
     <div class="rule"><div class="ico">🔄</div>
       <div><div class="t">数据怎么同步</div>
-        <div class="d">这个页面的所有内容都来自本地数据文件。你在页面上登记账号、或者以后新增了账号 / 改了设置，页面每 5 秒自动刷新，随时是最新状态。</div></div></div>
+        <div class="d">页面所有内容都来自本地数据文件，每 5 秒自动刷新。<b>网页 → 助手</b>：你在页面上登记账号/广告组、留言，都会写入本地文件，助手下次对话直接读取就同步了；<b>助手 → 网页</b>：助手改了数据，你刷新页面就能看到。两边始终是一份数据。</div></div></div>
   </section>
 
   <div class="footer">TikTok 卡审视频清理 · 本地运行，数据不出你的电脑 · 页面每 5 秒自动同步</div>
@@ -266,24 +285,39 @@ function acctBadge(a){
 function renderAccounts(){
   const list = STATE.accounts || [];
   document.getElementById("acctCount").textContent = `${list.length} 个`;
-  document.getElementById("acctList").innerHTML = list.map((a,i)=>
-    `<div class="acct">
-      <div style="min-width:220px;flex:2">
-        <div class="name">${esc(a.name)} ${acctBadge(a)}</div>
+  // 只渲染“顶层”条目：总账号 / 独立账号；广告组作为 chips 嵌在所属总账号卡片里
+  const tops = list.filter(a => !a.parent);
+  document.getElementById("acctList").innerHTML = tops.map((a)=>{
+    const children = list.filter(c => c.parent === a.name);
+    const chipHtml = a.login_done
+      ? (children.length
+          ? children.map(c=>`<span class="gchip" title="广告主 ID：${esc(c.advertiser_id)}">${esc(c.name)}<span class="gid">${esc(c.advertiser_id)}</span></span>`).join("")
+          : '<span class="muted" style="font-size:12.5px">暂无广告组。点「🔎 发现广告组」自动找，或在下方手动登记。</span>')
+      : "";
+    return `<div class="acct">
+      <div style="min-width:240px;flex:2">
+        <div class="name">${esc(a.name)} ${acctBadge(a)} ${a.is_master?'<span class="badge warn">总账号</span>':''}</div>
         <div class="id">广告主 ID：${esc(a.advertiser_id||"—")}</div>
         ${a.note?`<div class="muted" style="font-size:12px">${esc(a.note)}</div>`:""}
+        ${a.login_done && children.length ? `<div class="muted" style="font-size:12px;margin:6px 0 2px">📂 广告组（共享登录，自动定位）：</div><div class="gchips">${chipHtml}</div>` : (a.login_done?`<div class="gchips" style="margin-top:8px">${chipHtml}</div>`:"")}
       </div>
       <div class="ops">
         ${a.login_done
           ? `<button class="btn ghost small" onclick="runLogin('${esc(a.name)}')">重新登录</button>`
           : `<button class="btn small" onclick="runLogin('${esc(a.name)}')">🔑 登录（打开浏览器窗口）</button>`}
+        ${a.login_done ? `<button class="btn ghost small" onclick="runDiscover('${esc(a.name)}')">🔎 发现广告组</button>` : ""}
         <button class="btn ghost small" onclick="pickAndScan('${esc(a.name)}')">🔍 扫描</button>
       </div>
-    </div>`).join("") || '<div class="muted">还没有登记账号。在上面「添加新账号」里粘贴后台链接即可。</div>';
+    </div>`;
+  }).join("") || '<div class="muted">还没有登记账号。在上面「添加账号 / 广告组」里粘贴后台链接即可。</div>';
 
-  const opts = ['<option value="">全部账号</option>'].concat(list.map(a=>`<option value="${esc(a.name)}">${esc(a.name)}（${esc(a.advertiser_id||"")}）</option>`)).join("");
+  const opts = ['<option value="">全部账号（含广告组）</option>'].concat(list.map(a=>
+    `<option value="${esc(a.name)}">${esc(a.name)}（${esc(a.advertiser_id||"")}${a.parent?" · 广告组":""}）</option>`)).join("");
   document.getElementById("scanAccount").innerHTML = opts;
   document.getElementById("cleanAccount").innerHTML = opts;
+  document.getElementById("newParent").innerHTML =
+    ['<option value="">（不选 = 独立账号，需要单独登录）</option>'].concat(
+      tops.map(a=>`<option value="${esc(a.name)}">挂到：${esc(a.name)}（总账号下共享登录）</option>`)).join("");
 }
 
 function renderReport(){
@@ -339,7 +373,7 @@ function renderFresh(){
 async function loadState(){
   try{
     STATE = await api("/api/state");
-    renderEnv(); renderStats(); renderAccounts(); renderReport(); renderTasks(); renderFresh();
+    renderEnv(); renderStats(); renderAccounts(); renderReport(); renderTasks(); renderInbox(); renderFresh();
     syncCleanBtn();
   }catch(e){ console.error(e); }
 }
@@ -352,13 +386,41 @@ function extractAadvid(s){
 async function addAccount(){
   const name = document.getElementById("newName").value.trim();
   const link = document.getElementById("newLink").value.trim();
+  const parent = document.getElementById("newParent").value;
   const aid = extractAadvid(link);
   const msg = document.getElementById("addMsg");
   if(!aid){ msg.innerHTML = '<span style="color:var(--red)">没找到广告主 ID：请粘贴含 aadvid=… 的完整链接，或直接填数字。</span>'; return; }
-  const r = await api("/api/account", {name, advertiser_id:aid});
+  const r = await api("/api/account", {name, advertiser_id:aid, parent});
   if(r.error){ msg.innerHTML = `<span style="color:var(--red)">${esc(r.error)}</span>`; return; }
-  msg.innerHTML = '<span style="color:var(--green)">✅ 已登记！以后直接在这里就能看到它。</span>';
+  msg.innerHTML = '<span style="color:var(--green)">✅ 已登记！'+(parent?`已挂到总账号「${esc(parent)}」下，共享登录态，无需单独登录。`:'')+'</span>';
   document.getElementById("newName").value=""; document.getElementById("newLink").value="";
+  loadState();
+}
+
+async function runDiscover(name){
+  if((STATE.env||{}).playwright_ok===false){
+    alert("浏览器自动化引擎未安装，无法执行。先让助手帮你装一下 Playwright。"); return;
+  }
+  alert("马上会弹出一个浏览器窗口，自动打开 TikTok 后台抓取「"+name+"」下面的所有广告组。\n\n抓取是只读操作，不会动任何东西。\n抓完后窗口自动关闭，发现的广告组会自动登记到页面上。");
+  const r = await api("/api/discover", {account: name});
+  if(r.error){ alert(r.error); return; }
+  loadState();
+}
+
+function renderInbox(){
+  const notes = STATE.inbox || [];
+  const el = document.getElementById("noteList");
+  if(!notes.length){ el.innerHTML = '<span class="muted">还没有留言。你在这里写的留言，助手下次对话就能看到。</span>'; return; }
+  el.innerHTML = notes.map(n=>`<div style="padding:6px 0;border-bottom:1px dashed var(--line)">
+    <div>${esc(n.text)}</div><div style="font-size:11.5px;color:var(--sub)">${esc(n.time)}</div></div>`).join("");
+}
+
+async function sendNote(){
+  const t = document.getElementById("noteText").value.trim();
+  if(!t){ return; }
+  const r = await api("/api/note", {text:t});
+  if(r.error){ alert(r.error); return; }
+  document.getElementById("noteText").value="";
   loadState();
 }
 
