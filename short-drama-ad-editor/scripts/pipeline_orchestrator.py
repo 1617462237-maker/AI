@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-短剧广告五轨并发管道编排器 (v2.2.1)
+短剧广告五轨并发管道编排器 (v2.3)
 =====================================
 
 以 v2.2 轻量五轨为绝对核心骨架（200高光必交 + 10封面可选），
@@ -10,6 +10,12 @@
   - 子进程超时重试、worker 自适应、拼接侧车缓存、结构化日志
   - 多语言 CTA（29语种；外部口播优先/缺失自动TTS，绝不降级英语，库外语言待补译文）
   - 防串剧轻量指纹（警告 + 记录，不整批拒绝）
+
+v2.3 稳定性加固（相对 v2.2.2）：
+  - 全链路 CFR：渲染/拼接输出强制 -r 30，杜绝 concat 边界丢帧导致 29.90fps 误判。
+  - 错误不吞：渲染/拼接每一条失败都写结构化日志并回传 detail，杜绝字符串错误盲区。
+  - worker 收敛：parallel_items 统一 clamp 到 CPU 核数，供 batch_drama_runner 复用全局预算。
+  - 多剧隔离：单剧 edit 独立、单剧锁、project_id 指纹，配合 batch_drama_runner 剧间子进程隔离。
 
 不引入的门禁：210条强制封面、plan-auto 自动选段候选门禁、
 逐词转写来源绑定、validate_batch_bindings 整批拒绝、shutil.rmtree 递归删除。
@@ -313,9 +319,17 @@ def require_in_edit(state, path):
     return path
 
 
+def worker_budget(requested):
+    """返回受 CPU 核数约束的 worker 数（全局预算上限，供多剧并行划分复用）。"""
+    try:
+        return max(1, min(int(requested), os.cpu_count() or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def parallel_items(items, callback, workers):
     """worker 自适应并发：收敛到 min(workers, CPU核数)。"""
-    workers = max(1, min(int(workers), os.cpu_count() or 1))
+    workers = worker_budget(workers)
     results, errors = [], []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(callback, item): item for item in items}
@@ -427,7 +441,7 @@ def init_config(source_dir, output_dir, date_str, abbr="SYY",
         sys.exit(1)
 
     config = {
-        "version": "2.2.1",
+        "version": "2.3",
         "created_at": datetime.now().isoformat(),
         "project": {
             "drama_name": source.name,
@@ -513,7 +527,7 @@ def print_status(edit_dir):
     p = s["project"]
 
     print("=" * 62)
-    print(f"  管道状态 (v2.2.1): {p['drama_name']}")
+    print(f"  管道状态 (v2.3): {p['drama_name']}")
     print(f"  日期: {p['date']}  |  缩写: {p['abbr']}  |  并发: {p['workers']} workers")
     print("=" * 62)
 
@@ -897,7 +911,7 @@ def render_highlight_batch(items, output_dir, workers=8, state=None):
             "-i", str(item["source"]), "-t", str(duration), "-map", "0:v:0", "-map", "0:a:0",
             "-vf", "fps=30,scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,format=yuv420p",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-c:a", "aac",
-            "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4", str(part),
+            "-ar", "44100", "-ac", "2", "-b:a", "128k", "-r", "30", "-movflags", "+faststart", "-f", "mp4", str(part),
         ])
         _, errors = validate_video(part) if rc == 0 else (None, [err[-200:]])
         if errors:
@@ -906,7 +920,16 @@ def render_highlight_batch(items, output_dir, workers=8, state=None):
         os.replace(part, dst)
         return {"clip_id": item["clip_id"], "path": str(dst), "status": "rendered"}
 
-    return parallel_items(list(unique.values()), render_one, workers)
+    results, errors = parallel_items(list(unique.values()), render_one, workers)
+    # 错误不吞：每一条失败都写结构化日志，避免字符串错误形成盲区。
+    if errors and state is not None:
+        edit_dir = state.get("project", {}).get("edit_dir")
+        if edit_dir:
+            for e in errors:
+                clip_id = (e.get("item") or {}).get("clip_id", "?")
+                log_event(edit_dir, "render_highlight_failed", level="error",
+                          clip_id=clip_id, error=str(e.get("error")))
+    return results, errors
 
 
 def standard_name(state, index, style):
@@ -1084,6 +1107,12 @@ def batch_concat_final(state, workers=4):
     results, errors = parallel_items(slots, concat_one, workers)
     for result in results:
         state.setdefault("concat_cache", {})[str(result["slot_id"])] = result
+    # 错误不吞：拼接失败逐条写结构化日志（时长越界/缺高光/帧率异常等真实原因）。
+    if errors:
+        for e in errors:
+            slot_id = (e.get("item") or {}).get("index", "?")
+            log_event(state["project"]["edit_dir"], "concat_final_failed", level="error",
+                      slot_id=slot_id, error=str(e.get("error")))
     if len(results) == 200 and not errors:
         audit = audit_clips(final_dir, 200)
         if audit["issues"]:
@@ -1196,7 +1225,7 @@ def deliver_clips(source_dir, export_dir, dry_run=False):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="短剧广告五轨并发管道编排器 v2.2.1",
+        description="短剧广告五轨并发管道编排器 v2.3",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
