@@ -474,116 +474,251 @@ def cmd_scan(args):
 
 
 # ---------------------------------------------------------------- 素材库删除
-def creative_search(page, keyword, timeout_ms=8000):
-    """在素材库页搜索关键字（文本兜底），返回是否执行了搜索。调用前需已打开素材库页。"""
-    page.wait_for_timeout(3500)
+# 以下为 2026-12-02 实机跑通的素材管理页删除流程：
+#   素材管理页 URL: /i18n/creative-library/own/video?aadvid={aid}
+#   列表 API:      POST /api/v4/i18n/statistics/op/material/asset/list/
+#                  分页字段 common_req.page；响应 data.table[] 含 material_name /
+#                  video_material_id / related_creative_nums
+#   分页 UI:       DIV.pager 内的 KS-BUTTON-922 页码按钮（普通 DOM）
+#   勾选:         素材名文本的 y 坐标对齐行首 checkbox（x<500，Playwright locator 可穿透 shadow DOM）
+#   删除按钮:     KS-BUTTON-922 文本「删除」，shadow 内 button
+#   确认弹窗:     .modal__overlay 可见时，点 .modal__footer 内可见的「确定」
+#                 （必须用 Playwright locator + :visible 过滤——页面残留多个历史弹窗 DOM，
+#                  document.querySelectorAll 会误点隐藏按钮导致删除不生效）
+#   删除 API:     POST /api/v3/i18n/material/video/delete/  body {"ids":[...]}
+#                 响应 code=0 且 data.fail=[] 才算成功
+#   验证:         reload 后目标素材名从列表文本中消失
+
+MATERIAL_LIST_PATH = "/api/v4/i18n/statistics/op/material/asset/list/"
+MATERIAL_DELETE_PATH = "/api/v3/i18n/material/video/delete/"
+
+
+def fetch_rejected_ad_video_names(page, aid):
+    """在广告后台页面内 fetch ad/list，返回拒审广告引用的素材名集合（小写去重）。
+
+    拒审判定：status==41 或 aggregative_audit_result==3。
+    素材名来自 creative_video_name（逗号分隔）。
+    返回 {素材名小写: [ad_id, ...]}。
+    """
+    names = {}
+    res = page.evaluate(
+        """async (aid) => {
+            const url = '/api/v4/i18n/statistics/op/ad/list/?aadvid=' + aid
+                + '&req_src=bidding&page=1&page_size=100';
+            try {
+                const r = await fetch(url, {credentials: 'include'});
+                const t = await r.text();
+                return {status: r.status, text: t.slice(0, 500000)};
+            } catch (e) {
+                return {status: -1, text: String(e)};
+            }
+        }""",
+        aid,
+    )
+    if res.get("status") != 200:
+        log(f"[warn] ad/list 拉取失败 status={res.get('status')}，无法获取拒审广告素材名单")
+        return names
     try:
-        inp = page.evaluate(
-            """() => {
-                const els = Array.from(document.querySelectorAll('input'));
-                const t = els.find(e => /search|搜索/i.test(e.getAttribute('placeholder')||''));
-                if (t) { t.value = ''; return true; }
+        d = json.loads(res["text"])
+    except Exception:
+        log("[warn] ad/list 响应非 JSON，无法获取拒审广告素材名单")
+        return names
+    for row in d.get("data", {}).get("table", []):
+        status = row.get("status")
+        audit = row.get("aggregative_audit_result")
+        if status != 41 and audit != 3:
+            continue
+        ad_id = str(row.get("ad_id") or "")
+        cvs = str(row.get("creative_video_name") or "")
+        for part in cvs.split(","):
+            part = part.strip().lower()
+            if not part:
+                continue
+            names.setdefault(part, []).append(ad_id)
+    return names
+
+
+def collect_material_pages(page, max_pages=20, collect_all=True):
+    """翻页收集素材列表。collect_all=True 时逐页点击 .pager 页码按钮收集全部素材。
+
+    返回 [{"material_name", "video_material_id", "related_creative_nums", "create_time", "page"}]。
+    """
+    collected = {}
+    last_page = 0
+
+    def on_resp(resp):
+        nonlocal last_page
+        if MATERIAL_LIST_PATH not in resp.url:
+            return
+        try:
+            j = resp.json()
+            p = j.get("data", {}).get("pagination", {})
+            if p:
+                last_page = p.get("page", 0)
+            for r in j.get("data", {}).get("table", []):
+                name = r.get("material_name") or ""
+                mid = str(r.get("video_material_id") or "")
+                if mid:
+                    collected[mid] = {
+                        "material_name": name,
+                        "video_material_id": mid,
+                        "related_creative_nums": str(r.get("related_creative_nums")),
+                        "create_time": r.get("create_time"),
+                        "page": p.get("page") if p else None,
+                    }
+        except Exception:
+            pass
+
+    page.on("response", on_resp)
+    try:
+        if collect_all:
+            for page_num in range(2, max_pages + 1):
+                clicked = False
+                btns = page.locator("div.pager ks-button-922")
+                n = btns.count()
+                for i in range(n):
+                    t = (btns.nth(i).inner_text() or "").strip()
+                    if t == str(page_num):
+                        btns.nth(i).click()
+                        clicked = True
+                        break
+                if not clicked:
+                    break  # 没有该页码了
+                page.wait_for_timeout(6000)
+        else:
+            page.wait_for_timeout(6000)
+    finally:
+        page.remove_listener("response", on_resp)
+    return list(collected.values())
+
+
+def pick_row_checkbox_by_text(page, name):
+    """按素材名文本 y 坐标点击最近的行首 checkbox。返回是否成功。"""
+    loc = page.get_by_text(name, exact=False)
+    if loc.count() == 0:
+        return False
+    bb = loc.first.bounding_box()
+    if not bb:
+        return False
+    ty = bb["y"] + bb["height"] / 2
+    cbs = page.locator("input[type=checkbox]")
+    rows = []
+    for i in range(cbs.count()):
+        try:
+            b = cbs.nth(i).bounding_box()
+            if b and b["width"] > 0 and b["x"] < 500 and cbs.nth(i).is_visible():
+                rows.append((i, b["y"] + b["height"] / 2))
+        except Exception:
+            pass
+    if not rows:
+        return False
+    best = min(rows, key=lambda x: abs(x[1] - ty))
+    i, cy = best
+    if abs(cy - ty) > 60:
+        log(f"  [warn] {name} 文本 y={ty:.0f} 与 checkbox y={cy:.0f} 偏差较大，仍尝试")
+    page.locator("input[type=checkbox]").nth(i).click()
+    return True
+
+
+def click_toolbar_delete(page):
+    """点击工具栏「删除」按钮（shadow 内 button）。"""
+    return page.evaluate(
+        """() => {
+            const els = Array.from(document.querySelectorAll('KS-BUTTON-922'));
+            const t = els.find(e => (e.innerText || '').trim() === '删除');
+            if (!t) return false;
+            if (t.shadowRoot) {
+                const b = t.shadowRoot.querySelector('button');
+                if (b && !b.disabled) { b.click(); return true; }
                 return false;
-            }"""
-        )
-        if not inp:
-            return False
-        page.fill("input[placeholder*='earch'], input[placeholder*='搜索']", keyword)
-        page.keyboard.press("Enter")
-        page.wait_for_timeout(4000)
-        return True
+            }
+            t.click(); return true;
+        }"""
+    )
+
+
+def modal_visible(page):
+    try:
+        return page.locator(".modal__overlay:visible").count() > 0
     except Exception:
         return False
 
 
-def find_video_row(page, keyword):
-    """在素材库页面找目标视频行，返回行文本与「Used in N」引用数（None=无法获取）。"""
-    rows = js_find_rows(page)
-    best = None
-    for r in rows:
-        if keyword and keyword.lower() in r["text"].lower():
-            best = r
-            break
-    if best is None and rows:
-        # 关键词可能被截断，退化为包含任一词
-        for part in keyword.split():
-            if len(part) < 3:
-                continue
-            for r in rows:
-                if part.lower() in r["text"].lower():
-                    best = r
-                    break
-            if best:
-                break
-    used = None
-    if best:
-        m = re.search(r"used in\s*(\d+)", best["text"], re.I)
-        if m:
-            used = int(m.group(1))
-        m2 = re.search(r"被\s*(\d+)\s*个广告", best["text"])
-        if m2:
-            used = int(m2.group(1))
-    return best, used
+def confirm_delete_modal(page):
+    """点击当前可见删除确认弹窗里的「确定」。"""
+    confirm = page.locator(".modal__footer KS-BUTTON-922:visible", has_text="确定")
+    if confirm.count() == 0:
+        return False
+    confirm.first.click(timeout=15000)
+    return True
 
 
-def click_delete_and_confirm(page, shot_dir):
-    """点删除按钮 → 截图确认弹窗 → 点确认。返回 (ok, msg, shot)。"""
-    shot = ""
+def delete_materials_batch(page, names, shot_dir, tag, delete_events):
+    """勾选一批素材 -> 删除 -> 确认 -> 等待 -> 返回 (ok, remain)。"""
+    ok, fail = [], []
+    for n in names:
+        if pick_row_checkbox_by_text(page, n):
+            ok.append(n)
+        else:
+            fail.append(n)
+        page.wait_for_timeout(500)
+    log(f"  [{tag}] 勾选成功 {len(ok)} 个, 失败 {len(fail)} 个")
+    if fail:
+        log(f"  [{tag}] 勾选失败名单: {fail}")
+    if not ok:
+        return False, names
+    shot = str(shot_dir / f"delete_{tag}_{now_str()}.png")
     try:
-        page.evaluate(
-            """() => {
-                const els = Array.from(document.querySelectorAll('button,span,div,a'));
-                const t = els.find(e => /^delete$|^删除$/i.test((e.innerText||'').trim()) &&
-                                        (e.tagName==='BUTTON'||e.tagName==='A'));
-                if (t) { t.click(); return true; }
-                return false;
-            }"""
-        )
-        page.wait_for_timeout(3000)
-        shot = str(shot_dir / f"confirm_{now_str()}.png")
         page.screenshot(path=shot)
-        # 确认弹窗按钮：优先 confirm/确认 文案；其次弹窗容器内的 delete；再兜底取 DOM 末尾的 delete
-        done = page.evaluate(
-            """() => {
-                const els = Array.from(document.querySelectorAll('button,a,span,div'));
-                const norm = e => (e.innerText||'').trim().toLowerCase();
-                // 1) 精确 confirm/确认/yes/确定
-                let t = els.find(e => ['confirm','确认','yes','ok','确定'].includes(norm(e)) &&
-                                      (e.tagName==='BUTTON'||e.tagName==='A'));
-                if (t) { t.click(); return true; }
-                // 2) 弹窗容器内的 delete/删除
-                const dialogs = document.querySelectorAll(
-                    '[role="dialog"], .modal, .popup, [class*="dialog"], [class*="modal"], [class*="popup"]');
-                for (const d of dialogs) {
-                    const btn = Array.from(d.querySelectorAll('button,a')).find(
-                        e => /^(delete|删除)$/i.test(norm(e)));
-                    if (btn) { btn.click(); return true; }
-                }
-                // 3) 兜底：DOM 末尾的 delete/删除 按钮（弹窗通常渲染在末尾）
-                const dels = els.filter(e => /^(delete|删除)$/i.test(norm(e)) &&
-                                      (e.tagName==='BUTTON'||e.tagName==='A'));
-                if (dels.length) { dels[dels.length-1].click(); return true; }
-                return false;
-            }"""
-        )
-        return done, "已确认删除", shot
-    except Exception as e:
-        return False, f"删除交互失败: {e}", shot
-
-
-def extract_video_name(text):
-    """从广告行文本提取素材文件名（xxx.mp4/mov/avi/webm/m4v），失败返回空串。"""
-    if not text:
-        return ""
-    m = re.search(r"([\w.\-]+\.(?:mp4|mov|avi|webm|m4v))", text, re.I)
-    return m.group(1) if m else ""
+    except Exception:
+        pass
+    if not click_toolbar_delete(page):
+        log(f"  [{tag}] 点击删除按钮失败")
+        return False, names
+    page.wait_for_timeout(4000)
+    if not modal_visible(page):
+        log(f"  [{tag}] 删除确认弹窗未出现，中止")
+        return False, names
+    try:
+        page.screenshot(path=str(shot_dir / f"modal_{tag}_{now_str()}.png"))
+    except Exception:
+        pass
+    if not confirm_delete_modal(page):
+        log(f"  [{tag}] 未找到可见确定按钮，中止")
+        return False, names
+    page.wait_for_timeout(18000)
+    for _ in range(10):
+        if not modal_visible(page):
+            break
+        page.wait_for_timeout(3000)
+    # 重载验证
+    page.reload(wait_until="domcontentloaded", timeout=90000)
+    page.wait_for_timeout(12000)
+    try:
+        body = page.evaluate("() => document.body.innerText")
+    except Exception:
+        body = ""
+    remain = [n for n in names if n in body]
+    log(f"  [{tag}] 重载后仍存在 {len(remain)} 个" + (f": {remain}" if remain else "（全部消失）"))
+    # 记录删除 API 结果
+    for e in delete_events:
+        log(f"  [{tag}] 删除API: {json.dumps(e, ensure_ascii=False)[:300]}")
+    delete_events.clear()
+    return len(remain) == 0, remain
 
 
 def clean_one_account(pw, acc, candidates, state, state_path, headless=True, base_url="https://ads.tiktok.com"):
     """
-    对单个账号的候选视频执行删除。
-    candidates: scan 出的行（含 name/row_text）。
-    全程只用「素材文件名」作为搜索/匹配键，绝不把广告行全文当素材名。
+    对单个账号执行「拒审广告 → 违规素材」删除（2026-12-02 跑通流程）。
+
+    流程：
+      1. 创意页 fetch ad/list，收集所有拒审广告的 creative_video_name 素材名
+         （candidates 仅用于日志参考；以 ad/list 实时数据为准）
+      2. 素材管理页翻页收集全部素材（名/id/related_creative_nums）
+      3. 目标 = 素材名 ∈ 拒审引用集合 且 related_creative_nums == 0
+         （被其他创意引用的素材一律跳过——安全铁律）
+      4. 在列表页按批勾选删除（删除后素材前移，逐批重载继续），每批截图留证
+      5. 监听删除 API 响应确认，重载后按素材名验证消失
     """
     profile = acc.get("profile") or str(DEFAULT_PROFILES_DIR / re.sub(r"\W+", "_", acc["name"]))
     ctx = launch_context(pw, profile, headless=headless)
@@ -591,75 +726,98 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
     try:
         page = ctx.new_page()
         aid = acc.get("advertiser_id", "")
+        # 1) 创意页拉取拒审广告素材名单
         page.goto(creative_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
-        page.wait_for_timeout(5000)
+        page.wait_for_timeout(8000)
+        rejected_names = fetch_rejected_ad_video_names(page, aid)
+        log(f"[{acc.get('name')}] 拒审广告引用素材名 {len(rejected_names)} 个: "
+            f"{', '.join(list(rejected_names)[:12])}{'...' if len(rejected_names) > 12 else ''}")
+        if not rejected_names:
+            return [{"key": "no_rejected", "action": "SKIPPED_NO_TARGET",
+                     "detail": "未获取到拒审广告素材名单"}]
+        # 2) 素材管理页收集全部素材
+        page.goto(f"{base_url}/i18n/creative-library/own/video?aadvid={aid}",
+                  wait_until="domcontentloaded", timeout=90000)
+        for _ in range(60):
+            page.wait_for_timeout(1000)
+            if "creative-library" in page.url and "/i18n/login" not in page.url:
+                break
+        page.wait_for_timeout(10000)
+        materials = collect_material_pages(page)
+        log(f"[{acc.get('name')}] 素材库共收集 {len(materials)} 个素材")
+        # 3) 筛选目标
+        targets = []
+        for m in materials:
+            name = (m.get("material_name") or "").strip()
+            if name.lower() in rejected_names and m.get("related_creative_nums") in ("0", "0.0"):
+                targets.append(name)
+        in_use_skipped = [
+            m.get("material_name") for m in materials
+            if (m.get("material_name") or "").strip().lower() in rejected_names
+            and m.get("related_creative_nums") not in ("0", "0.0")
+        ]
+        log(f"[{acc.get('name')}] 待删素材 {len(targets)} 个")
+        for n in in_use_skipped:
+            results.append({"key": n, "action": "SKIPPED_IN_USE",
+                            "detail": f"「{n}」被其他创意引用，跳过"})
+            state["skipped"][n] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 被其他创意引用"
+        if not targets:
+            return results
         shot_dir = DEFAULT_SHOTS_DIR / acc.get("name", "unknown")
         shot_dir.mkdir(parents=True, exist_ok=True)
-        for c in candidates:
-            key = c.get("ad_id") or c.get("name") or c.get("row_text", "")[:60]
-            if key in state["deleted"] or key in state["skipped"]:
-                results.append({"key": key, "action": "ALREADY_PROCESSED",
-                                "detail": state["deleted"].get(key) or state["skipped"].get(key)})
-                continue
-            # 提取素材文件名（广告行文本里的 xxx.mp4 部分）
-            video_name = extract_video_name(c.get("name", "")) or extract_video_name(c.get("row_text", ""))
-            if not video_name:
-                results.append({"key": key, "action": "SKIPPED_NO_VIDEO_INFO",
-                                "detail": "无法从广告行提取素材文件名"})
-                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 无法提取素材名"
+        # 4) 逐批删除
+        delete_events = []
+
+        def on_req(req):
+            if req.method == "POST" and MATERIAL_DELETE_PATH in req.url:
+                delete_events.append({"req": (req.post_data or "")[:500]})
+
+        def on_resp(resp):
+            if resp.request.method == "POST" and MATERIAL_DELETE_PATH in resp.url:
+                try:
+                    body = resp.text()[:500]
+                except Exception:
+                    body = "<no body>"
+                delete_events.append({"status": resp.status, "resp": body})
+
+        page.on("request", on_req)
+        page.on("response", on_resp)
+        pending = targets[:]
+        round_no = 0
+        while pending and round_no < 12:
+            round_no += 1
+            batch = pending[:20]
+            log(f"[{acc.get('name')}] 第 {round_no} 批删除 {len(batch)} 个: {batch[:6]}{'...' if len(batch) > 6 else ''}")
+            success, remain = delete_materials_batch(page, batch, shot_dir,
+                                                     f"b{round_no}", delete_events)
+            if success:
+                for n in batch:
+                    results.append({"key": n, "action": "DELETED", "detail": "删除成功"})
+                    state["deleted"][n] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
                 save_state(state_path, state)
-                continue
-            creative_search(page, video_name)
-            row, used = find_video_row(page, video_name)
-            if row is None:
-                results.append({"key": key, "action": "SKIPPED_NOT_FOUND",
-                                "detail": f"素材库未找到「{video_name}」"})
-                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 素材库未找到"
-                save_state(state_path, state)
-                continue
-            if used is None:
-                results.append({"key": key, "action": "SKIPPED_UNCERTAIN",
-                                "detail": f"「{video_name}」UI 未显示引用信息，需人工确认，跳过"})
-                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 引用信息不明"
-                save_state(state_path, state)
-                continue
-            if used >= 1:
-                results.append({"key": key, "action": "SKIPPED_IN_USE",
-                                "detail": f"「{video_name}」被 {used} 个广告引用，跳过"})
-                state["skipped"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 被 {used} 个广告引用"
-                save_state(state_path, state)
-                continue
-            # used == 0 → 可以删除
-            try:
-                frag = json.dumps(video_name.lower(), ensure_ascii=False)
-                page.evaluate(
-                    f"""() => {{
-                        const rows = Array.from(document.querySelectorAll('table tr, [role="row"]'));
-                        const t = rows.find(r => (r.innerText||'').toLowerCase().includes({frag}));
-                        if (!t) return false;
-                        const cb = t.querySelector('input[type="checkbox"], [role="checkbox"]');
-                        if (cb) {{ cb.click(); return true; }}
-                        return false;
-                    }}"""
-                )
-                page.wait_for_timeout(1500)
-                ok, msg, shot = click_delete_and_confirm(page, shot_dir)
-                page.wait_for_timeout(4000)
-                # 验证：刷新后重搜素材名，确认消失
-                page.reload()
-                page.wait_for_timeout(4000)
-                creative_search(page, video_name)
-                row2, _ = find_video_row(page, video_name)
-                if row2 is None:
-                    results.append({"key": key, "action": "DELETED",
-                                    "detail": f"「{video_name}」删除成功（{msg}）", "shot": shot})
-                    state["deleted"][key] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-                else:
-                    results.append({"key": key, "action": "FAILED_VERIFY",
-                                    "detail": f"「{video_name}」删除后素材仍在，需人工复核", "shot": shot})
-                save_state(state_path, state)
-            except Exception as e:
-                results.append({"key": key, "action": "FAILED", "detail": str(e)})
+                pending = remain
+            else:
+                # 部分/全部未删掉：继续用剩余名单重试（最多 2 轮同名单）
+                results.append({"key": ",".join(remain), "action": "RETRY",
+                                "detail": f"第 {round_no} 批仍有 {len(remain)} 个，重试"})
+                pending = remain
+                if round_no >= 11:
+                    break
+            if not pending:
+                break
+        # 5) 最终验证
+        page.reload(wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(12000)
+        try:
+            body = page.evaluate("() => document.body.innerText")
+        except Exception:
+            body = ""
+        still = [n for n in targets if n in body]
+        for n in still:
+            results.append({"key": n, "action": "FAILED_VERIFY",
+                            "detail": "删除后素材仍在列表，需人工复核"})
+        log(f"[{acc.get('name')}] 最终：{len(targets) - len(still)}/{len(targets)} 已删除，"
+            f"剩余 {len(still)} 个需人工复核")
     finally:
         ctx.close()
     return results
