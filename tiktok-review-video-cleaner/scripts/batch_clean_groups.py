@@ -2,9 +2,14 @@
 """批量清理账号1 下 8 个广告组的违规视频素材（headless 后台运行，不弹浏览器窗口）。
 
 - 复用核心脚本 clean_one_account 的跑通流程（拒审名单 → 素材库收集 → related=0 删除 → API 验证）
+- v9 登录态副本隔离（2026-12-02 实测修复）：v8 首测发现多线程并行时
+  共享同一个 profile 目录 → 多个 Chromium 实例抢同一 Cookies 文件/SingletonLock，
+  导致 6 个账号中 3 个登录失效、1 个页面被 detach。v9 改为：
+  启动前为每个账号从主 profile 复制一份「登录态副本」（只复制登录关键文件，
+  跳过 400M 缓存），每个线程用各自副本启动 → 文件零共享、无锁冲突；
+  主 profile 原件不被任何并行线程使用，永不被污染
 - v8 并行（2026-12-02 用户要求）：每个账号 = 一个独立浏览器实例（多开页面），线程池并行跑，
-  6 个账号同时扫描+刷新，总耗时 ≈ 最慢账号的耗时；账号间互不干扰，
-  单个账号登录失效/风控只停它自己，不再拖累其他账号
+  账号间互不干扰，单个账号登录失效/风控只停它自己，不再拖累其他账号
   （Playwright sync API 官方支持多线程：每线程独立 driver 连接 + 独立 Chromium 实例）
 - v7 循环扫删（2026-12-02 用户要求）：每个账号删完一轮后等 ROUND_GAP_S 秒再全量重扫，
   平台冷却期后新冒出的卡审/拒审素材会被下一轮发现并继续删，
@@ -23,6 +28,8 @@
 import argparse
 import csv
 import json
+import re
+import shutil
 import sys
 import threading
 import time
@@ -40,6 +47,55 @@ RATE_LIMIT_COOLDOWN_S = 600  # 触发 chrome-error 风控后的长冷却秒数
 ROUND_GAP_S = 30         # v7：删完一轮后二次全量重扫的冷却秒数（平台冷却期）
 MAX_ROUNDS = 8           # v7：单账号最多扫删轮数（安全阀，防死循环）
 STAGGER_S = 10           # v8：并行错峰启动间隔秒数（防瞬间并发风控）
+
+# v9：复制 profile 副本时跳过的缓存目录（只保留登录态关键文件）
+CLONE_SKIP_DIRS = (
+    "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
+    "GrShaderCache", "GraphiteDawnCache", "Media Cache", "BrowserMetrics",
+    "Crashpad", "ShaderCache", "component_crx_cache", "extensions_crx_cache",
+    "segmentation_platform", "optimization_guide_model_store",
+    "OptimizationGuideModelsManifest", "Variations", "Safe Browsing",
+    "Last Browser", "Last Version", "shared_proto_db",
+)
+
+
+def clone_login_profile(src_profile, dst_profile):
+    """从主 profile 复制一份登录态副本（跳过缓存目录，速度 <3s/份）。
+
+    只复制 Chromium 登录态关键文件：Cookies / Local Storage / IndexedDB /
+    Service Worker / Login Data / Network / Session Storage / Preferences /
+    Local State。返回 (ok, err)。
+    """
+    src = Path(src_profile)
+    dst = Path(dst_profile)
+    try:
+        if dst.exists():
+            shutil.rmtree(dst, ignore_errors=True)
+        dst.mkdir(parents=True, exist_ok=True)
+        # 顶层：Local State（含加密 key）等小文件
+        for p in src.iterdir():
+            if p.name == "Default":
+                continue
+            if p.is_file():
+                shutil.copy2(p, dst / p.name)
+        # Default 目录：复制除缓存外的所有内容
+        src_default = src / "Default"
+        dst_default = dst / "Default"
+        dst_default.mkdir(parents=True, exist_ok=True)
+        if src_default.exists():
+            for p in src_default.iterdir():
+                if p.name in CLONE_SKIP_DIRS:
+                    continue
+                if p.is_dir():
+                    shutil.copytree(p, dst_default / p.name)
+                else:
+                    shutil.copy2(p, dst_default / p.name)
+        # 校验关键登录文件已复制（新版 Chromium Cookies 在 Default/Network/ 下）
+        if not (dst_default / "Cookies").exists() and not (dst_default / "Network" / "Cookies").exists():
+            return False, "副本缺少 Cookies 文件"
+        return True, ""
+    except Exception as e:
+        return False, str(e)
 GROUPS_DEFAULT = [
     "账号1-广告组1", "账号1-广告组2", "账号1-广告组3", "账号1-广告组4",
     "账号1-广告组5", "账号1-广告组6", "账号1-广告组7", "账号1-广告组8",
@@ -236,6 +292,31 @@ def main():
          f"循环扫删（每轮删除后等 {args.round_gap}s 重扫，最多 {args.max_rounds} 轮）")
     plog("目标: " + ", ".join(f"{a.get('name')}({a.get('advertiser_id')})" for a in targets))
 
+    # v9：为每个账号复制独立登录态副本（解决共享 profile 并发抢 Cookies 导致登录失效的问题）
+    run_dir = Path(core.DEFAULT_PROFILES_DIR) / f"_parallel_{datetime.now():%Y%m%d_%H%M%S}"
+    cloned = {}   # name -> 副本路径（任务结束后清理）
+    prepared = [] # 副本创建成功的账号
+    for i, acc in enumerate(targets):
+        src_profile = acc.get("profile") or ""
+        if not src_profile or not Path(src_profile).exists():
+            plog(f"[warn] 「{acc.get('name')}」profile 目录不存在（{src_profile}），跳过")
+            continue
+        clone_dir = run_dir / f"{i:02d}_{re.sub(r'[^\w\u4e00-\u9fff-]+', '_', acc.get('name') or str(i))}"
+        ok, err = clone_login_profile(src_profile, clone_dir)
+        if not ok:
+            plog(f"[warn] 「{acc.get('name')}」登录态副本创建失败（{err}），跳过该账号")
+            continue
+        cloned[acc.get("name")] = clone_dir
+        acc2 = dict(acc)          # 浅拷贝：不污染 accounts.json 原件
+        acc2["profile"] = str(clone_dir)
+        prepared.append(acc2)
+        plog(f"[clone] 「{acc2.get('name')}」登录态副本已就绪（隔离并行实例，主 profile 不被占用）")
+
+    if not prepared:
+        plog("[error] 没有账号能创建登录态副本")
+        sys.exit(2)
+    targets = prepared
+
     # v8：线程池并行，每个账号一个独立浏览器实例（多开页面同时扫描+刷新）
     results_by_name = {}
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ttclean") as pool:
@@ -311,6 +392,13 @@ def main():
     plog(f"报告已写入: {base}.json/.csv")
     plog(f"汇总已写入: {sbase}.json/.txt")
     plog(f"全部完成：{len(per_group)} 个广告组，累计删除 {total_deleted} 个违规素材")
+
+    # v9：清理登录态副本目录（磁盘回收；主 profile 原件从未被并行实例使用）
+    try:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        plog(f"[cleanup] 登录态副本目录已清理: {run_dir}")
+    except Exception as e:
+        plog(f"[warn] 登录态副本清理失败（可手动删除）: {e}")
 
 
 if __name__ == "__main__":

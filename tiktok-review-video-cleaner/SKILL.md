@@ -188,6 +188,7 @@ python "<skill目录>/scripts/batch_clean_groups.py" --groups "账号1,账号1-�
 ```
 
 - headless 后台运行不弹窗口；浏览器启动带 `--headless=new` + 反自动化检测加固（隐藏 `navigator.webdriver`、伪装 UA），否则页面 fetch 会 403
+- **v9 登录态副本隔离（2026-12-02 实测修复，必读）**：v8 首测发现**多线程并行共享同一个 profile 目录会大面积登录失效**（6 个账号中 3 个登录失效、1 个页面 `net::ERR_ABORTED; frame was detached`）——多个 Chromium 实例同时抢同一个 user-data-dir 的 SingletonLock 与 Cookies SQLite 文件，登录态被互相踢坏。v9 修复：**启动前为每个账号从主 profile 复制一份独立登录态副本**（`clone_login_profile`：只复制 Cookies/Network、Local Storage、IndexedDB、Service Worker、Login Data 等登录关键文件，跳过 400M 缓存目录，单份约 10MB / 0.5s），每个线程用各自副本启动，文件零共享；主 profile 原件不被任何并行线程使用（永不被污染），任务结束后副本目录自动清理。⚠️ 注意新版 Chromium 的 Cookies 在 `Default/Network/Cookies`，校验要两个位置都查
 - **v8 并行（用户 2026-12-02 要求）**：**每个账号 = 一个独立浏览器实例（多开页面）**，线程池并行同时扫描+刷新，总耗时 ≈ 最慢账号的耗时，而非各账号串行相加。Playwright sync API 官方支持多线程（每线程独立 driver 连接 + 独立 Chromium 实例，账号间互不干扰）。要点：
   - `--workers N` 并行线程数，`0`（默认）= 与账号数相同（全并行）；机器资源紧张或触发风控时可调小（如 3）
   - `--stagger 10`（默认）错峰启动：各线程间隔 10 秒先后启动，避免多页面同一瞬间并发打 API 触发 TikTok 风控
