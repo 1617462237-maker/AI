@@ -62,13 +62,33 @@ python "<skill目录>/scripts/tiktok_cleaner.py" clean --confirm
 ```
 
 - 先做与 scan 相同的判定 → 生成清单 → 逐批调用删除接口
-- 「视频被广告引用」等平台报错 → 跳过并在报告 `skipped_reason` 注明引用它的广告
+- 「视频被广告引用」等平台报错 → 跳过并在报告 `skipped_reason` 注明引用它的广告；若平台整批拒绝且无逐条明细，自动逐条重试以精确定位（避免同批无辜视频被连累）
 - 执行后输出 `clean_YYYYMMDD_HHMMSS.csv/json`，state 文件记录已删除视频，重复运行不会二次处理
 - `doctor` 子命令可校验 token 有效性并预览当前拒审/审核中广告数量
+- 演练模式：`clean --confirm --dry-run` 走完完整流程（判定→引用检查→批处理→去重）但**不发任何删除请求**，输出 `clean_dryrun_*.csv`（action=WOULD_DELETE）供人工核对
 
 ### 4. 常用参数
 
 `--stuck-hours 12`（卡审阈值）、`--config <路径>`、`--report-dir <路径>`、`--limit 50`（最多处理 50 条广告，适合试运行）、`--include-frozen`（把封禁广告也算卡审，默认关闭）。
+
+### 5. 无 Token 时的本地演练（mock）
+
+没有真实 Access Token 时，可用内置 mock 服务器验证全流程（模拟数据含拒审/审核超时/审核中/正常/暂停/被引用共 7 条广告）：
+
+```bash
+# 终端 1：启动模拟 API（记录所有删除请求到审计日志）
+python "<skill目录>/scripts/mock_tiktok_api.py" --port 18765 \
+  --log-file ~/.workbuddy/tiktok-cleaner/mock-log/delete_log.json
+
+# 终端 2：三步验证（--base-url 指向 mock；advertiser_id 保持与 mock 内一致）
+python "<skill目录>/scripts/tiktok_cleaner.py" doctor --base-url http://127.0.0.1:18765 --advertiser-id 7711274679440490497 --token mock-token
+python "<skill目录>/scripts/tiktok_cleaner.py" scan   --base-url http://127.0.0.1:18765 --advertiser-id 7711274679440490497 --token mock-token
+python "<skill目录>/scripts/tiktok_cleaner.py" clean --confirm --base-url http://127.0.0.1:18765 --advertiser-id 7711274679440490497 --token mock-token
+```
+
+- 参数在子命令**之后**书写；`--base-url` 也可用环境变量 `TIKTOK_BASE_URL` 或 config `base_url` 提供
+- 演练结束后查看 `delete_log.json` 审计：所有删除请求只应包含违规候选视频，非违规素材（审核中未超时/正常/暂停）不得出现
+- 真实生产环境**不要**设置 base_url（默认走官方 business-api.tiktok.com）
 
 ## 浏览器路径（无 Token 时）
 

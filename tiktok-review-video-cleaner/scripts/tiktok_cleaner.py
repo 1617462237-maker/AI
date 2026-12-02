@@ -33,6 +33,7 @@ except Exception:
 DEFAULT_CONFIG_DIR = Path.home() / ".workbuddy" / "tiktok-cleaner"
 DEFAULT_CONFIG = DEFAULT_CONFIG_DIR / "config.json"
 BASE_URL = "https://business-api.tiktok.com/open_api/v1.3"
+MOCK_SUGGESTED_URL = "http://127.0.0.1:18765"  # 本地模拟服务器（测试/演练用）
 
 # 判定为「视频被广告引用」的错误特征（平台返回的 code / message）
 IN_USE_CODES = {"60600", "60604", "60605", "60013", "60014"}
@@ -80,12 +81,24 @@ def get_advertiser_id(cfg, cli_id):
 
 # ---------------------------------------------------------------- HTTP 封装
 
-def api_request(method, path, params=None, body=None, token=None, timeout=60, retries=3):
+def get_base_url(cfg, cli_base_url):
+    """base URL 优先级：--base-url > TIKTOK_BASE_URL > config.base_url > 官方默认。"""
+    if cli_base_url:
+        return cli_base_url.rstrip("/")
+    env = os.environ.get("TIKTOK_BASE_URL")
+    if env:
+        return env.rstrip("/")
+    if cfg.get("base_url"):
+        return str(cfg["base_url"]).rstrip("/")
+    return BASE_URL
+
+
+def api_request(method, path, params=None, body=None, token=None, timeout=60, retries=3, base_url=None):
     """调用 TikTok Marketing API。code==0 视为成功。"""
     params = dict(params or {})
     if token:
         params["access_token"] = token
-    url = BASE_URL + path
+    url = (base_url or BASE_URL) + path
     if params:
         url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -103,8 +116,10 @@ def api_request(method, path, params=None, body=None, token=None, timeout=60, re
                 return payload
             code = payload.get("code")
             msg = payload.get("message", "")
-            # 限流 / 服务端错误 → 退避重试
-            if code in (40100, 40101, 40200) or str(code).startswith("5") or code >= 50000:
+            # 仅对限流 / 服务端错误退避重试；业务错误（如 60600 被引用）不重试
+            retryable = code in (40100, 40101, 40200) or (
+                50000 <= int(code or -1) < 60000)
+            if retryable:
                 last_err = f"code={code} message={msg}"
                 if attempt < retries:
                     time.sleep(min(2 ** attempt, 30))
@@ -274,6 +289,20 @@ def classify_delete_error(resp):
     return False, "FAILED", f"code={code} {msg}"
 
 
+def delete_one(advertiser_id, token, vid):
+    """删除单个视频。返回 (deleted:bool, action, reason)。"""
+    resp = api_request("DELETE", "/file/video/ad/delete/",
+                       body={"advertiser_id": advertiser_id, "video_ids": [vid]},
+                       token=token)
+    if resp.get("http_error") and resp.get("code") in (405, 400, -1):
+        resp = api_request("POST", "/file/video/ad/delete/",
+                           body={"advertiser_id": advertiser_id, "video_ids": [vid]},
+                           token=token)
+    if resp.get("code", 0) == 0:
+        return True, "DELETED", ""
+    return classify_delete_error(resp)
+
+
 def delete_videos(advertiser_id, token, video_ids, batch_size=50, sleep_seconds=3.0):
     """分批删除。返回 {video_id: (deleted:bool, action, reason)}。"""
     results = {}
@@ -298,12 +327,22 @@ def delete_videos(advertiser_id, token, video_ids, batch_size=50, sleep_seconds=
             if isinstance(data, dict):
                 failed_ids = data.get("video_id") or data.get("failed_video_ids") or data.get("video_ids")
             ok, action, reason = classify_delete_error(resp)
-            for vid in batch:
-                if failed_ids and vid in map(str, failed_ids):
-                    results[vid] = (False, action, reason)
-                elif ok:
-                    results[vid] = (True, "DELETED", "")
-                else:
+            if (not failed_ids) and action == "SKIPPED_IN_USE" and len(batch) > 1:
+                # 平台整批报"被引用"且无逐条明细 → 逐条重试，精确定位可删与不可删
+                log(f"[warn] 批次整批被拒（{reason}），逐条重试以精确定位…")
+                for vid in batch:
+                    d, a, r = delete_one(advertiser_id, token, vid)
+                    results[vid] = (d, a, r)
+                    time.sleep(sleep_seconds)
+            elif failed_ids:
+                failed_set = {str(x) for x in failed_ids}
+                for vid in batch:
+                    if str(vid) in failed_set:
+                        results[vid] = (False, action, reason)
+                    else:
+                        results[vid] = (True, "DELETED", "")
+            else:
+                for vid in batch:
                     results[vid] = (False, action, reason)
         time.sleep(sleep_seconds)
     return results
@@ -486,24 +525,26 @@ def cmd_doctor(cfg, args, token, advertiser_id):
 
 
 def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", help="配置文件路径（默认 ~/.workbuddy/tiktok-cleaner/config.json）")
+    common.add_argument("--token", help="Access Token（优先于配置文件）")
+    common.add_argument("--advertiser-id", help="广告主 ID（覆盖配置）")
+    common.add_argument("--base-url", help="API 基地址覆盖（默认官方 business-api.tiktok.com；测试/演练可指向本地 mock）")
+    common.add_argument("--stuck-hours", type=int, help="审核中超时阈值（小时，默认 24）")
+    common.add_argument("--limit", type=int, help="最多处理 N 条广告（试运行用）")
+    common.add_argument("--include-frozen", action="store_true", help="把 FROZEN（封禁）广告也算卡审")
+    common.add_argument("--report-dir", help="报告输出目录")
+    common.add_argument("--state-dir", help="state 目录")
+    common.add_argument("--confirm", action="store_true", help="确认执行删除（clean 模式）")
+    common.add_argument("--dry-run", action="store_true", help="clean 模式只演练不删除")
+    common.add_argument("--batch-size", type=int, help="每批删除数量（默认 50）")
+    common.add_argument("--sleep-seconds", type=float, help="批间休眠秒数（默认 3）")
+
     parser = argparse.ArgumentParser(description="TikTok 卡审视频自动清理（API 路径）")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("scan", "clean"):
-        sub.add_parser(name, help={"scan": "扫描卡审视频，只出报告", "clean": "删除卡审视频（需 --confirm）"}[name])
-    sub.add_parser("doctor", help="校验 Token 并预览卡审广告数量")
-
-    parser.add_argument("--config", help="配置文件路径（默认 ~/.workbuddy/tiktok-cleaner/config.json）")
-    parser.add_argument("--token", help="Access Token（优先于配置文件）")
-    parser.add_argument("--advertiser-id", help="广告主 ID（覆盖配置）")
-    parser.add_argument("--stuck-hours", type=int, help="审核中超时阈值（小时，默认 24）")
-    parser.add_argument("--limit", type=int, help="最多处理 N 条广告（试运行用）")
-    parser.add_argument("--include-frozen", action="store_true", help="把 FROZEN（封禁）广告也算卡审")
-    parser.add_argument("--report-dir", help="报告输出目录")
-    parser.add_argument("--state-dir", help="state 目录")
-    parser.add_argument("--confirm", action="store_true", help="确认执行删除（clean 模式）")
-    parser.add_argument("--dry-run", action="store_true", help="clean 模式只演练不删除")
-    parser.add_argument("--batch-size", type=int, help="每批删除数量（默认 50）")
-    parser.add_argument("--sleep-seconds", type=float, help="批间休眠秒数（默认 3）")
+    sub.add_parser("scan", parents=[common], help="扫描卡审视频，只出报告")
+    sub.add_parser("clean", parents=[common], help="删除卡审视频（需 --confirm）")
+    sub.add_parser("doctor", parents=[common], help="校验 Token 并预览卡审广告数量")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -512,6 +553,12 @@ def main():
     if not advertiser_id:
         log("[error] 缺少 advertiser_id（配置文件或 --advertiser-id）")
         sys.exit(2)
+
+    # base URL 覆盖（--base-url > TIKTOK_BASE_URL > config.base_url > 官方默认）
+    base_url = get_base_url(cfg, args.base_url)
+    if base_url != BASE_URL:
+        log(f"[info] API 基地址：{base_url}（非官方生产环境）")
+    globals()["BASE_URL"] = base_url
 
     if args.cmd == "scan":
         cmd_scan(cfg, args, token, advertiser_id)
