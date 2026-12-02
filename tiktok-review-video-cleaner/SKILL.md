@@ -168,8 +168,8 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2
 
 **真实环境已验证跑通的流程（2026-11 账号1 GL_10813 实测，39 个素材全部删除成功）：**
 
-1. **拉取拒审素材名单**：在广告列表页内用页面 `fetch`（带 `credentials:'include'`）调 `GET/POST /api/v4/i18n/statistics/op/ad/list/`，收集拒审广告（`status==41` 或 `aggregative_audit_result==3`）的 `creative_video_name` 字段（逗号分隔的素材名，如 `L300-01.mp4_01001049`），小写去重
-2. **素材库翻页收集**：进 `/i18n/creative-library/own/video?aadvid={aid}`，监听 `POST /api/v4/i18n/statistics/op/material/asset/list/` 响应（`data.table[]` 含 `material_name` / `video_material_id` / `related_creative_nums`），点击 `.pager` 分页按钮逐页收集（页面内 fetch 改 body 会被签名拦截，**必须走真实分页按钮**）
+1. **拉取拒审素材名单（被动监听）**：TikTok 页面 JS 会为列表请求自动附加 `msToken`/`X-Bogus`/`X-Gnarly` 签名并带 csrf body，**自研 fetch 会被拒**（无签名 404「page not found」、缺 csrf 400）。正确做法：挂 `page.on("response")` 监听后 `reload` 页面，从页面自身发出的 `POST /api/v4/i18n/statistics/op/ad/list/`（排除 `/first/`）响应里解析拒审广告（`status==41` 或 `aggregative_audit_result==3`）的 `creative_video_name`（逗号分隔素材名）与 `ad_name`；翻页靠点击 `.pager` 页码按钮（页面 JS 自带签名）
+2. **素材库翻页收集（被动监听 + reload）**：同样监听 `POST /api/v4/i18n/statistics/op/material/asset/list/` 响应（`data.table[]` 含 `material_name` / `video_material_id` / `related_creative_nums`）；**必须先挂监听再 `reload`**，否则第一页响应（页面加载时自动发出）会丢失；翻页点击 `.pager` 页码按钮
 3. **引用筛选**：目标素材按素材名匹配收集结果取 `video_material_id`；`related_creative_nums > 0`（被其他创意引用）→ `SKIPPED_IN_USE` 跳过；素材库找不到 → `SKIPPED_NOT_FOUND`
 4. **批量勾选**：素材名在表格中懒加载（`innerText` 只显示视频 ID），用 Playwright `page.get_by_text(素材名)` 取 y 坐标 → 点击 y 最接近的行首 checkbox（阈值 60px 告警）
 5. **删除确认**：点工具栏「删除」（shadow DOM 内 button）→ **弹窗截图留证** → 点确认按钮。⚠️ 页面残留多个历史弹窗 DOM，必须用 `page.locator(".modal__footer KS-BUTTON-922:visible", has_text="确定")` 穿透 shadow DOM 且 `:visible` 过滤，**绝不能用 `document.querySelectorAll` 遍历点按钮**（会误点隐藏按钮导致删除未触发）
@@ -178,7 +178,17 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" clean --account 账号2
 - 审核中的广告**默认不动**（`clean` 只处理明确拒审）
 - 所有截图存 `~/.workbuddy/tiktok-cleaner/screenshots/`，删除报告存 `~/.workbuddy/tiktok-cleaner/reports/`
 
-### 6. 本地演练（mock UI，无风险验证全链路）
+### 6. 批量清理多广告组（后台 headless）
+
+```bash
+python "<skill目录>/scripts/batch_clean_groups.py" --groups "账号1-广告组1,...,账号1-广告组8"
+```
+
+- headless 后台运行不弹窗口；浏览器启动带 `--headless=new` + 反自动化检测加固（隐藏 `navigator.webdriver`、伪装 UA），否则页面 fetch 会 403
+- 每组之间默认冷却 90 秒防限流；单组遇 `chrome-error` 风控自动长冷却 600 秒后重试一次；登录态失效则停止后续组
+- 输出：`reports/browser_clean_<ts>.json/csv`（结果行含 `ad_names` 拒审广告名称，dashboard 页面自动同步展示）+ `reports/batch_summary_<ts>.json/txt`（每组 aadvid、删除/跳过统计）+ `reports/batch_progress.log`（实时进度）
+
+### 7. 本地演练（mock UI，无风险验证全链路）
 
 ```bash
 # 终端 1：启动模拟后台（含拒审/审核中/正常/暂停广告 + 可删/被引用素材，带持久化）
@@ -191,7 +201,7 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" scan --base-url http://
 - 演练结束后可用 mock 验证「只删违规、被引用自动跳过、非违规零触碰」
 - 真实环境**不要**设置 --base-url（默认走 ads.tiktok.com）
 
-### 7. 浏览器路径安全红线
+### 8. 浏览器路径安全红线
 
 - 只在素材库删视频；禁止触碰广告/广告组/广告系列的任何开关或删除按钮
 - 删除前必须截图确认弹窗；确认按钮用 Playwright locator 穿透 shadow DOM 并加 `:visible` 过滤（`.modal__footer KS-BUTTON-922:visible` + `has_text="确定"`），定位失败或不可见就停止

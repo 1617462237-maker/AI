@@ -334,7 +334,7 @@ function renderReport(){
   const isBrowser = rep.file.indexOf("browser_")===0;
   const rows = rep.rows.map(r=>{
     if(isClean) return `<tr>
-      <td>${esc(r.account||"")}</td><td>${esc(r.key||"")}</td><td>${actionTag(r.action)}</td><td>${esc(r.detail||"")}</td></tr>`;
+      <td>${esc(r.account||"")}</td><td>${esc(r.key||"")}</td><td>${actionTag(r.action)}</td><td>${esc(r.ad_names||"")}</td><td>${esc(r.detail||"")}</td></tr>`;
     if(isBrowser) return `<tr>
       <td>${esc(r.account||"")}</td><td>${esc(videoName(r))}</td><td>${reasonTag(r.status)}</td>
       <td class="muted">${esc(r.reason||"")}</td></tr>`;
@@ -344,7 +344,7 @@ function renderReport(){
       <td class="muted">${esc((r.skipped_reason||r.referencing_ad_names||"")||"")}</td></tr>`;
   }).join("");
   const head = isClean
-    ? `<tr><th>账号</th><th>素材</th><th>结果</th><th>说明</th></tr>`
+    ? `<tr><th>账号</th><th>素材</th><th>结果</th><th>拒审广告</th><th>说明</th></tr>`
     : (isBrowser
       ? `<tr><th>账号</th><th>视频素材</th><th>状态</th><th>说明</th></tr>`
       : `<tr><th>视频素材</th><th>卡审原因</th><th>状态</th><th>备注</th></tr>`);

@@ -140,15 +140,31 @@ def save_state(p, st):
 
 # ---------------------------------------------------------------- 浏览器会话
 def launch_context(pw, profile_dir, headless):
-    """启动该账号的持久化浏览器上下文（复用登录态）。"""
+    """启动该账号的持久化浏览器上下文（复用登录态）。
+
+    headless 时使用新版 headless 模式 + 反自动化检测加固（TikTok 会拦截
+    带 webdriver 标志的 fetch 请求，返回 403）。
+    """
     profile_dir = Path(profile_dir)
     profile_dir.mkdir(parents=True, exist_ok=True)
+    args = ["--disable-blink-features=AutomationControlled"]
+    if headless:
+        args.append("--headless=new")
     ctx = pw.chromium.launch_persistent_context(
         str(profile_dir),
         headless=headless,
         viewport={"width": 1680, "height": 1000},
         locale="en-US",
-        args=["--disable-blink-features=AutomationControlled"],
+        user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/138.0.0.0 Safari/537.36"),
+        args=args,
+    )
+    ctx.add_init_script(
+        "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+        "window.chrome=window.chrome||{runtime:{}};"
+        "Object.defineProperty(navigator,'languages',{get:()=>['en-US','en']});"
+        "Object.defineProperty(navigator,'plugins',{get:()=>[1,2,3,4,5]});"
     )
     return ctx
 
@@ -489,88 +505,120 @@ def cmd_scan(args):
 #                 响应 code=0 且 data.fail=[] 才算成功
 #   验证:         reload 后目标素材名从列表文本中消失
 
+AD_LIST_PATH = "/api/v4/i18n/statistics/op/ad/list/"
 MATERIAL_LIST_PATH = "/api/v4/i18n/statistics/op/material/asset/list/"
 MATERIAL_DELETE_PATH = "/api/v3/i18n/material/video/delete/"
 
 
 def fetch_rejected_ad_video_names(page, aid):
-    """在广告后台页面内 fetch ad/list，返回拒审广告引用的素材名集合（小写去重）。
+    """被动监听页面自身发出的广告列表请求，解析拒审广告引用的素材名集合。
 
+    TikTok 页面 JS 会为列表请求自动附加 msToken/X-Bogus/X-Gnarly 签名并带
+    csrf body，自研 fetch 无法伪造（无签名 404、缺 csrf 400），因此只监听
+    页面自身响应；reload 触发首屏请求，翻页靠点击 .pager 页码按钮。
     拒审判定：status==41 或 aggregative_audit_result==3。
-    素材名来自 creative_video_name（逗号分隔）。
-    返回 {素材名小写: [ad_id, ...]}。
+    返回 (names, ad_name_map)：
+      names       {素材名小写: [ad_id, ...]}
+      ad_name_map {ad_id: 广告名称}（仅拒审广告，字段优先 ad_name/name/ad_title，兜底 ad_id）
     """
     names = {}
-    res = page.evaluate(
-        """async (aid) => {
-            const url = '/api/v4/i18n/statistics/op/ad/list/?aadvid=' + aid
-                + '&req_src=bidding&page=1&page_size=100';
-            try {
-                const r = await fetch(url, {credentials: 'include'});
-                const t = await r.text();
-                return {status: r.status, text: t.slice(0, 500000)};
-            } catch (e) {
-                return {status: -1, text: String(e)};
-            }
-        }""",
-        aid,
-    )
-    if res.get("status") != 200:
-        log(f"[warn] ad/list 拉取失败 status={res.get('status')}，无法获取拒审广告素材名单")
-        return names
-    try:
-        d = json.loads(res["text"])
-    except Exception:
-        log("[warn] ad/list 响应非 JSON，无法获取拒审广告素材名单")
-        return names
-    for row in d.get("data", {}).get("table", []):
-        status = row.get("status")
-        audit = row.get("aggregative_audit_result")
-        if status != 41 and audit != 3:
-            continue
-        ad_id = str(row.get("ad_id") or "")
-        cvs = str(row.get("creative_video_name") or "")
-        for part in cvs.split(","):
-            part = part.strip().lower()
-            if not part:
+    ad_name_map = {}
+    pages_seen = set()
+
+    def on_resp(resp):
+        if resp.status != 200 or AD_LIST_PATH not in resp.url:
+            return
+        if "/ad/list/first/" in resp.url:
+            return
+        try:
+            j = resp.json()
+        except Exception:
+            return
+        p = j.get("data", {}).get("pagination", {}) or {}
+        pages_seen.add(p.get("page") or 1)
+        for row in j.get("data", {}).get("table", []):
+            status = row.get("status")
+            audit = row.get("aggregative_audit_result")
+            if status != 41 and audit != 3:
                 continue
-            names.setdefault(part, []).append(ad_id)
-    return names
+            ad_id = str(row.get("ad_id") or "")
+            if ad_id:
+                ad_name_map[ad_id] = str(row.get("ad_name") or row.get("name")
+                                         or row.get("ad_title") or ad_id)
+            cvs = str(row.get("creative_video_name") or "")
+            for part in cvs.split(","):
+                part = part.strip().lower()
+                if not part:
+                    continue
+                names.setdefault(part, []).append(ad_id)
+
+    page.on("response", on_resp)
+    try:
+        page.reload(wait_until="domcontentloaded", timeout=90000)
+        deadline = time.time() + 45
+        while time.time() < deadline and not pages_seen:
+            page.wait_for_timeout(1000)
+        page.wait_for_timeout(6000)
+        # 翻页收集（广告列表分页器与素材库同款 .pager）
+        for page_num in range(2, 12):
+            clicked = False
+            btns = page.locator("div.pager ks-button-922")
+            n = btns.count()
+            for i in range(n):
+                t = (btns.nth(i).inner_text() or "").strip()
+                if t == str(page_num):
+                    btns.nth(i).click()
+                    clicked = True
+                    break
+            if not clicked:
+                break
+            deadline2 = time.time() + 20
+            while time.time() < deadline2 and page_num not in pages_seen:
+                page.wait_for_timeout(1000)
+    finally:
+        page.remove_listener("response", on_resp)
+    return names, ad_name_map
 
 
 def collect_material_pages(page, max_pages=20, collect_all=True):
     """翻页收集素材列表。collect_all=True 时逐页点击 .pager 页码按钮收集全部素材。
 
+    页面 JS 会为列表请求自动附加签名（自研 fetch 会 404/400），因此先挂
+    响应监听再 reload，确保第一页响应也被捕获。
     返回 [{"material_name", "video_material_id", "related_creative_nums", "create_time", "page"}]。
     """
     collected = {}
-    last_page = 0
+    pages_seen = set()
 
     def on_resp(resp):
-        nonlocal last_page
-        if MATERIAL_LIST_PATH not in resp.url:
+        if MATERIAL_LIST_PATH not in resp.url or resp.status != 200:
             return
         try:
             j = resp.json()
-            p = j.get("data", {}).get("pagination", {})
-            if p:
-                last_page = p.get("page", 0)
-            for r in j.get("data", {}).get("table", []):
-                name = r.get("material_name") or ""
-                mid = str(r.get("video_material_id") or "")
-                if mid:
-                    collected[mid] = {
-                        "material_name": name,
-                        "video_material_id": mid,
-                        "related_creative_nums": str(r.get("related_creative_nums")),
-                        "create_time": r.get("create_time"),
-                        "page": p.get("page") if p else None,
-                    }
         except Exception:
-            pass
+            return
+        p = j.get("data", {}).get("pagination", {}) or {}
+        pages_seen.add(p.get("page") or 1)
+        for r in j.get("data", {}).get("table", []):
+            name = r.get("material_name") or ""
+            mid = str(r.get("video_material_id") or "")
+            if mid:
+                collected[mid] = {
+                    "material_name": name,
+                    "video_material_id": mid,
+                    "related_creative_nums": str(r.get("related_creative_nums")),
+                    "create_time": r.get("create_time"),
+                    "page": p.get("page") if p else None,
+                }
 
     page.on("response", on_resp)
     try:
+        # 挂监听后 reload，捕获页面自动发出的第一页请求
+        page.reload(wait_until="domcontentloaded", timeout=90000)
+        deadline = time.time() + 45
+        while time.time() < deadline and not pages_seen:
+            page.wait_for_timeout(1000)
+        page.wait_for_timeout(6000)
         if collect_all:
             for page_num in range(2, max_pages + 1):
                 clicked = False
@@ -584,9 +632,9 @@ def collect_material_pages(page, max_pages=20, collect_all=True):
                         break
                 if not clicked:
                     break  # 没有该页码了
-                page.wait_for_timeout(6000)
-        else:
-            page.wait_for_timeout(6000)
+                deadline2 = time.time() + 20
+                while time.time() < deadline2 and page_num not in pages_seen:
+                    page.wait_for_timeout(1000)
     finally:
         page.remove_listener("response", on_resp)
     return list(collected.values())
@@ -729,20 +777,37 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
         # 1) 创意页拉取拒审广告素材名单
         page.goto(creative_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
         page.wait_for_timeout(8000)
-        rejected_names = fetch_rejected_ad_video_names(page, aid)
+        cur_url = page.url
+        if "chrome-error" in cur_url:
+            return [{"key": aid, "action": "GROUP_RATE_LIMITED",
+                     "detail": "chrome-error 风控（TikTok 限流），需长冷却后重试"}]
+        if "/i18n/login" in cur_url:
+            return [{"key": aid, "action": "GROUP_LOGIN_EXPIRED",
+                     "detail": "登录态失效（跳转登录页），需重新 init 登录"}]
+        rejected_names, ad_name_map = fetch_rejected_ad_video_names(page, aid)
         log(f"[{acc.get('name')}] 拒审广告引用素材名 {len(rejected_names)} 个: "
             f"{', '.join(list(rejected_names)[:12])}{'...' if len(rejected_names) > 12 else ''}")
         if not rejected_names:
             return [{"key": "no_rejected", "action": "SKIPPED_NO_TARGET",
                      "detail": "未获取到拒审广告素材名单"}]
-        # 2) 素材管理页收集全部素材
+
+        def ad_names_of(material_name):
+            """素材被哪些拒审广告引用 → 广告名称列表（去重保序）。"""
+            ids = rejected_names.get(material_name.lower(), [])
+            seen = []
+            for i in ids:
+                n = ad_name_map.get(i, i)
+                if n not in seen:
+                    seen.append(n)
+            return seen
+        # 2) 素材管理页收集全部素材（collect_material_pages 内部会 reload 捕获签名请求）
         page.goto(f"{base_url}/i18n/creative-library/own/video?aadvid={aid}",
                   wait_until="domcontentloaded", timeout=90000)
-        for _ in range(60):
+        for _ in range(30):
             page.wait_for_timeout(1000)
             if "creative-library" in page.url and "/i18n/login" not in page.url:
                 break
-        page.wait_for_timeout(10000)
+        page.wait_for_timeout(5000)
         materials = collect_material_pages(page)
         log(f"[{acc.get('name')}] 素材库共收集 {len(materials)} 个素材")
         # 3) 筛选目标
@@ -759,6 +824,7 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
         log(f"[{acc.get('name')}] 待删素材 {len(targets)} 个")
         for n in in_use_skipped:
             results.append({"key": n, "action": "SKIPPED_IN_USE",
+                            "ad_names": ",".join(ad_names_of(n)),
                             "detail": f"「{n}」被其他创意引用，跳过"})
             state["skipped"][n] = f"{datetime.now():%Y-%m-%d %H:%M:%S} 被其他创意引用"
         if not targets:
@@ -792,7 +858,9 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
                                                      f"b{round_no}", delete_events)
             if success:
                 for n in batch:
-                    results.append({"key": n, "action": "DELETED", "detail": "删除成功"})
+                    results.append({"key": n, "action": "DELETED",
+                                    "ad_names": ",".join(ad_names_of(n)),
+                                    "detail": "删除成功"})
                     state["deleted"][n] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
                 save_state(state_path, state)
                 pending = remain
@@ -815,6 +883,7 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True, bas
         still = [n for n in targets if n in body]
         for n in still:
             results.append({"key": n, "action": "FAILED_VERIFY",
+                            "ad_names": ",".join(ad_names_of(n)),
                             "detail": "删除后素材仍在列表，需人工复核"})
         log(f"[{acc.get('name')}] 最终：{len(targets) - len(still)}/{len(targets)} 已删除，"
             f"剩余 {len(still)} 个需人工复核")
@@ -850,9 +919,9 @@ def cmd_clean(args):
     base = str(report_dir / f"browser_clean_{now_str()}")
     save_json(base + ".json", all_results)
     with open(base + ".csv", "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=["account", "key", "action", "detail", "shot"])
+        w = csv.DictWriter(f, fieldnames=["account", "key", "action", "ad_names", "detail", "shot"])
         w.writeheader()
-        w.writerows([{k: r.get(k, "") for k in ("account", "key", "action", "detail", "shot")} for r in all_results])
+        w.writerows([{k: r.get(k, "") for k in ("account", "key", "action", "ad_names", "detail", "shot")} for r in all_results])
     log(f"报告已写入：{base}.csv / {base}.json")
     for r in all_results:
         log(f"  [{r.get('action')}] {r.get('account')} / {r.get('key','')[:50]} - {r.get('detail','')}")
