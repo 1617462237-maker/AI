@@ -62,8 +62,11 @@ def creative_url(base, aid):
     return f"{base}/i18n/manage/creative?aadvid={aid}"
 
 # 状态文本标记（大小写不敏感）
-REJECTED_MARKERS = ["disapproved", "rejected", "未通过", "拒审", "审核未通过", "不通过"]
-AUDIT_MARKERS = ["in review", "auditing", "under review", "审核中"]
+# 注意顺序：classify_row 先查 REJECTED 再查 AUDITING。
+# 「审核问题」是 TikTok 中文界面对拒审/存在审核问题的创意显示的标记（英文对应 Disapproved），
+# 属于违规素材清理目标；「审核中」才是仍在审核。
+REJECTED_MARKERS = ["disapproved", "rejected", "未通过", "拒审", "审核未通过", "不通过", "审核问题"]
+AUDIT_MARKERS = ["in review", "auditing", "under review", "审核中", "正在审核"]
 ACTIVE_MARKERS = ["active", "delivering", "投放中", "正常", "已投放"]
 PAUSED_MARKERS = ["paused", "暂停", "已暂停"]
 DRAFT_MARKERS = ["draft", "草稿"]
@@ -175,18 +178,139 @@ def wait_login_check(page, timeout_ms=120000):
     return False, page.url
 
 
+# TikTok 虚拟表格行提取 JS（DOM 顺序法，已用真实页面验证）
+# TikTok 新版后台用 ks-virtual-table 虚拟滚动组件，单元格按「行优先」顺序排列，
+# 且单元格 getBoundingClientRect().top 因 transform 定位不可靠（多为 0），
+# 因此用「广告 ID」表头定位列偏移 + 数据行名称锚点（GL_ 开头）推导每行单元格数。
+JS_ROWS_CORE = r"""
+() => {
+    const vt = document.querySelector('ks-virtual-table') || document.querySelector('[class*="KsTable"]');
+    if (!vt) {
+        // 兜底：老版 table 结构
+        const rows = Array.from(document.querySelectorAll('table tr, [role="row"]'));
+        const out = [];
+        for (let i = 0; i < rows.length; i++) {
+            const t = (rows[i].innerText || '').replace(/\n/g, ' | ').trim();
+            if (t.length > 3) out.push({index: i, text: t});
+        }
+        return out;
+    }
+    const cells = Array.from(vt.querySelectorAll(':scope > *'))
+        .map(c => (c.innerText || '').replace(/\n/g, ' ').trim());
+    // 「广告 ID」表头列（中英文界面）
+    const hIdx = cells.findIndex(t => /^(广告\s*ID|Ad\s+ID)$/i.test(t));
+    if (hIdx < 0) return [];
+    // 「名称」表头列：与数据行名称锚点（GL_ 开头）对齐，
+    // 用「广告 ID - 名称」的相对偏移精确取「广告 ID」单元格
+    const nameHIdx = cells.findIndex(t => /^(名称|Name)$/i.test(t));
+    const delta = nameHIdx >= 0 ? (hIdx - nameHIdx) : 0;
+    // 数据行名称锚点（表头之后、GL_ 开头）
+    const nameIdxs = [];
+    for (let i = hIdx + 1; i < cells.length; i++) {
+        if (/^GL_/.test(cells[i])) nameIdxs.push(i);
+    }
+    const out = [];
+    const pushRow = (ni, start, end) => {
+        const cell = cells[ni + delta] || '';
+        const adId = /^\d{10,}$/.test(cell) ? cell : '';
+        out.push({index: out.length, text: cells.slice(start, end).join(' | '), adId});
+    };
+    if (nameIdxs.length >= 2) {
+        // 每行单元格数 = 相邻名称锚点索引差
+        const rowLen = nameIdxs[1] - nameIdxs[0];
+        for (const ni of nameIdxs) {
+            const start = ni - ((ni - hIdx) % rowLen);
+            pushRow(ni, start, start + rowLen);
+        }
+    } else if (nameIdxs.length === 1) {
+        // 只有一行数据：扩大窗口覆盖整行（前后各 25 格，信息完整即可）
+        const ni = nameIdxs[0];
+        pushRow(ni, Math.max(0, ni - 25), ni + 25);
+    }
+    return out;
+}
+"""
+
+
 def js_find_rows(page):
-    """JS 兜底：扫描当前页面表格行，返回 [{index, text, status}]。"""
+    """抓取 TikTok 虚拟表格（ks-virtual-table / KsTable）当前可见的数据行。"""
+    return page.evaluate(JS_ROWS_CORE)
+
+
+def js_collect_rows(page, max_scrolls=40, step=700):
+    """滚动收集虚拟表格全部数据行（去重）。
+
+    虚拟表格只渲染可见行，滚动容器逐步下移，每轮抓当前可见行，
+    按行文本前 120 字去重，直到滚不动为止。
+    """
     return page.evaluate(
-        """() => {
-            const rows = Array.from(document.querySelectorAll('table tr, [role="row"]'));
-            const out = [];
-            for (let i = 0; i < rows.length; i++) {
-                const t = (rows[i].innerText || '').replace(/\\n/g, ' | ').trim();
-                if (t.length > 3) out.push({index: i, text: t});
+        r"""
+        async (args) => {
+            const maxScrolls = args.maxScrolls;
+            const step = args.step;
+            const vt = document.querySelector('ks-virtual-table') || document.querySelector('[class*="KsTable"]');
+            if (!vt) return [];
+            // 定位滚动容器：vt 内部含 scroll 的元素，否则向上找 overflow auto/scroll 容器
+            let scroller = vt.querySelector('[class*="scroll"]');
+            if (!scroller) {
+                let el = vt;
+                while (el && el !== document.body) {
+                    const o = getComputedStyle(el).overflowY;
+                    if (o === 'auto' || o === 'scroll') { scroller = el; break; }
+                    el = el.parentElement;
+                }
             }
-            return out;
-        }"""
+            if (!scroller) scroller = vt;
+            const seen = new Set();
+            const rows = [];
+            let lastTop = -1;
+            for (let i = 0; i < maxScrolls; i++) {
+                // 抓当前可见行（DOM 顺序法，与 JS_ROWS_CORE 相同逻辑）
+                const cells = Array.from(vt.querySelectorAll(':scope > *'))
+                    .map(c => (c.innerText || '').replace(/\n/g, ' ').trim());
+                const hIdx = cells.findIndex(t => /^(广告\s*ID|Ad\s+ID)$/i.test(t));
+                if (hIdx >= 0) {
+                    const nameHIdx = cells.findIndex(t => /^(名称|Name)$/i.test(t));
+                    const delta = nameHIdx >= 0 ? (hIdx - nameHIdx) : 0;
+                    const nameIdxs = [];
+                    for (let j = hIdx + 1; j < cells.length; j++) {
+                        if (/^GL_/.test(cells[j])) nameIdxs.push(j);
+                    }
+                    const push = (text, adId) => {
+                        const key = text.slice(0, 120);
+                        if (text.length > 5 && !seen.has(key)) {
+                            seen.add(key);
+                            rows.push({index: rows.length, text, adId: adId || ''});
+                        }
+                    };
+                    const pushRow = (ni, start, end) => {
+                        const cell = cells[ni + delta] || '';
+                        const adId = /^\d{10,}$/.test(cell) ? cell : '';
+                        push(cells.slice(start, end).join(' | '), adId);
+                    };
+                    if (nameIdxs.length >= 2) {
+                        const rowLen = nameIdxs[1] - nameIdxs[0];
+                        for (const ni of nameIdxs) {
+                            const start = ni - ((ni - hIdx) % rowLen);
+                            pushRow(ni, start, start + rowLen);
+                        }
+                    } else if (nameIdxs.length === 1) {
+                        const ni = nameIdxs[0];
+                        pushRow(ni, Math.max(0, ni - 25), ni + 25);
+                    }
+                }
+                // 滚动
+                const before = scroller.scrollTop;
+                scroller.scrollTop += step;
+                await new Promise(r => setTimeout(r, 650));  // 等虚拟表格渲染新行
+                const after = scroller.scrollTop;
+                if (after === before || after === lastTop) break;  // 滚不动了
+                lastTop = before;
+            }
+            return rows;
+        }
+        """,
+        {"maxScrolls": max_scrolls, "step": step},
     )
 
 
@@ -211,14 +335,27 @@ def classify_row(row_text):
     return "UNKNOWN", ""
 
 
-def extract_ad_id(text):
-    """从行文本里尽力解析广告 ID（形如 18 位纯数字，或 URL 里 /ad/xxx）。"""
+def extract_ad_id(text, ad_id_hint=""):
+    """从行文本里尽力解析广告 ID。
+
+    优先级：JS 按列精确取的 adId > URL 里 /ad/xxx > 「广告 ID」字段（中文界面）
+    > 「Ad ID」字段（英文界面）> 行内最后一个 15~20 位纯数字（广告 ID 排在广告组 ID 之后）。
+    """
+    if ad_id_hint and re.fullmatch(r"\d{10,}", ad_id_hint or ""):
+        return ad_id_hint
     m = re.search(r"/ad(?:vertise)?/(\d{10,})", text)
     if m:
         return m.group(1)
-    m = re.search(r"\b(\d{15,20})\b", text)
+    # 中文界面列名「广告 ID」（注意区分大小写，「广告组id」的小写 id 不会误匹配）
+    m = re.search(r"广告\s*ID[^\d]{0,15}(\d{10,})", text)
     if m:
         return m.group(1)
+    m = re.search(r"\bAd\s+ID\b[^\d]{0,15}(\d{10,})", text, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    nums = re.findall(r"\b(\d{15,20})\b", text)
+    if nums:
+        return nums[-1]
     return ""
 
 
@@ -234,7 +371,8 @@ def scan_one_account(pw, acc, headless=True, stuck_hours=24, base_url="https://a
     rows, shots = [], []
     try:
         page = ctx.new_page()
-        page.goto(campaign_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
+        # 直接打开「广告」层（creative）列表页，带 aadvid 定位广告组。
+        page.goto(creative_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
         page.wait_for_timeout(6000)  # SPA 渲染等待
         ok, url = wait_login_check(page, timeout_ms=30000)
         shot_dir = DEFAULT_SHOTS_DIR / acc.get("name", "unknown")
@@ -259,52 +397,44 @@ def scan_one_account(pw, acc, headless=True, stuck_hours=24, base_url="https://a
             return [{"ad_id": "", "name": "GROUP_NOT_FOUND", "status": "UNKNOWN",
                      "reason": f"无法定位广告组（登记 {aid}，实际 {m_url.group(1)}）",
                      "row_text": ""}], shots
-        # 尝试切到 Ads 层（文本兜底）
-        try:
-            page.evaluate(
+        # 兜底：若 TikTok 把 creative 链接重定向回了 campaign 层，
+        # 点击「广告」页签（中英文界面都认，DIV/SPAN 亦可点）。
+        if "/manage/creative" not in page.url:
+            clicked = page.evaluate(
                 """() => {
-                    const els = Array.from(document.querySelectorAll('a,button,div,span'));
-                    const t = els.find(e => /^ads$/i.test((e.innerText||'').trim()) &&
-                                          (e.tagName==='A'||e.tagName==='BUTTON'||e.onclick));
+                    const els = Array.from(document.querySelectorAll('a,button,div,span,li'));
+                    const t = els.find(e => /^(ads|广告)$/i.test((e.innerText||'').trim()) &&
+                                           e.children.length <= 1);
                     if (t) { t.click(); return true; }
                     return false;
                 }"""
             )
-            page.wait_for_timeout(4000)
-        except Exception:
-            pass
-        # 分页扫描（最多翻 20 页，防止死循环）
+            if clicked:
+                page.wait_for_timeout(6000)
+            else:
+                log(f"  [warn] {acc['name']} 未找到「广告」页签，按当前页面扫描")
+        # 滚动收集虚拟表格全部数据行（只认含 10 位以上数字的数据行，
+        # 过滤表头、顶部横幅「N 个存在广告审核问题」、菜单等非数据行）
         seen = set()
-        for _ in range(20):
-            for r in js_find_rows(page):
-                status, marker = classify_row(r["text"])
-                if status in ("REJECTED", "AUDITING"):
-                    key = r["text"][:120]
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    ad_id = extract_ad_id(r["text"])
-                    if status == "AUDITING":
-                        rows.append({"ad_id": ad_id, "name": r["text"][:80], "status": status,
-                                     "reason": f"审核中（超时阈值 {stuck_hours}h，UI 无法读取创建时间，需人工确认）",
-                                     "row_text": r["text"]})
-                    else:
-                        rows.append({"ad_id": ad_id, "name": r["text"][:80], "status": status,
-                                     "reason": f"拒审（命中标记: {marker}）", "row_text": r["text"]})
-            # 下一页（文本兜底）
-            advanced = page.evaluate(
-                """() => {
-                    const els = Array.from(document.querySelectorAll('button,a,span,div'));
-                    const next = els.find(e => /next|下一页/i.test((e.innerText||'').trim()) &&
-                                            !(e.getAttribute('aria-disabled')==='true') &&
-                                            (e.tagName==='BUTTON'||e.tagName==='A'));
-                    if (next) { next.click(); return true; }
-                    return false;
-                }"""
-            )
-            if not advanced:
-                break
-            page.wait_for_timeout(3500)
+        for r in js_collect_rows(page):
+            text = r["text"]
+            if not re.search(r"\d{10,}", text):
+                continue
+            status, marker = classify_row(text)
+            if status not in ("REJECTED", "AUDITING"):
+                continue
+            key = text[:120]
+            if key in seen:
+                continue
+            seen.add(key)
+            ad_id = extract_ad_id(text, r.get("adId", ""))
+            if status == "AUDITING":
+                rows.append({"ad_id": ad_id, "name": text[:80], "status": status,
+                             "reason": f"审核中（超时阈值 {stuck_hours}h，UI 无法读取创建时间，需人工确认）",
+                             "row_text": text})
+            else:
+                rows.append({"ad_id": ad_id, "name": text[:80], "status": status,
+                             "reason": f"拒审（命中标记: {marker}）", "row_text": text})
     finally:
         ctx.close()
     return rows, shots

@@ -128,6 +128,8 @@ python "<skill目录>/scripts/tiktok_browser_cleaner.py" discover --account 账�
 - `--save` 把新发现的广告组自动登记进 accounts.json（共享总账号登录态）
 - 结果为只读操作，不会改动后台任何东西；输出 `discover_YYYYMMDD_HHMMSS.json`
 - 注意：有头模式（`--visible`）比 headless 稳（TikTok 反无头浏览器）；两次真实访问之间建议间隔 ≥1 分钟，避免触发限流
+- **限流经验**：真实环境实测，成功访问一次后紧接着再开浏览器，第二次会报 `chrome-error://chromewebdata/`（TikTok 临时风控）。此时**不要再连续重试**，等 10 分钟以上冷却后再跑；冷却后单独跑一次通常是成功的
+- **兜底方案（推荐给小白用户）**：discover 抓不全时，直接让用户把每个广告组（切换账户后点进去的那个后台）的链接复制发来，从 URL 里提取 `aadvid=` 后面的数字手动登记进 accounts.json（`parent` 指向总账号），效果与 discover 完全一样
 
 ### 2. 账号登记（accounts.json）
 
