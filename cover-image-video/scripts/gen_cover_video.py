@@ -160,15 +160,18 @@ def qc(video, baseline, outdir, want_dur):
         ['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(video)],
         capture_output=True, text=True, timeout=90, check=True)
     probe = json.loads(probe_run.stdout)
-    write_json(outdir / 'ffprobe.json', probe, exclusive=True)
+    write_json(outdir / 'ffprobe.json', probe)
     videos = [v for v in probe.get('streams', []) if v.get('codec_type') == 'video']
     audio = [v for v in probe.get('streams', []) if v.get('codec_type') == 'audio']
     if len(videos) != 1:
         raise ValueError('技术检查失败：必须只有一路视频流')
     stream = videos[0]
     duration = float(probe['format']['duration'])
-    if (stream['width'], stream['height']) != (720, 1280) or not want_dur - 0.5 <= duration <= want_dur + 0.5:
-        raise ValueError('技术检查失败：分辨率或时长不符 720x1280 / %d秒(±0.5)' % want_dur)
+    # wan3.0-video 已知行为：请求 6s 约一半概率返回 5s（用户规格本就是 5-6 秒短视频），
+    # 故时长容差取 [请求-1.0, 请求+0.5]，分辨率仍严格 720x1280。
+    if (stream['width'], stream['height']) != (720, 1280) or not want_dur - 1.0 <= duration <= want_dur + 0.5:
+        raise ValueError('技术检查失败：分辨率或时长不符 720x1280 / 时长应在[%.1f, %.1f]秒(实际%.2f)' % (
+            want_dur - 1.0, want_dur + 0.5, duration))
     decode = subprocess.run(
         ['ffmpeg', '-hide_banner', '-v', 'error', '-xerror', '-i', str(video),
          '-map', '0:v:0', '-f', 'null', '-'],
@@ -187,7 +190,7 @@ def qc(video, baseline, outdir, want_dur):
     selection = '+'.join('eq(n\\,%d)' % n for n in frames)
     contact = outdir / 'contact_6frames.jpg'
     subprocess.run(
-        ['ffmpeg', '-hide_banner', '-v', 'error', '-n', '-i', str(video),
+        ['ffmpeg', '-hide_banner', '-v', 'error', '-y', '-i', str(video),
          '-vf', 'select=' + selection + ',scale=240:-2,tile=3x2', '-frames:v', '1', '-q:v', '2', str(contact)],
         capture_output=True, text=True, timeout=120, check=True)
     return duration, fps, contact, len(audio), detail

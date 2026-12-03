@@ -139,7 +139,7 @@ def estimate_motion(raw, ref_t, start_patch, dur, tmp):
     samples = []
     t = start_patch
     while t <= dur - 0.05:
-        cur = grab(raw, t, tmp / 'm_%.2f.png' % t)
+        cur = grab(raw, t, tmp / ('m_%.2f.png' % t))
         cur_gray = cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY)
         kp_c, des_c = orb.detectAndCompute(cur_gray, None)
         M = None
@@ -338,7 +338,9 @@ def gate(out, baseline, tmp, dur):
 def residue_check(out, tmp, a128):
     print('[4] 残迹复查')
     text_white = int((a128 * 1).sum())  # 贴字文字量参考
-    for t in (4.0, 4.5, 5.0, 5.5, 5.9):
+    dur = probe_duration(out)
+    for frac in (0.60, 0.70, 0.80, 0.90, 0.96):
+        t = min(dur * frac, max(0.2, dur - 0.15))
         fr = grab(out, t, tmp / 'chk.jpg')
         hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
         n = int(((hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 150)).sum())
