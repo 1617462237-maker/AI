@@ -1,0 +1,188 @@
+{
+ "账号1": {
+  "captured": true,
+  "rejected_ads": 1,
+  "stuck_ads": 0,
+  "ref_names": 1,
+  "materials": 120,
+  "matched": 0,
+  "target": 0,
+  "in_use": 0,
+  "target_samples": [],
+  "in_use_samples": [],
+  "ad_names": {
+   "1883300306808946": "Beso Falso, Herencia Real-GL-2612010012131"
+  }
+ },
+ "账号1-广告组4": {
+  "captured": true,
+  "rejected_ads": 0,
+  "stuck_ads": 13,
+  "ref_names": 463,
+  "materials": 841,
+  "matched": 613,
+  "target": 56,
+  "in_use": 557,
+  "target_samples": [
+   "23d29c3934a61f83b66182a3e2abbbab.mp4",
+   "c8dd9e3b7b4b734202d219f0c8d75104.mp4",
+   "729228ee8b94cd3469841a557c3edfff.mp4",
+   "547872ba6c4e9e64d099cc26e7484de4.mp4",
+   "1b71c8ce409c7670f582c84079037aff.mp4",
+   "994b2b54c56c67d27000070ca6bfec01.mp4",
+   "ec5cc1c847310036ef5a7dfb076b8d76.mp4",
+   "b3085b6cb5ee88963eea69fe36e697f0.mp4",
+   "d9fe959b42bc3d2cfa1ee448a409b86f.mp4",
+   "45ddf129ccbb3671c6c62a9a4e737155.mp4",
+   "9300b066d057ffb2f62e71f0fdc85b87.mp4",
+   "8cba230058922b28a71962fe9909a857.mp4",
+   "577332a6337a4fd6ebda2df3354bf2f8.mp4",
+   "54fe5f9cb344f6805258968735571d3a.mp4",
+   "153af95292591da18d1f64e07bdac766.mp4"
+  ],
+  "in_use_samples": [
+   "Sacrificed to the Feral King Kneel Ex-Alpha献祭给狂暴之王-2026.11.30-暂停键类型-SYY-100.mp4",
+   "Sacrificed to the Feral King Kneel Ex-Alpha献祭给狂暴之王-2026.11.30-暂停键类型-SYY-098.mp4",
+   "Sacrificed to the Feral King Kneel Ex-Alpha献祭给狂暴之王-2026.11.30-暂停键类型-SYY-094.mp4",
+   "Sacrificed to the Feral King Kneel Ex-Alpha献祭给狂暴之王-2026.11.30-暂停键类型-SYY-092.mp4",
+   "Sacrificed to the Feral King Kneel Ex-Alpha献祭给狂暴之王-2026.11.30-暂停键类型-SYY-090.mp4"
+  ],
+  "ad_names": {
+   "1883466664901857": "The 300 Pound Parasite Daughters Transformation-GL-2612022016241",
+   "1883352976400514": "Sacrificed to the Feral King: Kneel Ex-Alpha-GL-26120114092448",
+   "1883352975018082": "I Exposed Her 10-Year Paralysis Lie and Divorced Her Publicly-GL-26120114092247",
+   "1883352956762354": "Sacrificed to the Feral King: Kneel Ex-Alpha-GL-26120114090443",
+   "1883352949516290": "Sacrificed to the Feral King: Kneel Ex-Alpha-GL-26120114085742",
+   "1883352940968962": "My Sister's Smiling Guide Dog-GL-26120114084940",
+   "1883352931934290": "My Sister's Smiling Guide Dog-GL-26120114084039",
+   "1883352923887761": "My Sister's Smiling Guide Dog-GL-26120114083338",
+   "1883352916242450": "My Sister's Smiling Guide Dog-GL-26120114082537",
+   "1883343427211970": "I Exposed Her 10-Year Paralysis Lie and Divorced Her Publicly-GL-26120111373634",
+   "1883343414110273": "Sacrificed to the Feral King: Kneel Ex-Alpha-GL-26120111372332",
+   "1883343406331906": "Sacrificed to the Feral King: Kneel Ex-Alpha-GL-26120111371530",
+   "1883343396140258": "Sacrificed to the Feral King: Kneel Ex-Alpha-GL-26120111370628"
+  }
+ },
+ "账号1-广告组5": {
+  "captured": true,
+  "rejected_ads": 0,
+  "stuck_ads": 16,
+  "ref_names": 334,
+  "materials": 647,
+  "matched": 434,
+  "target": 131,
+  "in_use": 303,
+  "target_samples": [
+   "54fe5f9cb344f6805258968735571d3a.mp4",
+   "23d29c3934a61f83b66182a3e2abbbab.mp4",
+   "b5c54f35ecb4f5ec4324713ff12c4b86.mp4",
+   "b77599b63da7e163ee26f212e14bf93f.mp4",
+   "da9840515054044a25d4b0aab47b01e6.mp4",
+   "153af95292591da18d1f64e07bdac766.mp4",
+   "5c20b819395f5ead9bfce7426f58adc7.mp4",
+   "577332a6337a4fd6ebda2df3354bf2f8.mp4",
+   "8cba230058922b28a71962fe9909a857.mp4",
+   "9300b066d057ffb2f62e71f0fdc85b87.mp4",
+   "d9fe959b42bc3d2cfa1ee448a409b86f.mp4",
+   "45ddf129ccbb3671c6c62a9a4e737155.mp4",
+   "b3085b6cb5ee88963eea69fe36e697f0.mp4",
+   "994b2b54c56c67d27000070ca6bfec01.mp4",
+   "ec5cc1c847310036ef5a7dfb076b8d76.mp4"
+  ],
+  "in_use_samples": [
+   "My Sister's Smiling Guide Dog我姐姐的微笑导盲犬-2026.11.30-暂停键类型-SYY-100.mp4",
+   "My Sister's Smiling Guide Dog我姐姐的微笑导盲犬-2026.11.30-暂停键类型-SYY-098.mp4",
+   "My Sister's Smiling Guide Dog我姐姐的微笑导盲犬-2026.11.30-暂停键类型-SYY-096.mp4",
+   "My Sister's Smiling Guide Dog我姐姐的微笑导盲犬-2026.11.30-暂停键类型-SYY-092.mp4",
+   "My Sister's Smiling Guide Dog我姐姐的微笑导盲犬-2026.11.30-暂停键类型-SYY-094.mp4"
+  ],
+  "ad_names": {
+   "1883466668619057": "The 300 Pound Parasite Daughters Transformation-GL-2612022016311",
+   "1883353040588066": "My Sister's Smiling Guide Dog-GL-26120114102434",
+   "1883353031359490": "My Sister's Smiling Guide Dog-GL-26120114101633",
+   "1883353025558881": "My Sister's Smiling Guide Dog-GL-26120114100932",
+   "1883353016382482": "My Sister's Smiling Guide Dog-GL-26120114100131",
+   "1883353011531905": "The Don's Hidden Pearl-GL-26120114095530",
+   "1883353002180722": "The Don's Hidden Pearl-GL-26120114094829",
+   "1883352988545154": "The Wrath of the Reclusive Titan: Abusers Shall Pay-GL-26120114093427",
+   "1883343492578370": "My Sister's Smiling Guide Dog-GL-26120111383824",
+   "1883343481916722": "My Sister's Smiling Guide Dog-GL-26120111383023",
+   "1883343477067122": "My Sister's Smiling Guide Dog-GL-26120111382322",
+   "1883343470053393": "My Sister's Smiling Guide Dog-GL-26120111381621",
+   "1883343463268449": "The Don's Hidden Pearl-GL-26120111381020",
+   "1883343454493009": "The Don's Hidden Pearl-GL-26120111380219",
+   "1883343421669409": "The Wrath of the Reclusive Titan: Abusers Shall Pay-GL-26120111373216",
+   "1883339025584226": "My Sister's Smiling Guide Dog-GL-26120110273714"
+  }
+ },
+ "账号1-广告组6": {
+  "captured": true,
+  "rejected_ads": 0,
+  "stuck_ads": 7,
+  "ref_names": 151,
+  "materials": 910,
+  "matched": 251,
+  "target": 84,
+  "in_use": 167,
+  "target_samples": [
+   "L300-04.mp4_01170915_2",
+   "L300-02.mp4_01170915_1",
+   "L300-06.mp4_01170915_1",
+   "L300-07.mp4_01170915_1",
+   "L300-04.mp4_01170915_1",
+   "M180-02.mp4_01170915_1",
+   "L300-10.mp4_01170915",
+   "S60-06.mp4_01170915",
+   "M180-06.mp4_01170915",
+   "M180-07.mp4_01170915",
+   "L300-03.mp4_01170915",
+   "L300-08.mp4_01170915",
+   "M180-10.mp4_01170915",
+   "ORIG-04.mp4_01170915",
+   "M180-02.mp4_01170915"
+  ],
+  "in_use_samples": [
+   "ORIG-09.mp4_01170915",
+   "ORIG-10.mp4_01170915",
+   "ORIG-08.mp4_01170908",
+   "ORIG-06.mp4_01170908",
+   "ORIG-05.mp4_01170908"
+  ],
+  "ad_names": {
+   "1883364371504178": "Super-Strong Toddler Claims Her Billionaire Daddy-GL-26120117103026",
+   "1883364363104338": "My Playboy Boss Got My Period-GL-26120117102325",
+   "1883353065812033": "The Don's Hidden Pearl-GL-26120114104724",
+   "1883343527998898": "The Don's Hidden Pearl-GL-26120111391219",
+   "1883343519459553": "The Don's Hidden Pearl-GL-26120111390418",
+   "1883339059764273": "The Don's Hidden Pearl-GL-26120110281113",
+   "1883339051548722": "The Don's Hidden Pearl-GL-26120110280312"
+  }
+ },
+ "账号1-广告组7": {
+  "error": "登录页（登录态失效）"
+ },
+ "账号1-广告组8": {
+  "captured": true,
+  "rejected_ads": 1,
+  "stuck_ads": 1,
+  "ref_names": 41,
+  "materials": 119,
+  "matched": 40,
+  "target": 1,
+  "in_use": 39,
+  "target_samples": [
+   "ORIG-09.mp4_29231935"
+  ],
+  "in_use_samples": [
+   "S60-03.mp4_29231947",
+   "S60-09.mp4_29231949",
+   "S60-10.mp4_29231949",
+   "S60-02.mp4_29231946",
+   "S60-05.mp4_29231947"
+  ],
+  "ad_names": {
+   "1883300296394274": "Beso Falso, Herencia Real-GL-2612010012041",
+   "1883206448695409": "Me Llamaban Defecto, Hoy Soy el Supremo-GL-2611292320241"
+  }
+ }
+}

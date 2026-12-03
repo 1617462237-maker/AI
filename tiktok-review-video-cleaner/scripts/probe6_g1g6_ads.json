@@ -1,0 +1,106 @@
+{
+ "账号1-广告组1": {
+  "captured": true,
+  "pages": [
+   1
+  ],
+  "total": null,
+  "rows_collected": 20,
+  "status_dist": {
+   "0": 20
+  },
+  "audit_dist": {
+   "1": 20
+  },
+  "rejected_count": 0,
+  "rejected": [],
+  "url_after": "https://ads.tiktok.com/i18n/manage/creative?aadvid=7693156540442001428&ctid=custom_col_default_template&st=2026-11-25&et=2026-12-02"
+ },
+ "账号1-广告组2": {
+  "captured": true,
+  "pages": [
+   1
+  ],
+  "total": null,
+  "rows_collected": 9,
+  "status_dist": {
+   "0": 9
+  },
+  "audit_dist": {
+   "1": 9
+  },
+  "rejected_count": 0,
+  "rejected": [],
+  "url_after": "https://ads.tiktok.com/i18n/manage/creative?aadvid=7711274947108225045&ctid=custom_col_default_template&st=2026-11-25&et=2026-12-02"
+ },
+ "账号1-广告组3": {
+  "captured": false,
+  "pages": [
+   1
+  ],
+  "total": null,
+  "rows_collected": 0,
+  "status_dist": {},
+  "audit_dist": {},
+  "rejected_count": 0,
+  "rejected": [],
+  "url_after": "https://ads.tiktok.com/i18n/manage/creative?aadvid=7711274893148438548&ctid=custom_col_default_template&st=2026-11-25&et=2026-12-02"
+ },
+ "账号1-广告组4": {
+  "captured": true,
+  "pages": [
+   1
+  ],
+  "total": null,
+  "rows_collected": 20,
+  "status_dist": {
+   "2": 1,
+   "0": 19
+  },
+  "audit_dist": {
+   "1": 8,
+   "2": 12
+  },
+  "rejected_count": 0,
+  "rejected": [],
+  "url_after": "https://ads.tiktok.com/i18n/manage/creative?aadvid=7711274846971068436&ctid=custom_col_default_template&workflow_card_type=0&st=2026-11-25&et=2026-12-02"
+ },
+ "账号1-广告组5": {
+  "captured": true,
+  "pages": [
+   1
+  ],
+  "total": null,
+  "rows_collected": 20,
+  "status_dist": {
+   "2": 5,
+   "0": 15
+  },
+  "audit_dist": {
+   "1": 9,
+   "2": 11
+  },
+  "rejected_count": 0,
+  "rejected": [],
+  "url_after": "https://ads.tiktok.com/i18n/manage/creative?aadvid=7711274819148529685&ctid=custom_col_default_template&workflow_card_type=0&st=2026-11-25&et=2026-12-02"
+ },
+ "账号1-广告组6": {
+  "captured": true,
+  "pages": [
+   1
+  ],
+  "total": null,
+  "rows_collected": 20,
+  "status_dist": {
+   "0": 19,
+   "2": 1
+  },
+  "audit_dist": {
+   "1": 14,
+   "2": 6
+  },
+  "rejected_count": 0,
+  "rejected": [],
+  "url_after": "https://ads.tiktok.com/i18n/manage/creative?aadvid=7711274809216303124&ctid=custom_col_default_template&workflow_card_type=0&st=2026-11-25&et=2026-12-02"
+ }
+}
