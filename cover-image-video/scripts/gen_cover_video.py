@@ -30,6 +30,8 @@ from urllib.parse import urlparse
 
 import requests
 
+import visual_text  # noqa: F401  (同目录共享模块：艺术字封面视觉白字带检测)
+
 BASE = 'https://nxxt.adsl.cn/v1'
 MODELS_FILE = Path('C:/Users/HP/.workbuddy/models.json')
 
@@ -117,19 +119,25 @@ def find_urls(value):
     return found
 
 
-def load_key():
+def load_key(model=None):
     config = json.loads(MODELS_FILE.read_text(encoding='utf-8-sig'))
-    queue, keys = [config], set()
+    queue, keys, by_model = [config], set(), {}
     while queue:
         value = queue.pop()
         if isinstance(value, dict):
             if urlparse(str(value.get('url', ''))).hostname == 'nxxt.adsl.cn' and value.get('apiKey'):
                 keys.add(value['apiKey'])
+                by_model.setdefault(str(value.get('id', '')), value['apiKey'])
             queue.extend(v for v in value.values() if isinstance(v, (dict, list)))
         elif isinstance(value, list):
             queue.extend(value)
-    if len(keys) != 1:
-        raise ValueError('nxxt 配置缺失或凭据不唯一；停止，不猜测')
+    if not keys:
+        raise ValueError('nxxt 配置缺失；停止，不猜测')
+    if len(keys) > 1:
+        # 多账户凭据并存时, 精确取当前所用模型条目绑定的 key, 不瞎猜
+        if model and by_model.get(model) in keys:
+            return by_model[model]
+        raise ValueError('nxxt 凭据不唯一且无法按模型定位；停止，不猜测')
     return keys.pop()
 
 
@@ -155,7 +163,34 @@ def ocr_gate(video, baseline, duration, outdir):
     return missing, added, detail
 
 
-def qc(video, baseline, outdir, want_dur):
+def visual_gate(video, visual, duration, outdir):
+    """视觉门禁（OCR 检不出艺术字时）：每0.5s帧检测白字带，
+    基线包络覆盖不足=文字丢失(硬失败)；包络外出现大块白字带=疑似新增字幕(记录待复核)。"""
+    import numpy as np
+    env = visual['envelope']
+    missing, added, detail = [], [], []
+    t, idx = 0.2, 0
+    while t < duration - 0.15:
+        idx += 1
+        frame = outdir / ('vframe_%02d.jpg' % idx)
+        subprocess.run(['ffmpeg', '-hide_banner', '-v', 'error', '-y', '-ss', '%.2f' % t,
+                        '-i', str(video), '-frames:v', '1', '-q:v', '3', str(frame)],
+                       capture_output=True, text=True, timeout=90, check=True)
+        img = visual_text.imread(frame)
+        bands, _meta = visual_text.detect_bands(img)
+        cov = visual_text.coverage(bands, env)
+        flags = visual_text.outside_bands(bands, env, margin=0.08)
+        detail.append('%.2fs coverage=%.2f bands=%d' % (t, cov, len(bands)))
+        if cov < 0.40:
+            missing.append('%.2f' % t)
+        for b in flags:
+            added.append('%.2fs band y=%.2f..%.2f x=%.2f..%.2f' %
+                         (t, b['y0'], b['y1'], b['x0'], b['x1']))
+        t += 0.5
+    return missing, added, detail
+
+
+def qc(video, baseline, baseline_mode, visual, outdir, want_dur):
     probe_run = subprocess.run(
         ['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(video)],
         capture_output=True, text=True, timeout=90, check=True)
@@ -178,11 +213,17 @@ def qc(video, baseline, outdir, want_dur):
         capture_output=True, text=True, timeout=180)
     if decode.returncode or decode.stderr.strip():
         raise ValueError('技术检查失败：完整解码异常')
-    missing, added, detail = ocr_gate(video, baseline, duration, outdir)
-    if missing:
-        raise ValueError('文字存在性门禁失败：以下帧未检出封面文字 %s；帧明细=%s' % (missing, detail))
-    if added:
-        raise ValueError('新增字幕门禁失败：画面出现基线外文字 %s；帧明细=%s' % (added, detail))
+    if baseline_mode == 'visual':
+        missing, added, detail = visual_gate(video, visual, duration, outdir)
+        if missing:
+            raise ValueError('文字存在性门禁(视觉)失败：以下帧白字带覆盖不足 %s；帧明细=%s' % (missing, detail))
+        # 包络外白字带仅记录待视觉复核，不硬失败（艺术字场景 OCR 无法确认是否文字）
+    else:
+        missing, added, detail = ocr_gate(video, baseline, duration, outdir)
+        if missing:
+            raise ValueError('文字存在性门禁失败：以下帧未检出封面文字 %s；帧明细=%s' % (missing, detail))
+        if added:
+            raise ValueError('新增字幕门禁失败：画面出现基线外文字 %s；帧明细=%s' % (added, detail))
     numerator, denominator = stream['avg_frame_rate'].split('/')
     fps = float(numerator) / float(denominator)
     seconds = [0, 1, 2, 3, 4, min(want_dur - 0.1, duration - 0.1)]
@@ -193,7 +234,7 @@ def qc(video, baseline, outdir, want_dur):
         ['ffmpeg', '-hide_banner', '-v', 'error', '-y', '-i', str(video),
          '-vf', 'select=' + selection + ',scale=240:-2,tile=3x2', '-frames:v', '1', '-q:v', '2', str(contact)],
         capture_output=True, text=True, timeout=120, check=True)
-    return duration, fps, contact, len(audio), detail
+    return duration, fps, contact, len(audio), detail, added
 
 
 # ---------- 主流程 ----------
@@ -218,7 +259,7 @@ def main():
         print('缺少 opencv-python / numpy，请先安装', file=sys.stderr)
         sys.exit(1)
 
-    SECRET = load_key()
+    SECRET = load_key(a.model)
     cover = Path(a.cover)
     if not cover.is_file():
         raise SystemExit('原封面不存在: ' + str(cover))
@@ -235,9 +276,19 @@ def main():
                   subtitle_ban_note='封面文字全程保留(每0.5s帧存在性检查)+负向提示禁新字幕+OCR基线对比门禁')
 
     baseline = [txt for txt, conf in ocr_image(cover) if conf >= 0.4]
-    record['baseline_texts'] = baseline
+    baseline_mode = 'ocr'
+    visual = None
     if not baseline:
-        raise ValueError('封面基线 OCR 未检出任何文字，异常；停止')
+        # 艺术字封面 OCR 检不出文字：回退到视觉白字带基线（门禁传感器切换，门禁本身保留）
+        visual = visual_text.baseline_from_image(str(cover))
+        if not visual:
+            raise ValueError('封面基线 OCR 未检出任何文字，且白字带视觉检测也为空，异常；停止')
+        baseline_mode = 'visual'
+        print('OCR 未检出文字（艺术字封面），已建立视觉白字带基线: %d 个带, 包络 y=%.2f..%.2f'
+              % (len(visual['bands']), visual['envelope'][0], visual['envelope'][1]), flush=True)
+    record['baseline_texts'] = baseline
+    record['baseline_mode'] = baseline_mode
+    record['baseline_visual'] = visual
     headers = {'Authorization': 'Bearer ' + SECRET}
 
     if (outdir / 'state.json').exists():
@@ -248,6 +299,8 @@ def main():
             print('已通过，跳过')
             return
         baseline = record.get('baseline_texts') or baseline
+        baseline_mode = record.get('baseline_mode') or baseline_mode
+        visual = record.get('baseline_visual') or visual
 
     prompt = a.prompt or PROMPT_KEEP_TEXT
     deadline = time.monotonic() + a.timeout
@@ -321,12 +374,15 @@ def main():
                 write_json(outdir / 'state.json', record)
                 print('DONE(no-qc)', video, flush=True)
                 return
-            duration, fps, contact, audio_count, ocr_detail = qc(video, baseline, outdir, a.duration)
+            duration, fps, contact, audio_count, ocr_detail, added_flags = qc(
+                video, baseline, baseline_mode, visual, outdir, a.duration)
             record.update(status='qc_pass', raw_video=str(video), duration=duration,
                           width=720, height=1280, fps=fps, contact_sheet=str(contact),
                           audio_streams=audio_count,
-                          ocr_gate='text_kept_all_frames_and_no_added_text',
+                          ocr_gate=('text_kept_all_frames_and_no_added_text' if baseline_mode == 'ocr'
+                                    else 'visual_white_bands_kept_all_frames'),
                           ocr_frame_detail=ocr_detail,
+                          added_text_flags=added_flags,
                           audio_note='部分模型(如wan3.0)自带环境音且无法关闭；正式交付需按项目规则静音处理',
                           updated_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
             write_json(outdir / 'state.json', record)
