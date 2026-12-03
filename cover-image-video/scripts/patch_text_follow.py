@@ -13,6 +13,12 @@
 消失时刻 first_miss；ref_t = first_miss - 0.2（文字最后完整时刻），
 start_patch = ref_t。自动探测不可靠时用 --ref-t/--start-patch 手动覆盖。
 
+健壮性（已针对变焦/景深虚化镜头验证）:
+    - 运动估计可靠性评估: 可靠样本(ORB good>=80 且参数合理)不足一半时，
+      贴字自动退回"原位稳定"模式（文字固定在封面原位，不追垃圾运动）。
+    - 残迹修复与运动解耦: 逐帧对原片 OCR，凡非基线文字（模型扭曲残迹，
+      如碎裂成"姆考母来"之类）直接纳入 inpaint mask，不依赖运动映射定位。
+
 关键参数（已验证经验值，必要时微调）:
     --base-scale 0.85  基线缩放：给"完整可见"clamp 让出活动空间（文字块近全宽时必设 <1）
     --k-follow   0.6   跟随系数：位移/缩放取真实运动的比例
@@ -136,6 +142,13 @@ def estimate_motion(raw, ref_t, start_patch, dur, tmp):
     orb = cv2.ORB_create(4000)
     kp_r, des_r = orb.detectAndCompute(ref_gray, None)
 
+    def plausible(M):
+        """运动参数合理性：短剧封面运镜在 0.1s 步长下缩放/旋转/位移都是小量。"""
+        a, b = float(M[0, 0]), float(M[0, 1])
+        s, th = float(np.hypot(a, b)), float(np.arctan2(b, a))
+        dx, dy = float(M[0, 2]), float(M[1, 2])
+        return (0.7 <= s <= 1.4) and (abs(th) <= 0.35) and (abs(dx) <= 300) and (abs(dy) <= 300)
+
     samples = []
     t = start_patch
     while t <= dur - 0.05:
@@ -149,17 +162,21 @@ def estimate_motion(raw, ref_t, start_patch, dur, tmp):
             ms = bf.knnMatch(des_r, des_c, k=2)
             good = [m for m, n in ms if m.distance < 0.78 * n.distance]
             n_match = len(good)
-            if len(good) >= 15:
+            if len(good) >= 80:
                 p1 = np.float32([kp_r[m.queryIdx].pt for m in good])
                 p2 = np.float32([kp_c[m.trainIdx].pt for m in good])
                 est, _inl = cv2.estimateAffinePartial2D(p1, p2, method=cv2.RANSAC)
                 M = est
-        if M is None:
-            # 相位相关兜底（中上区域）：ref + shift ≈ cur
+        prev = samples[-1][1] if samples else None
+        if M is None or not plausible(M):
+            # 兜底：相位相关估计平移，位移相对上一帧限幅，缩放/旋转沿用上一帧
             (dx, dy), _ = cv2.phaseCorrelate(np.float32(cur_gray[:768, :]),
                                              np.float32(roi_ref))
-            prev = samples[-1][1] if samples else np.array([[1, 0, 0], [0, 1, 0]], np.float64)
+            if prev is None:
+                prev = np.array([[1, 0, 0], [0, 1, 0]], np.float64)
             M = prev.copy()
+            dx = float(np.clip(dx, prev[0, 2] - 150, prev[0, 2] + 150))
+            dy = float(np.clip(dy, prev[1, 2] - 150, prev[1, 2] + 150))
             M[0, 2] = dx
             M[1, 2] = dy
         a, b = float(M[0, 0]), float(M[0, 1])
@@ -169,6 +186,17 @@ def estimate_motion(raw, ref_t, start_patch, dur, tmp):
         print('    t=%.2f s=%.4f rot=%.3fdeg t=(%+.1f,%+.1f) match=%d'
               % (t, s, np.degrees(th), M[0, 2], M[1, 2], n_match))
         t += 0.1
+
+    # 可靠性评估：排除首帧自匹配（ref 对自身），可靠样本不足一半说明镜头运动不可估
+    # （快速变焦/景深虚化/内容突变），贴字退回"原位稳定"模式，避免跟随垃圾运动。
+    reliable = sum(1 for s_ in samples[1:] if s_[6] >= 80 and plausible(s_[1]))
+    n_others = max(1, len(samples) - 1)
+    if reliable < 0.5 * n_others:
+        print('    WARN: 可靠运动样本占比 %.0f%%（<50%%），镜头运动不可估，贴字退回原位稳定模式'
+              % (100.0 * reliable / n_others))
+        sm = [(tt, 1.0, 0.0, 0.0, 0.0) for tt, *_ in samples]
+        print('    平滑完成，样本数:', len(sm), '（全部身份变换）')
+        return sm
 
     # 时间平滑（boxcar 7）
     half = 3
@@ -200,7 +228,7 @@ def interp_params(sm, tt):
 
 
 # ---------- 阶段2：流式合成 ----------
-def composite(raw, out, text_png, box, sm, start_patch, base_scale, k_follow, ema_a):
+def composite(raw, out, text_png, box, sm, start_patch, base_scale, k_follow, ema_a, baseline):
     print('[2] 逐帧合成（跟随运动贴字 + 残迹修复）')
     X0, Y0, X1, Y1 = box
     timg = imread(text_png)
@@ -209,6 +237,8 @@ def composite(raw, out, text_png, box, sm, start_patch, base_scale, k_follow, em
     text_h, text_w = timg.shape[:2]
     a128 = (timg[:, :, 3] > 128).astype(np.uint8)
     print('    文字层: %dx%d' % (text_w, text_h))
+
+    ocr_eng = get_ocr_engine()  # 复用一个引擎做逐帧残迹 OCR
 
     c0x, c0y = (X0 + X1) / 2.0, (Y0 + Y1) / 2.0
     ema_s, ema_x, ema_y = 1.0, c0x, c0y  # 起点=原文字原位全尺寸
@@ -279,6 +309,22 @@ def composite(raw, out, text_png, box, sm, start_patch, base_scale, k_follow, em
             white = ((hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 150)).astype(np.uint8)
             mask_full = np.zeros((H, W), np.uint8)
             mask_full[by0:by1, bx0:bx1] = white
+
+            # --- OCR 辅助残迹定位：原片当前帧里的非基线文字（模型扭曲残迹），
+            #     与运动估计解耦——残迹无论漂到哪都能被盖住（如变焦镜头的碎裂文字）---
+            res_raw, _ = ocr_eng(frame)
+            if res_raw:
+                for ob, txt, conf in res_raw:
+                    nt = norm(str(txt).strip())
+                    if len(nt) < 2 or float(conf) < 0.55 or is_base(txt, baseline):
+                        continue
+                    xs = [p[0] for p in ob]
+                    ys = [p[1] for p in ob]
+                    ox0, oy0 = int(min(xs)) - 8, int(min(ys)) - 8
+                    ox1, oy1 = int(max(xs)) + 8, int(max(ys)) + 8
+                    if oy0 < Y0 - 380:  # 封面文字残迹只可能在文字带附近，避开画面上半部背景误检
+                        continue
+                    cv2.rectangle(mask_full, (ox0, oy0), (ox1, oy1), 1, -1)
             inv_sf = 1.0 / s
             M_a = np.array([[cosT * inv_sf, sinT * inv_sf,
                              -X0 - (cosT * dx + sinT * dy) * inv_sf],
@@ -395,7 +441,7 @@ def main():
     sm = estimate_motion(raw, ref_t, start_patch, dur, tmp)
     n_frames, n_patched, tw, th, a128 = composite(
         raw, out, text_png, box, sm, start_patch,
-        a.base_scale, a.k_follow, a.ema_a)
+        a.base_scale, a.k_follow, a.ema_a, baseline)
 
     ok_all = True
     report = []
