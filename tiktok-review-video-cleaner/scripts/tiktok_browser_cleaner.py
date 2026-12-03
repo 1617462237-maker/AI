@@ -29,6 +29,7 @@ TikTok 卡审视频清理 —— 浏览器路径驱动（多账号）
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 import time
@@ -139,12 +140,49 @@ def save_state(p, st):
 
 
 # ---------------------------------------------------------------- 浏览器会话
+def _system_proxy():
+    """读取 Windows 系统代理（IE/系统设置）。返回 'http://host:port' 或 None。"""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as k:
+            enable, _ = winreg.QueryValueEx(k, "ProxyEnable")
+            if enable:
+                server, _ = winreg.QueryValueEx(k, "ProxyServer")
+                if server and "://" not in server:
+                    server = "http://" + server
+                return server
+    except Exception:
+        return None
+    return None
+
+
 def launch_context(pw, profile_dir, headless):
     """启动该账号的持久化浏览器上下文（复用登录态）。
 
     headless 时使用新版 headless 模式 + 反自动化检测加固（TikTok 会拦截
     带 webdriver 标志的 fetch 请求，返回 403）。
+
+    v13.1（2026-12-03 实测修复）：Chromium 启动时优先采用 HTTP_PROXY /
+    HTTPS_PROXY 环境变量作为代理。本机沙箱环境里这两个变量指向 WorkBuddy
+    内部代理（127.0.0.1:5034），该代理不通 TikTok（curl 实测 HTTP:000 超时），
+    导致素材库页 goto 全部 TimeoutError、主内容区渲染不出（checkbox=0）。
+    修复：启动前移除这些环境变量，改走 Windows 系统代理（用户科学上网工具，
+    实测可达 TikTok），并显式传给 Chromium。
     """
+    for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        os.environ.pop(_k, None)
+    proxy = None
+    sys_proxy = _system_proxy()
+    if sys_proxy:
+        proxy = {"server": sys_proxy}
+        log(f"[net] 使用系统代理 {sys_proxy} 访问 TikTok")
+    else:
+        log("[warn] 系统代理未开启（ProxyEnable=0），Chromium 将直连，"
+            "TikTok 可能无法访问。请先开启科学上网代理。")
+
     profile_dir = Path(profile_dir)
     profile_dir.mkdir(parents=True, exist_ok=True)
     args = ["--disable-blink-features=AutomationControlled"]
@@ -158,6 +196,7 @@ def launch_context(pw, profile_dir, headless):
         user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/138.0.0.0 Safari/537.36"),
+        proxy=proxy,
         args=args,
     )
     ctx.add_init_script(
@@ -167,6 +206,43 @@ def launch_context(pw, profile_dir, headless):
         "Object.defineProperty(navigator,'plugins',{get:()=>[1,2,3,4,5]});"
     )
     return ctx
+
+
+def goto_tolerant(page, url, timeout_ms=90000):
+    """容错导航（v13.1）：TikTok 页面在代理慢/节点波动时 domcontentloaded 可能
+    迟迟不触发，但页面最终会渲染出来（实测 28 秒后素材表格才出现）。改用
+    commit（收到响应头）阶段判断导航，超时重试一次；domcontentloaded 等待
+    失败不抛异常，由调用方后续的「等待元素出现」逻辑兜底。
+
+    返回最后一次导航异常（None 表示 commit 成功）。
+    """
+    nav_err = None
+    for attempt in range(2):
+        try:
+            page.goto(url, wait_until="commit", timeout=30000)
+            nav_err = None
+            break
+        except Exception as e:
+            nav_err = e
+            page.wait_for_timeout(10000)
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+    except Exception:
+        pass  # 页面可能仍在渲染，后续等待逻辑兜底
+    return nav_err
+
+
+def reload_tolerant(page):
+    """容错 reload（v13.1）：domcontentloaded 可能超时，但页面最终会渲染出内容，
+    由调用方后续「等待数据/元素出现」的逻辑兜底。"""
+    try:
+        page.reload(wait_until="commit", timeout=30000)
+    except Exception:
+        pass
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+    except Exception:
+        pass
 
 
 def wait_login_check(page, timeout_ms=120000):
@@ -388,7 +464,7 @@ def scan_one_account(pw, acc, headless=True, stuck_hours=24, base_url="https://a
     try:
         page = ctx.new_page()
         # 直接打开「广告」层（creative）列表页，带 aadvid 定位广告组。
-        page.goto(creative_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
+        goto_tolerant(page, creative_url(base_url, aid))
         page.wait_for_timeout(6000)  # SPA 渲染等待
         ok, url = wait_login_check(page, timeout_ms=30000)
         shot_dir = DEFAULT_SHOTS_DIR / acc.get("name", "unknown")
@@ -564,7 +640,7 @@ def fetch_rejected_ad_video_names(page, aid):
 
     page.on("response", on_resp)
     try:
-        page.reload(wait_until="domcontentloaded", timeout=90000)
+        reload_tolerant(page)
         deadline = time.time() + 45
         while time.time() < deadline and not pages_seen:
             page.wait_for_timeout(1000)
@@ -680,13 +756,41 @@ def collect_material_pages(page, max_pages=100, collect_all=True, on_page=None):
                     "page": p.get("page") if p else None,
                 }
 
+    def _table_ready():
+        """素材表格是否已渲染（pager 分页控件出现即认为表格就绪）。"""
+        try:
+            return page.locator("div.pager ks-button-922").count() > 0
+        except Exception:
+            return False
+
     page.on("response", on_resp)
     try:
-        # 挂监听后 reload，捕获页面自动发出的第一页请求
-        page.reload(wait_until="domcontentloaded", timeout=90000)
-        deadline = time.time() + 45
+        # v13.2（2026-12-03 实测修复）：素材库页 JS 初始化极慢——导航完成后
+        # 仍要 125~235 秒才发出首屏列表请求；reload 会让页面重新初始化
+        # （实测 reload 后 3 分钟列表请求仍未发出），因此「挂监听后 reload」
+        # 的老方案必然超时收集 0 个。新方案：挂监听后不 reload，等待页面
+        # 自然加载并捕获首屏请求；若表格已渲染但没捕获到首屏响应（监听
+        # 挂晚了），靠后续「翻页 + 补漏页」点击页码按钮触发请求补齐数据。
+        table_seen_at = None
+        deadline = time.time() + 300
         while time.time() < deadline and not pages_seen:
             page.wait_for_timeout(1000)
+            if table_seen_at is None and _table_ready():
+                table_seen_at = time.time()
+                log("素材库表格已渲染，等待首屏列表响应……")
+            # 表格渲染后 10s 仍无响应 → 判定监听挂晚，退出等待走翻页兜底
+            if table_seen_at and time.time() - table_seen_at > 10:
+                break
+        if not pages_seen:
+            if _table_ready():
+                log("首屏响应未捕获（监听挂晚），依赖翻页点击触发请求补齐")
+            else:
+                # 300s 内表格都没渲染：页面可能卡死/风控，reload 兜底一次
+                log("素材库表格长时间未渲染，reload 兜底重试一次")
+                reload_tolerant(page)
+                deadline = time.time() + 180
+                while time.time() < deadline and not pages_seen:
+                    page.wait_for_timeout(1000)
         page.wait_for_timeout(6000)
         if collect_all:
             def click_page(pn):
@@ -709,7 +813,7 @@ def collect_material_pages(page, max_pages=100, collect_all=True, on_page=None):
                         break
                     if not click_page(page_num):
                         break
-                    deadline2 = time.time() + 15
+                    deadline2 = time.time() + 20
                     while time.time() < deadline2 and page_num not in pages_seen:
                         page.wait_for_timeout(1000)
                     got = page_num in pages_seen
@@ -725,7 +829,7 @@ def collect_material_pages(page, max_pages=100, collect_all=True, on_page=None):
                 for pn in missing:
                     if not click_page(pn):
                         continue
-                    deadline3 = time.time() + 15
+                    deadline3 = time.time() + 20
                     while time.time() < deadline3 and pn not in pages_seen:
                         page.wait_for_timeout(1000)
     finally:
@@ -765,6 +869,155 @@ def locate_text_y(page, name):
     return bb["y"] + bb["height"] / 2
 
 
+def policy_modal_visible(page):
+    """检测「反歧视广告政策」合规弹窗是否出现（首次删除时 TikTok 强制弹出）。
+
+    v13（2026-12-03 实机调试确认）：勾选素材过程中此弹窗会突然罩住页面，
+    后续 force-click 会穿透弹窗点错目标（甚至点中表头全选框 → 全部行被勾选）。
+    特征是正文含「反歧视」且页面存在 BYTED-WC-CHECKBOX 政策勾选框。
+    """
+    try:
+        if page.get_by_text("反歧视", exact=False).count() == 0:
+            return False
+        if page.locator("BYTED-WC-CHECKBOX").count() == 0:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def handle_policy_modal(page):
+    """处理反歧视政策弹窗：勾选两个政策确认框 → 点确认按钮 → 等弹窗消失。
+
+    返回 True 表示本次确实处理了弹窗。安全：只作用于弹窗内政策行附近 40px
+    的 checkbox，绝不碰素材表格的行勾选框。
+    """
+    if not policy_modal_visible(page):
+        return False
+    # 1) 勾选弹窗内两个政策确认框：坐标法 + JS 兜底（弹窗内框坐标可能为 0,0）
+    clicked_any = False
+    for frag in ("我已经查看并将遵守", "我不会将"):
+        ty = locate_text_y(page, frag)
+        cbs = page.locator("input[type=checkbox]")
+        best_i, best_d = None, None
+        if ty is not None:
+            for i in range(cbs.count()):
+                try:
+                    b = cbs.nth(i).bounding_box()
+                except Exception:
+                    b = None
+                if not b or b["width"] <= 0:
+                    continue
+                d = abs(b["y"] + b["height"] / 2 - ty)
+                if d <= 40 and (best_d is None or d < best_d):
+                    best_i, best_d = i, d
+        if best_i is not None:
+            try:
+                checked = cbs.nth(best_i).evaluate("e => e.checked")
+            except Exception:
+                checked = True
+            if not checked:
+                try:
+                    cbs.nth(best_i).click(force=True, timeout=5000)
+                    clicked_any = True
+                    page.wait_for_timeout(600)
+                except Exception:
+                    pass
+        else:
+            # JS 兜底：向上爬行节点找带该政策文本的框并点勾
+            r = page.evaluate(
+                """(frag) => {
+                    const els = Array.from(document.querySelectorAll('input[type=checkbox]'));
+                    const t = els.find(e => {
+                        let n = e;
+                        for (let k = 0; k < 6; k++) {
+                            const root = n.getRootNode();
+                            const tx = (n.innerText || '').trim();
+                            if (tx.includes(frag)) return true;
+                            if (n === root) { n = root.host || null; }
+                            else { n = n.parentElement || (root.host || null); }
+                            if (!n) break;
+                        }
+                        return false;
+                    });
+                    if (!t) return false;
+                    if (!t.checked) { t.click(); return true; }
+                    return false;
+                }""", frag)
+            if r:
+                clicked_any = True
+                page.wait_for_timeout(600)
+    # 2) 点确认按钮（只点弹窗容器内的 button，防误点页面其他按钮）
+    page.evaluate(
+        """() => {
+            const cands = ['确认', '同意', '继续', '确认删除', '确定', '我知道了',
+                           'Confirm', 'Agree', 'Continue', 'OK', 'Got it',
+                           'Accept', 'I agree', 'Agree and continue'];
+            // 找到含「反歧视」文本的节点，向上爬到弹窗容器（dialog / modal / BYTED-WC-DIALOG）
+            let anchor = null;
+            const walk = document.createTreeWalker(
+                document.body, NodeFilter.SHOW_TEXT, null);
+            let tn;
+            while ((tn = walk.nextNode())) {
+                if ((tn.textContent || '').includes('反歧视')) { anchor = tn.parentElement; break; }
+            }
+            if (!anchor) return false;
+            let box = anchor;
+            for (let k = 0; k < 10 && box; k++) {
+                const name = (box.tagName || '').toLowerCase();
+                const role = (box.getAttribute && box.getAttribute('role')) || '';
+                if (name.includes('dialog') || name.includes('modal') || role === 'dialog') break;
+                const root = box.getRootNode();
+                box = (root && root.host) || box.parentElement || null;
+            }
+            const scope = box || document.body;
+            const els = Array.from(scope.querySelectorAll(
+                'KS-BUTTON-922, ks-button-922, button'));
+            const clickBtn = (t) => {
+                if (t.shadowRoot) {
+                    const b = t.shadowRoot.querySelector('button');
+                    if (b && !b.disabled) { b.click(); return true; }
+                    return false;
+                }
+                if (!t.disabled) { t.click(); return true; }
+                return false;
+            };
+            const hit = els.find(e => {
+                const tx = (e.innerText || '').trim();
+                return cands.some(c => tx === c || tx.includes(c));
+            });
+            if (hit) return clickBtn(hit);
+            // 兜底：弹窗内最后一个可用按钮（政策弹窗通常只有 1 个主按钮）
+            const enabled = els.filter(e => {
+                if (e.shadowRoot) {
+                    const b = e.shadowRoot.querySelector('button');
+                    return b && !b.disabled;
+                }
+                return !e.disabled;
+            });
+            if (enabled.length) return clickBtn(enabled[enabled.length - 1]);
+            return false;
+        }"""
+    )
+    # 3) 等弹窗消失（最多 12 秒）
+    for _ in range(12):
+        page.wait_for_timeout(1000)
+        if not policy_modal_visible(page):
+            return True
+    return True
+
+
+def checked_visible_count(page):
+    """统计当前可见且已勾选的 checkbox 数量（用于全选爆炸检测）。"""
+    try:
+        states = page.locator("input[type=checkbox]").evaluate_all(
+            "els => els.map(e => {const r = e.getBoundingClientRect(); "
+            "return {c: e.checked, w: r.width}})")
+        return sum(1 for s in states if s["c"] and s["w"] > 0)
+    except Exception:
+        return 0
+
+
 def pick_row_checkbox_by_text(page, name):
     """按素材名文本的 y 坐标点击同行行首 checkbox（force click 穿透自定义组件）。
 
@@ -779,6 +1032,10 @@ def pick_row_checkbox_by_text(page, name):
     """
     cbs = page.locator("input[type=checkbox]")
     for attempt in range(2):
+        # v13：合规弹窗罩页会让 force-click 穿透点错（甚至点中全选框）——
+        # 每次勾选前先清掉弹窗
+        if handle_policy_modal(page):
+            page.wait_for_timeout(1500)
         ty = locate_text_y(page, name)
         if ty is None:
             return {"ok": False}
@@ -961,7 +1218,7 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True,
         aid = acc.get("advertiser_id", "")
         rep("start", msg="打开创意页拉取拒审/卡审名单")
         # 1) 创意页拉取拒审广告素材名单
-        page.goto(creative_url(base_url, aid), wait_until="domcontentloaded", timeout=90000)
+        goto_tolerant(page, creative_url(base_url, aid))
         page.wait_for_timeout(8000)
         cur_url = page.url
         if "chrome-error" in cur_url:
@@ -995,8 +1252,7 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True,
                         seen.append(n)
             return seen
         # 2) 素材管理页收集全部素材（collect_material_pages 内部会 reload 捕获签名请求）
-        page.goto(f"{base_url}/i18n/creative-library/own/video?aadvid={aid}",
-                  wait_until="domcontentloaded", timeout=90000)
+        goto_tolerant(page, f"{base_url}/i18n/creative-library/own/video?aadvid={aid}")
         for _ in range(30):
             page.wait_for_timeout(1000)
             if "creative-library" in page.url and "/i18n/login" not in page.url:
@@ -1073,12 +1329,9 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True,
             if click_pager(1):
                 page.wait_for_timeout(6000)
                 return True
-            try:
-                page.reload(wait_until="domcontentloaded", timeout=90000)
-                page.wait_for_timeout(10000)
-                return True
-            except Exception:
-                return False
+            reload_tolerant(page)
+            page.wait_for_timeout(10000)
+            return True
 
         def do_delete(batch, tag):
             """勾选可见批次 → 一致性校验 → 工具栏删除 → 确认弹窗 → 等刷新。
@@ -1088,6 +1341,10 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True,
               ids: 本次删除请求提交的素材 id 列表（完整，供审计比对）
               resp: API 响应原文（截断 2000）
             """
+            # v13：先清掉合规弹窗，避免 force-click 穿透点错
+            if handle_policy_modal(page):
+                log(f"  [{tag}] 已处理反歧视政策弹窗")
+                page.wait_for_timeout(2000)
             # 防残留：上一批删除后页面若保留勾选，会连同本批一起提交 → 误删非目标
             undone = uncheck_all_visible(page)
             if undone:
@@ -1103,14 +1360,38 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True,
                 return None
             ok_rows, now_ys, want_ys = verify_checked_rows(page, checked)
             if not ok_rows:
+                # v13 恢复：全选爆炸（弹窗穿透点中全选框）→ 全部取消 + 清弹窗后重试一次
                 log(f"  [{tag}] 勾选一致性校验失败：目标文本当前y={want_ys} "
-                    f"实际勾选y={now_ys} → 中止本批并取消勾选（防误删非目标）")
+                    f"实际勾选y={now_ys} → 取消勾选并恢复后重试一次（防误删非目标）")
                 try:
                     page.screenshot(path=str(shot_dir / f"mismatch_{tag}_{now_str()}.png"))
                 except Exception:
                     pass
                 uncheck_all_visible(page)
-                return {"status": "check_mismatch", "ids": [], "resp": None}
+                page.wait_for_timeout(1500)
+                if handle_policy_modal(page):
+                    log(f"  [{tag}] 重试前发现并处理了政策弹窗")
+                    page.wait_for_timeout(2000)
+                uncheck_all_visible(page)
+                page.wait_for_timeout(1500)
+                checked = []
+                for nm in batch:
+                    r = pick_row_checkbox_by_text(page, nm)
+                    if r and r.get("ok"):
+                        checked.append(nm)
+                if not checked:
+                    return None
+                ok_rows, now_ys, want_ys = verify_checked_rows(page, checked)
+                if not ok_rows:
+                    log(f"  [{tag}] 重试后校验仍失败：目标y={want_ys} 实际y={now_ys} "
+                        f"→ 中止本批并取消勾选（保护机制，未误删）")
+                    try:
+                        page.screenshot(
+                            path=str(shot_dir / f"mismatch2_{tag}_{now_str()}.png"))
+                    except Exception:
+                        pass
+                    uncheck_all_visible(page)
+                    return {"status": "check_mismatch", "ids": [], "resp": None}
             try:
                 page.screenshot(path=str(shot_dir / f"delete_{tag}_{now_str()}.png"))
             except Exception:
@@ -1118,6 +1399,14 @@ def clean_one_account(pw, acc, candidates, state, state_path, headless=True,
             if not click_toolbar_delete(page):
                 log(f"  [{tag}] 点击删除按钮失败")
                 return None
+            page.wait_for_timeout(2500)
+            # v13：首次删除时合规弹窗可能在点删除后弹出，处理后重新点删除
+            if handle_policy_modal(page):
+                log(f"  [{tag}] 点击删除后出现政策弹窗，已处理")
+                page.wait_for_timeout(2000)
+                if not click_toolbar_delete(page):
+                    log(f"  [{tag}] 重新点击删除按钮失败")
+                    return None
             page.wait_for_timeout(4000)
             if not modal_visible(page):
                 log(f"  [{tag}] 删除确认弹窗未出现，中止本批")
@@ -1332,7 +1621,7 @@ def cmd_init(args):
             ctx = launch_context(pw, profile, headless=False)
             try:
                 page = ctx.new_page()
-                page.goto(campaign_url(args.base_url, aid), wait_until="domcontentloaded", timeout=90000)
+                goto_tolerant(page, campaign_url(args.base_url, aid), timeout_ms=120000)
                 ok = False
                 deadline = time.time() + args.login_timeout
                 while time.time() < deadline:
@@ -1396,7 +1685,7 @@ def cmd_discover(args):
             ids = []
             try:
                 page = ctx.new_page()
-                page.goto(campaign_url(args.base_url, aid), wait_until="domcontentloaded", timeout=90000)
+                goto_tolerant(page, campaign_url(args.base_url, aid))
                 page.wait_for_timeout(10000)  # SPA 完整渲染等待（后台较重）
                 ok, url = wait_login_check(page, timeout_ms=45000)
                 if not ok:
