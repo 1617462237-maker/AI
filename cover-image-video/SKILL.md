@@ -65,6 +65,24 @@ python scripts/patch_text_follow.py --raw <原片.mp4> --cover <封面.jpg> \
 - 跟随参数（已验证经验值，`--base-scale 0.85 --k-follow 0.6 --ema-a 0.30`）：文字块近全宽时全量跟随会被"完整可见"clamp 吞掉位移，故基线缩小 0.85 + 位移取 0.6 比例 + EMA 把模型跳变转成约 1s 缓动。
 - 门禁自动执行：全片每 0.5s OCR（基线文字存在 + 零新增字幕）→ 残迹复查 → 6 帧联系表 → `<成片名>_state.json`。
 
+## 批量生产调度（多剧并行提速，2026-12-03 验证）
+
+多剧大批量（如 11 剧 150 条）使用全局调度器 `batch_global.py`（位于项目 edit 目录，随批次复制后改 `round2_batch.py` 顶部 `BASE`/`DATE` 常量），**不要每剧独立进程各自开并发**：
+
+```bash
+python batch_global.py --gen-workers 8 --local-workers 8 \
+    --model doubao-seedance-2-0-mini --prompt-file 提示词.txt
+```
+
+架构与经验值：
+
+1. **全局单一 gen 线程池**（默认 8 并发）：2026-12-03 探针实测 nxxt 在并发 4/6/8 下零失败、组总时长 224s/158s/148s 单调下降，8 并发最优。若未来并发再提高，先重跑 `probe_concurrency.py`（`--no-qc` 纯测 API 侧）。
+2. **流水线**：gen 完成 1 条立即 motion→sfx→tts→mix→verify，远程 API 等待与本地 ffmpeg/TTS 完全重叠，消除阶段串行空转。
+3. **智能重试**：每条 gen 至多 3 次；第 2 次自动追加"严格禁止改写/删减/新增任何文字"强化提示（`STRONG_APPEND`），第 3 次再加随机 `--seed`（已确认 nxxt 接受 seed 字段）。实测该组合把失败重试轮次从 8-12 轮降到 1-2 轮。
+4. **幂等续跑**：per-item `state.json` + TTS 缓存（台词+声线哈希）+ sfx 缓存 + 成片存在性；中断重启直接续跑，不重复生成、不重复计费。
+5. **兜底**：单剧循环重试 `retry_loop.py <idx> [rounds] [workers]`（workers 默认 6）。
+6. **交付汇报**：调度器输出对话框文字汇总（按剧条数），不生成 md 清单（用户 2026-12-03 要求）。
+
 ## 交付门禁清单（逐项核验后才可交付）
 
 1. ffprobe：720×1280、30fps、单视频流、时长符合要求、完整解码无异常

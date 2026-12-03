@@ -63,25 +63,62 @@ def main():
     ref_path = Path(a.ref)
     out_path = Path(a.out) if a.out else ref_path.parent / 'text_only.png'
 
-    hits = ocr_boxes(ref_path)
-    print('[1] OCR 定位参考帧文字框, hits:', hits)
-    if not hits:
-        sys.exit('FATAL: 参考帧未检出文字')
-
-    x0 = max(0, min(h[0] for h in hits) - a.pad)
-    y0 = max(0, min(h[1] for h in hits) - a.pad)
-    x1 = min(720, max(h[2] for h in hits) + a.pad)
-    y1 = min(1280, max(h[3] for h in hits) + a.pad)
-    print('    union box: x=%d..%d y=%d..%d (w=%d h=%d)' % (x0, x1, y0, y1, x1 - x0, y1 - y0))
-
     ref = imread(ref_path)
     if ref is None:
         sys.exit('FATAL: 无法读取参考帧')
     print('    ref frame:', ref.shape)
+    H, W = ref.shape[:2]
 
-    crop = ref[y0:y1, x0:x1]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    wm = ((hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 150)).astype(np.uint8)
+    hits = ocr_boxes(ref_path)
+    print('[1] OCR 定位参考帧文字框, hits:', hits)
+
+    bands = None
+    if not hits:
+        # 艺术字封面 OCR 检不出：回退到白字带检测，只抠各文字带内部的白像素
+        import json as _json
+        import visual_text
+        bands, _meta = visual_text.detect_bands(ref)
+        print('    OCR 无结果 -> 白字带检测: %d 个带' % len(bands))
+        if not bands:
+            sys.exit('FATAL: 参考帧 OCR 无文字且白字带检测为空，需人工确认')
+
+    if bands:
+        # 各带外扩 pad 得到 union 框
+        pad = a.pad
+        by0 = max(0, int(min(b['y0'] for b in bands) * H) - pad)
+        by1 = min(H, int(max(b['y1'] for b in bands) * H) + pad)
+        bx0 = max(0, int(min(b['x0'] for b in bands) * W) - pad)
+        bx1 = min(W, int(max(b['x1'] for b in bands) * W) + pad)
+        # 全图白 mask 仅在带内保留
+        full_wm = white_mask_full(ref)
+        allowed = np.zeros((H, W), np.uint8)
+        for b in bands:
+            y0 = max(0, int(b['y0'] * H) - pad)
+            y1 = min(H, int(b['y1'] * H) + pad)
+            x0 = max(0, int(b['x0'] * W) - pad)
+            x1 = min(W, int(b['x1'] * W) + pad)
+            allowed[y0:y1, x0:x1] = 1
+        wm = full_wm[by0:by1, bx0:bx1] & allowed[by0:by1, bx0:bx1]
+        crop = ref[by0:by1, bx0:bx1]
+        # 供 patch 用的带框（参考帧全图坐标系，像素）
+        bands_px = [[max(0, int(b['x0'] * W) - pad), max(0, int(b['y0'] * H) - pad),
+                     min(W, int(b['x1'] * W) + pad), min(H, int(b['y1'] * H) + pad)]
+                    for b in bands]
+        bands_file = out_path.parent / 'text_bands.json'
+        with open(str(bands_file), 'w', encoding='utf-8') as f:
+            _json.dump(dict(bands=bands_px, source='visual_white_bands'), f, ensure_ascii=False)
+        print('    bands fallback union box: x=%d..%d y=%d..%d, bands_file=%s'
+              % (bx0, bx1, by0, by1, bands_file))
+        x0, y0, x1, y1 = bx0, by0, bx1, by1
+    else:
+        x0 = max(0, min(h[0] for h in hits) - a.pad)
+        y0 = max(0, min(h[1] for h in hits) - a.pad)
+        x1 = min(W, max(h[2] for h in hits) + a.pad)
+        y1 = min(H, max(h[3] for h in hits) + a.pad)
+        print('    union box: x=%d..%d y=%d..%d (w=%d h=%d)' % (x0, x1, y0, y1, x1 - x0, y1 - y0))
+        crop = ref[y0:y1, x0:x1]
+        wm = white_mask_full(crop)
+
     n_white = int(wm.sum())
     print('    white text pixels in box:', n_white)
     if n_white < a.min_white:
@@ -101,6 +138,12 @@ def main():
     # 供 patch_text_follow.py 使用的 union 框信息
     print('BOX=%d,%d,%d,%d' % (x0, y0, x1, y1))
     print('DONE')
+
+
+def white_mask_full(img):
+    """白字高亮 mask：HSV V>=140 且 S<=150。"""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    return ((hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 150)).astype(np.uint8)
 
 
 if __name__ == '__main__':

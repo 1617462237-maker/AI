@@ -248,6 +248,7 @@ def main():
     ap.add_argument('--resolution', default='720p')
     ap.add_argument('--ratio', default='9:16')
     ap.add_argument('--prompt', default=None, help='自定义提示词，缺省用"文字全程保留+禁止新增字幕"模板')
+    ap.add_argument('--seed', type=int, default=None, help='随机种子(重试换seed用, 透传 seedance seed 字段)')
     ap.add_argument('--no-qc', action='store_true', help='跳过 OCR 门禁（仅调试用，正式交付禁止）')
     ap.add_argument('--timeout', type=int, default=900, help='本地轮询限额秒数（默认900=15分钟）')
     a = ap.parse_args()
@@ -309,6 +310,8 @@ def main():
                        input=dict(media=[dict(type='first_frame',
                                               url='data:image/jpeg;base64,' + base64.b64encode(raw).decode())]),
                        duration=a.duration, resolution=a.resolution, ratio=a.ratio, generate_audio=False)
+        if a.seed is not None:
+            payload['seed'] = int(a.seed)
         write_json(outdir / 'request.json', payload, exclusive=True)
         record['status'] = 'submitting'
         record['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')

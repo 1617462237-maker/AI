@@ -39,6 +39,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import visual_text  # noqa: F401  (同目录共享模块：艺术字视觉白字带检测)
+
 W, H = 720, 1280
 FPS = 30
 
@@ -228,7 +230,8 @@ def interp_params(sm, tt):
 
 
 # ---------- 阶段2：流式合成 ----------
-def composite(raw, out, text_png, box, sm, start_patch, base_scale, k_follow, ema_a, baseline):
+def composite(raw, out, text_png, box, sm, start_patch, base_scale, k_follow, ema_a, baseline,
+              bands=None):
     print('[2] 逐帧合成（跟随运动贴字 + 残迹修复）')
     X0, Y0, X1, Y1 = box
     timg = imread(text_png)
@@ -303,12 +306,27 @@ def composite(raw, out, text_png, box, sm, start_patch, base_scale, k_follow, em
                               [-sinT * inv_s, cosT * inv_s,
                                lc0y - (-sinT * c1x + cosT * c1y) * inv_s]], np.float64)
 
-            # --- 修复 mask：映射框内白高亮残迹 ∪ 该处原生文字 alpha 区域 ---
-            box_crop = frame[by0:by1, bx0:bx1]
-            hsv = cv2.cvtColor(box_crop, cv2.COLOR_BGR2HSV)
-            white = ((hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 150)).astype(np.uint8)
+            # --- 修复 mask：白高亮残迹 ∪ 该处原生文字 alpha 区域 ---
             mask_full = np.zeros((H, W), np.uint8)
-            mask_full[by0:by1, bx0:bx1] = white
+            if bands:
+                # 艺术字回退：残迹检测限定在各白字带框（经真实运动矩阵映射后）内，
+                # 避免 union 框中部非文字白色元素(衣服/高光)被误修复
+                for (gx0, gy0, gx1, gy1) in bands:
+                    gc = np.float32([[gx0, gy0], [gx1, gy0], [gx0, gy1], [gx1, gy1]])
+                    gm = cv2.transform(gc.reshape(1, -1, 2), A_full).reshape(-1, 2)
+                    mx0 = int(np.clip(np.floor(gm[:, 0].min()), 0, W - 1))
+                    my0 = int(np.clip(np.floor(gm[:, 1].min()), 0, H - 1))
+                    mx1 = int(np.clip(np.ceil(gm[:, 0].max()), 1, W))
+                    my1 = int(np.clip(np.ceil(gm[:, 1].max()), 1, H))
+                    sub = frame[my0:my1, mx0:mx1]
+                    hsv_sub = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+                    mask_full[my0:my1, mx0:mx1] = (
+                        (hsv_sub[:, :, 2] >= 140) & (hsv_sub[:, :, 1] <= 150)).astype(np.uint8)
+            else:
+                box_crop = frame[by0:by1, bx0:bx1]
+                hsv = cv2.cvtColor(box_crop, cv2.COLOR_BGR2HSV)
+                white = ((hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 150)).astype(np.uint8)
+                mask_full[by0:by1, bx0:bx1] = white
 
             # --- OCR 辅助残迹定位：原片当前帧里的非基线文字（模型扭曲残迹），
             #     与运动估计解耦——残迹无论漂到哪都能被盖住（如变焦镜头的碎裂文字）---
@@ -381,6 +399,31 @@ def gate(out, baseline, tmp, dur):
     return ok_all, report
 
 
+def visual_gate(out, bands_px, tmp, dur):
+    """艺术字回退门禁：成片每0.5s帧的白字带对贴字带包络覆盖 ≥0.35，否则失败。"""
+    print('[3] 全片视觉白字带门禁（每 0.5s 一帧）')
+    if not bands_px:
+        print('    WARN: 无白字带框，视觉门禁不可用 -> 按不通过处理')
+        return False, []
+    env = (min(b[1] for b in bands_px) / H - 0.05, max(b[3] for b in bands_px) / H + 0.05)
+    env = (max(0.0, env[0]), min(1.0, env[1]))
+    ok_all = True
+    report = []
+    t = 0.2
+    while t < dur - 0.2:
+        f = tmp / ('vgate_%05d.jpg' % int(round(t * 10)))
+        grab(out, t, f)
+        bands, _meta = visual_text.detect_bands(imread(f))
+        cov = visual_text.coverage(bands, env)
+        status = 'PASS' if cov >= 0.35 else 'FAIL'
+        if status == 'FAIL':
+            ok_all = False
+        report.append((t, status, cov, len(bands)))
+        print('    %.1fs %s coverage=%.2f bands=%d' % (t, status, cov, len(bands)))
+        t += 0.5
+    return ok_all, report
+
+
 def residue_check(out, tmp, a128):
     print('[4] 残迹复查')
     text_white = int((a128 * 1).sum())  # 贴字文字量参考
@@ -411,6 +454,8 @@ def main():
     ap.add_argument('--base-scale', type=float, default=0.85)
     ap.add_argument('--k-follow', type=float, default=0.6)
     ap.add_argument('--ema-a', type=float, default=0.30)
+    ap.add_argument('--bands-file', default=None,
+                    help='艺术字回退：白字带框 JSON(text_bands.json)，残迹检测限定带内')
     ap.add_argument('--no-gate', action='store_true', help='跳过OCR门禁（仅调试）')
     a = ap.parse_args()
 
@@ -419,12 +464,19 @@ def main():
     box = [int(v) for v in a.box.split(',')]
     if len(box) != 4:
         sys.exit('FATAL: --box 格式应为 x0,y0,x1,y1')
+    bands_px = None
+    if a.bands_file:
+        bf = Path(a.bands_file)
+        if bf.exists():
+            with open(str(bf), 'r', encoding='utf-8') as f:
+                bands_px = [tuple(v) for v in json.load(f).get('bands', [])]
+            print('    加载白字带框 %d 个（残迹检测限定带内）' % len(bands_px))
     tmp = out.parent / (out.stem + '_tmp')
     tmp.mkdir(exist_ok=True)
 
     baseline = build_baseline(a.cover)
     if not baseline:
-        print('WARN: 封面基线 OCR 未检出文字，门禁将失效')
+        print('WARN: 封面基线 OCR 未检出文字（艺术字封面），门禁切换为视觉白字带模式')
     print('    baseline:', baseline)
 
     dur = probe_duration(raw)
@@ -432,21 +484,29 @@ def main():
 
     ref_t = a.ref_t
     start_patch = a.start_patch
-    if ref_t is None or start_patch is None:
-        p_ref, p_start = auto_probe(raw, baseline, dur, tmp)
-        ref_t = ref_t or p_ref
-        start_patch = start_patch or p_start
+    if baseline:
+        if ref_t is None or start_patch is None:
+            p_ref, p_start = auto_probe(raw, baseline, dur, tmp)
+            ref_t = ref_t or p_ref
+            start_patch = start_patch or p_start
+    else:
+        # 无 OCR 基线：固定从 0.5s 开始贴字，全程保留
+        ref_t = ref_t or 0.5
+        start_patch = start_patch or 0.5
     print('    ref_t=%.2f start_patch=%.2f' % (ref_t, start_patch))
 
     sm = estimate_motion(raw, ref_t, start_patch, dur, tmp)
     n_frames, n_patched, tw, th, a128 = composite(
         raw, out, text_png, box, sm, start_patch,
-        a.base_scale, a.k_follow, a.ema_a, baseline)
+        a.base_scale, a.k_follow, a.ema_a, baseline, bands_px)
 
     ok_all = True
     report = []
-    if not a.no_gate and baseline:
-        ok_all, report = gate(out, baseline, tmp, dur)
+    if not a.no_gate:
+        if baseline:
+            ok_all, report = gate(out, baseline, tmp, dur)
+        else:
+            ok_all, report = visual_gate(out, bands_px, tmp, dur)
         residue_check(out, tmp, a128)
 
     contact = out.parent / (out.stem + '_6帧.jpg')
