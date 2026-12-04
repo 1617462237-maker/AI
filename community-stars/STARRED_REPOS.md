@@ -38,3 +38,34 @@
 | awesome-short-drama-skills | 待操作 | 待 Fork | 待下载 |
 
 > ⚠️ GitHub 账号 `1617462237-maker` 为新账号，Star/Fork 权限需在 GitHub 网页端手动操作。Clone 因网络代理限制暂未完成。
+
+---
+
+## 2026-12-04 新增：投流 5 个 Skill 来源仓库
+
+### 5. swaylq/master-skill
+**short-video-ads-master（素材诊断器）** —— 短视频投流 Master OS，按“前三秒卖点 / 钩子 / 真人感 / 转化引导”四项打分
+- 🔗 https://github.com/swaylq/master-skill
+- 📝 本地备份：`short-video-ads-master/`
+
+### 6. westng/ocean-watch
+**OceanWatch** —— 巨量引擎官方 API 本地授权、盯盘、批量建计划，写入需本机确认
+- 🔗 https://github.com/westng/ocean-watch
+- 📝 MIT；本地备份：`ocean-watch/`
+
+### 7. aronhy/marketing-skill-hub
+**出海营销技能库** —— 13 个子技能覆盖增长计划、投放策略、文案、复盘、冷邮件等
+- 🔗 https://github.com/aronhy/marketing-skill-hub
+- 📝 CC BY-NC 4.0（不可打包转售）；本地备份：`marketing-skill-hub/`
+
+### 8. hyperfx-ai/marketing-skills
+**meta-ads-library** —— Meta 广告库竞品调研，依赖 Hyper MCP
+- 🔗 https://github.com/hyperfx-ai/marketing-skills
+- 📝 MIT；本地备份：`meta-ads-library/`
+
+### 9. gomarble-ai/marketing-agent
+**GoMarble** —— 60 个广告账户诊断/复盘/建计划技能，依赖 GoMarble MCP，改动需批准
+- 🔗 https://github.com/gomarble-ai/marketing-agent
+- 📝 MIT；本地备份：`gomarble/`
+
+> 以上 5 个仓库已下载源码并完成安全扫描，安装到 `~/.workbuddy/skills/`；GitHub Star/Fork 需账号授权后手动操作。
