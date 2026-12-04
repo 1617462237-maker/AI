@@ -1,0 +1,125 @@
+# 易创平台 API 与模型通道（实测结论）
+
+所有请求前缀：`https://ec.adsl.cn/prod-api`
+认证：`Authorization: Bearer <Admin-Token>`（从网页登录后复制，存 `jwt.txt`）
+
+## 1. 复刻任务端点
+
+| 用途 | 方法 | 路径 |
+|---|---|---|
+| 建复刻任务 | POST | `/tool/video-replica` |
+| 查任务快照 | GET | `/tool/video-replica/{task_id}` |
+| 读/写分镜表 | GET / PUT | `/tool/video-replica/{task_id}/shots` |
+| 触发生成 | POST | `/tool/video-replica/{task_id}/generate` |
+| 采用输出 | POST | `/tool/video-replica/{task_id}/outputs/adopt` |
+| 保存到素材库 | POST | `/tool/video-replica/{task_id}/outputs/save` |
+| 素材详情（取直链） | GET | `/material/{materialId}` |
+
+### 建任务 body
+
+```json
+{
+  "materialId": "<源视频素材ID>",
+  "referenceImageMaterialId": "<参考图素材ID>",
+  "taskName": "任务名",
+  "aspectRatio": "720x1280",
+  "textModel": "qwen4-max",
+  "transcriptModel": "qwen4-max",
+  "visionModel": "qwen4-max",
+  "generateModel": "doubao-seedance-2-0-mini"
+}
+```
+
+缺 `textModel/transcriptModel/visionModel` 任一 → `422`。
+
+### 生成 body
+
+```json
+{ "generateModel": "doubao-seedance-2-0-mini", "generateShotIndexes": [6] }
+```
+
+`generateShotIndexes` 省略 = 全部镜头；单镜重试就传单元素数组。
+
+### 保存响应取 mapping
+
+`POST /outputs/save` 的响应里，`data.updated` 是 `outputId → materialId` 列表：
+
+```json
+{ "data": { "updated": [ { "outputId": "2128...", "materialId": "2128..." } ] } }
+```
+
+**不要手工猜 outputId**——重试过的镜头 outputId 会变，导致映射错位。`save` 是幂等的，直接重跑一次拿全量映射。
+
+## 2. 任务状态机
+
+```
+created → parsing → awaiting_storyboard → awaiting_generate → generating → completed
+                 ↘ failed / cancelled
+```
+
+- 分镜落库后的状态是 **`awaiting_generate`**（不是 `awaiting_generation`）。
+- 轮询目标建议：`awaiting_storyboard,failed,cancelled`。
+- **快照覆盖坑**：`GET /{task_id}` 存下的快照会覆盖 `create` 时的响应，所以 taskId 一律从快照 `data.taskId` 取。
+
+## 3. 平台硬约束
+
+| 约束 | 值 | 后果 |
+|---|---|---|
+| 单镜时长 | 4–15 秒 | <4 或 >15 不落库，`planVersion=0` |
+| 自动切分 | 提交分镜后平台按自己节奏重切 | 总时长被拉长（7 镜 30 秒被切成 36 秒） |
+| 纠正方式 | `PUT /{task_id}/shots` 重写整张分镜表 | 用 `rc.py force` |
+| 下载直链 | `resultUrl` 直接 GET → 403 | 必须 `save` 后走 `/material/{id}` 拿 repository 直链 |
+
+## 4. 模型通道实测
+
+### 视觉 / 文本（OpenAI 兼容 `/v1/chat/completions`）
+
+| 模型 | 结论 |
+|---|---|
+| `qwen4-max` | ✅ 主用，图片理解稳定 |
+| `qwen3.8-max` | ✅ 备用，可用 |
+| `deepseek-*` | ❌ 网关会剥掉图片，等于纯文本 |
+| `gpt-*` | ❌ 403（额度） |
+| `glm-*` | ❌ 503 |
+| `qwen3.7-max` | ❌ 400 |
+
+所以三版候选**不要找第三个模型**，用同一模型换写作视角（忠实还原 / 情绪强化 / 镜头语言）。
+
+### 图片输入限制
+
+- 单帧 ≤ 2MiB，单次 ≤ 50 张。
+- 超限报 `image dimensions exceed max allowed size`。
+- 一律喂 `frames/small/`（360×640，q:v 4），原图只在需要细节时单独看。
+
+### 生成模型
+
+默认 `doubao-seedance-2-0-mini`（Seedance 2.0 mini）。
+
+## 5. 复刻剧本格式
+
+平台按"场"解析，每场对应一个分镜。写法：
+
+```
+第1场｜标题｜室内固定机位
+0.0-2.0秒：画面描述……
+2.0-4.0秒：画面描述……
+```
+
+- 时间码写在正文里，单位秒，覆盖整镜时长。
+- 人物统一写 `@图片1`，对应 `referenceImageMaterialId`。
+- 不要留 `{}` 占位符，不要出现 `@图片1@图片1`。
+- 每镜只描述**看得见的画面**：机位、景别、主体动作、道具、光线、色调、衔接方式（硬切/连续）。
+
+## 6. 上传素材
+
+分片上传流程见 `e-create-video-replica` Skill。本项目可复用的做法：源片和参考图先上传拿到 materialId，再建复刻任务。
+
+## 7. 常见错误
+
+| 错误 | 原因 | 处理 |
+|---|---|---|
+| `401` | 网页重新登录顶掉了会话 | 重新复制 Admin-Token 到 `jwt.txt` |
+| `422` 缺模型 | create 没带三个 model 字段 | 补齐 |
+| `planVersion=0` | 有镜头时长越界 | 回 S3 调整 |
+| 某个 traceId 生成失败 | 模型服务瞬时异常 | `retry <镜号>` |
+| 下载 `403` | 用了 resultUrl | `save` → `material` |
