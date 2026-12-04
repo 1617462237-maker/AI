@@ -25,8 +25,12 @@ SCRIPT_DIR = os.path.join(SKILL_DIR, "scripts")
 
 # 视觉模型通道（实测结论见 references/api.md）
 VISION_MODELS = ["qwen4-max", "qwen3.8-max"]
-TEXT_MODELS = ["qwen4-max", "qwen3.8-max"]
+# 注意：TEXT_MODELS 用于平台侧建任务（textModel/visionModel 会做可调用校验），
+# 与本地视觉分析用的模型不是同一套白名单。实测平台侧可用 deepseek-flash。
+PLATFORM_TEXT_MODELS = ["deepseek-flash"]
+TEXT_MODELS = PLATFORM_TEXT_MODELS
 DEFAULT_GEN_MODEL = "doubao-seedance-2-0-mini"
+TRANSCRIPT_MODELS = ["qwen-audio-3.0-asr-flash"]   # 建任务期会校验可调用，实测此模型可用
 
 MIN_SHOT_DUR, MAX_SHOT_DUR = 4, 15
 
@@ -86,7 +90,11 @@ def jwt(work):
 def api(method, path, work, body=None, timeout=60, raw=False):
     url = BASE + path if path.startswith("/") else path
     data = None
-    headers = {"Authorization": "Bearer " + jwt(work), "Content-Type": "application/json"}
+    # 对象存储直链（非平台域名）不能带 Bearer，否则 OBS 报 Unsupported Authorization Type
+    is_ext = not (path.startswith("/") or url.startswith(BASE))
+    headers = {"Content-Type": "application/json"}
+    if not is_ext:
+        headers["Authorization"] = "Bearer " + jwt(work)
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -183,6 +191,34 @@ def cmd_frames(work, video, fps=5, width=360):
 
 # ---------------------------------------------------------------- S2 逐帧视觉分析
 
+def model_cfg(mid):
+    """读 ~/.workbuddy/models.json 取模型通道配置"""
+    path = os.path.expanduser("~/.workbuddy/models.json")
+    try:
+        arr = json.load(open(path, encoding="utf-8"))
+    except Exception as e:
+        die("读不到 models.json: %r" % e)
+    for m in arr:
+        if m.get("id") == mid:
+            return m
+    die("models.json 里没有模型 %s" % mid)
+
+
+def model_chat(mid, content, max_tokens=1500, timeout=240):
+    """直连模型 OpenAI 兼容端点（与易创平台 BASE 无关）"""
+    cfg = model_cfg(mid)
+    body = {"model": mid,
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_tokens,
+            "temperature": 0.3}
+    req = urllib.request.Request(
+        cfg["url"], data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": "Bearer " + cfg["apiKey"],
+                 "Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
 def vision_chat(work, images, prompt, model=None, max_tokens=1500, retries=2):
     """images: [(label, path)] —— 自动走缩略图；返回模型文本"""
     import base64
@@ -200,12 +236,7 @@ def vision_chat(work, images, prompt, model=None, max_tokens=1500, retries=2):
     for m in models:
         for attempt in range(retries + 1):
             try:
-                resp = api("POST", "/v1/chat/completions", work, {
-                    "model": m,
-                    "messages": [{"role": "user", "content": content}],
-                    "max_tokens": max_tokens,
-                    "temperature": 0.3,
-                }, timeout=180)
+                resp = model_chat(m, content, max_tokens)
                 return resp["choices"][0]["message"]["content"].strip()
             except SystemExit:
                 raise
@@ -496,18 +527,23 @@ def extract_task_id(resp):
 
 
 def cmd_create(work, video_mid, ref_mid, name, model=DEFAULT_GEN_MODEL, ratio="720x1280"):
-    if not video_mid or not ref_mid:
-        die("必须提供 --video 与 --ref-image 的 materialId")
+    """建复刻任务。video_mid 是输入视频的素材 id（整数，字段名 videoId）。
+    参考图在建任务期不收，改由 submit 阶段通过 referenceImageIds + characterRefMapping 传入。"""
+    if not video_mid:
+        die("必须提供 --video 的素材 id（先跑上传拿 materialId）")
     body = {
-        "materialId": video_mid,
-        "referenceImageMaterialId": ref_mid,
         "taskName": name,
-        "aspectRatio": ratio,
+        "mode": "replica",
+        "videoId": int(video_mid),
         "textModel": TEXT_MODELS[0],
-        "transcriptModel": TEXT_MODELS[0],
-        "visionModel": VISION_MODELS[0],
-        "generateModel": model,
+        "transcriptModel": TRANSCRIPT_MODELS[0],
+        "visionModel": PLATFORM_TEXT_MODELS[0],
+        "resolution": "720p",
+        "ratio": "9:16",
     }
+    write_json(wpath(work, "create_body.json"), body)
+    if ref_mid:
+        write_json(wpath(work, "ref.json"), {"referenceImageId": int(ref_mid)})
     resp = api("POST", "/tool/video-replica", work, body, timeout=120)
     tid = extract_task_id(resp)
     write_json(wpath(work, "create_resp.json"), resp)
@@ -529,7 +565,7 @@ def cmd_poll(work, targets=None, interval=10, timeout=1800):
     targets = set((targets or "awaiting_storyboard,failed,cancelled").split(","))
     start = time.time()
     while True:
-        resp = api("GET", "/tool/video-replica/%s" % tid, work, timeout=60)
+        resp = api("GET", "/task/%s" % tid, work, timeout=60)
         write_json(wpath(work, "task.json"), resp.get("data") or resp)
         data = resp.get("data") or {}
         status = data.get("status") or ""
@@ -551,6 +587,10 @@ def cmd_submit(work, role_name="围裙女子"):
     rows = read_json(wpath(work, "shots.json")) or []
     if not rows:
         die("缺少 shots.json")
+    ref = read_json(wpath(work, "ref.json"), {})
+    ref_ids = [ref["referenceImageId"]] if ref.get("referenceImageId") else []
+    mapping = (read_json(wpath(work, "ref.json"), {}).get("characterRefMapping")
+               or ({role_name: 1} if ref_ids else {}))
     shots = []
     for r in rows:
         body = read_text(wpath(work, "judge", "shot%d" % r["index"], "final_script.txt")).strip()
@@ -559,14 +599,49 @@ def cmd_submit(work, role_name="围裙女子"):
         body = body.replace(role_name, "@图片1")
         shots.append({
             "shotIndex": r["index"],
-            "duration": int(r["dur"]),
+            "durationSec": int(r["dur"]),
             "script": body,
             "title": r["title"],
+            "model": DEFAULT_GEN_MODEL,
         })
-    resp = api("PUT", "/tool/video-replica/%s/shots" % tid, work,
-               {"shots": shots}, timeout=180)
+    body = {"shots": shots}
+    # planVersion 必填且 ≥1，取任务当前版本（乐观锁）；未初始化时用 1
+    st = read_json(wpath(work, "task.json"), {})
+    vr = (st.get("videoReplica") or {}) if isinstance(st.get("videoReplica"), dict) else {}
+    body["planVersion"] = max(1, int(vr.get("planVersion") or 1))
+    if ref_ids:
+        # 参考图走独立端点先落库（顺序即 @图片N 编号），再写分镜
+        r1 = api("PUT", "/tool/video-replica/%s/references" % tid, work,
+                 {"referenceImageIds": ref_ids, "characterRefMapping": mapping}, timeout=120)
+        write_json(wpath(work, "refs_resp.json"), r1)
+        print("参考图已落库: %s -> %s" % (ref_ids, r1.get("code")))
+    resp = api("PUT", "/tool/video-replica/%s/shots" % tid, work, body, timeout=180)
     write_json(wpath(work, "submit_resp.json"), resp)
-    print("已提交 %d 镜分镜" % len(shots))
+    print("已提交 %d 镜分镜（参考图 %s，映射 %s）" % (len(shots), ref_ids, mapping))
+    return resp
+
+
+def cmd_storyboard(work, role_name="围裙女子", model=None):
+    """段2·开始分镜：提交完整剧本 + 有序参考图列表，派发分镜（产出新方案版本）。
+    shots 表在此之后才存在，随后用 force 覆盖时长。"""
+    tid = get_task(work)
+    script = read_text(wpath(work, "storyboard_final.txt")).strip()
+    if not script:
+        die("缺少 storyboard_final.txt，先跑 build")
+    ref = read_json(wpath(work, "ref.json"), {})
+    ref_ids = [ref["referenceImageId"]] if ref.get("referenceImageId") else []
+    body = {
+        "script": script,
+        "resolution": "720p",
+        "ratio": "9:16",
+        "storyboardModel": model or DEFAULT_GEN_MODEL,
+    }
+    if ref_ids:
+        body["referenceImageIds"] = ref_ids
+        body["characterRefMapping"] = ref.get("characterRefMapping") or {role_name: 1}
+    resp = api("POST", "/tool/video-replica/%s/storyboard" % tid, work, body, timeout=300)
+    write_json(wpath(work, "storyboard_resp.json"), resp)
+    print("已派发分镜: code=%s msg=%s" % (resp.get("code"), resp.get("msg")))
     return resp
 
 
@@ -582,12 +657,28 @@ def cmd_force(work, role_name="围裙女子"):
 def cmd_generate(work, indexes=None, model=None):
     tid = get_task(work)
     t = read_json(wpath(work, "task.json"), {})
-    body = {"generateModel": model or t.get("model") or DEFAULT_GEN_MODEL}
-    if indexes:
-        body["generateShotIndexes"] = [int(x) for x in str(indexes).split(",")]
+    vr = t.get("videoReplica") or {}
+    pv = int(vr.get("planVersion") or 1)
+    cur = vr.get("shots") or []
+    body = {
+        "resolution": "720p",
+        "ratio": "9:16",
+        "planVersion": pv,
+    }
+    # shots 会整份替换当前版本的分镜行：原样回传平台切好的表，避免丢 RT 参数
+    body["shots"] = [{
+        "shotIndex": s["shotIndex"],
+        "durationSec": int(s["durationSec"]),
+        "title": s.get("title") or "",
+        "model": model or s.get("model") or DEFAULT_GEN_MODEL,
+        "script": s.get("script") or "",
+    } for s in cur]
+    idx = ([int(x) for x in str(indexes).split(",")] if indexes
+           else [s["shotIndex"] for s in cur])
+    body["generateShotIndexes"] = idx
     resp = api("POST", "/tool/video-replica/%s/generate" % tid, work, body, timeout=180)
     write_json(wpath(work, "generate_resp.json"), resp)
-    print("已触发生成: %s" % (body.get("generateShotIndexes") or "全部镜头"))
+    print("已触发生成 planVersion=%d 镜头=%s code=%s" % (pv, idx, resp.get("code")))
     return resp
 
 
@@ -598,39 +689,80 @@ def cmd_retry(work, index, model=None):
 
 # ---------------------------------------------------------------- S7 采用 / 保存 / 下载 / 拼接
 
+def _latest_outputs(work):
+    """从 task.json 取最新产出，按 shot_index 归组，每镜取最后一条（最新生成的）。"""
+    d = read_json(wpath(work, "task.json"), {}) or {}
+    pv = int((d.get("videoReplica") or {}).get("planVersion") or 1)
+    by_shot = {}
+    for o in (d.get("outputs") or []):
+        p = o.get("params") or {}
+        si = p.get("shot_index") or o.get("shotIndex")
+        if si is None:
+            continue
+        by_shot.setdefault(int(si), []).append(o)
+    latest = {}
+    for si, lst in by_shot.items():
+        latest[si] = lst[-1]
+    return pv, latest
+
+
 def cmd_adopt(work, indexes=None):
+    """PUT /outputs/adopt：items=[{shotIndex, outputId}]，必须带 planVersion。"""
     tid = get_task(work)
-    body = {}
-    if indexes:
-        body["shotIndexes"] = [int(x) for x in str(indexes).split(",")]
-    resp = api("POST", "/tool/video-replica/%s/outputs/adopt" % tid, work, body, timeout=180)
+    pv, latest = _latest_outputs(work)
+    want = ([int(x) for x in str(indexes).split(",")] if indexes else sorted(latest))
+    items = []
+    for si in want:
+        o = latest.get(si)
+        if not o:
+            print("★ 镜头 %d 无产出，跳过" % si)
+            continue
+        items.append({"shotIndex": si, "outputId": int(o["outputId"])})
+    if not items:
+        die("没有可采用的产出")
+    resp = api("PUT", "/tool/video-replica/%s/outputs/adopt" % tid, work,
+               {"planVersion": pv, "items": items}, timeout=180)
     write_json(wpath(work, "adopt_resp.json"), resp)
-    print("已采用: %s" % json.dumps(resp.get("data", {}), ensure_ascii=False)[:300])
+    write_json(wpath(work, "adopt_map.json"), {str(i["shotIndex"]): i["outputId"] for i in items})
+    print("已采用 %d 镜: %s" % (len(items), items))
     return resp
 
 
 def cmd_save(work, prefix="小剧场复刻", indexes=None):
+    """POST /outputs/save：按采用结果批量保存到素材库，取 data.updated 建映射。"""
     tid = get_task(work)
-    body = {"namePrefix": prefix}
-    if indexes:
-        body["shotIndexes"] = [int(x) for x in str(indexes).split(",")]
-    resp = api("POST", "/tool/video-replica/%s/outputs/save" % tid, work, body, timeout=180)
+    _, latest = _latest_outputs(work)
+    amap = read_json(wpath(work, "adopt_map.json"), {}) or {}
+    want = ([int(x) for x in str(indexes).split(",")] if indexes
+            else [int(k) for k in amap] or sorted(latest))
+    oids = []
+    for si in want:
+        oid = amap.get(str(si)) or (latest.get(si) or {}).get("outputId")
+        if oid:
+            oids.append(int(oid))
+    if not oids:
+        die("没有可保存的产出")
+    body = {"outputIds": oids, "namePrefix": prefix}
+    resp = api("POST", "/tool/video-replica/%s/outputs/save" % tid, work, body, timeout=300)
     write_json(wpath(work, "save_resp.json"), resp)
-    # data.updated: [{outputId, materialId}] 或 dict
-    updated = ((resp.get("data") or {}).get("updated")) or []
+    # 响应结构：data.saved=[{outputId,materialId,name}]（首次保存）；
+    # 已保存过的会进 data.updated，未变的进 data.skipped。三处都收。
+    data = resp.get("data") or {}
     matmap = {}
-    if isinstance(updated, dict):
-        matmap = updated
-    else:
-        for it in updated:
+    for key in ("saved", "updated"):
+        v = data.get(key) or []
+        if isinstance(v, dict):
+            v = [{"outputId": k, "materialId": val} for k, val in v.items()]
+        for it in v:
             oid = it.get("outputId") or it.get("id")
             mid = it.get("materialId")
             if oid and mid:
                 matmap[str(oid)] = str(mid)
     write_json(wpath(work, "matmap.json"), matmap)
-    print("保存完成，outputId→materialId 共 %d 条" % len(matmap))
-    for k, v in matmap.items():
-        print("  %s → %s" % (k, v))
+    print("保存 %d 条产出，outputId→materialId 共 %d 条" % (len(oids), len(matmap)))
+    for si in sorted(want):
+        oid = amap.get(str(si))
+        print("  镜%d output=%s → material=%s" % (si, oid, matmap.get(str(oid))))
     if not matmap:
         print("★ 未解析到映射，请检查 save_resp.json 的 data.updated 结构")
     return matmap
@@ -638,26 +770,24 @@ def cmd_save(work, prefix="小剧场复刻", indexes=None):
 
 def cmd_material(work, out_dir="segments"):
     matmap = read_json(wpath(work, "matmap.json"), {}) or {}
-    rows = read_json(wpath(work, "shots.json")) or []
-    outs = read_json(wpath(work, "save_resp.json"), {})
-    # 尝试从 save 响应按顺序取 materialId
-    seq = []
-    data = (outs or {}).get("data") or {}
-    updated = data.get("updated") or []
-    if isinstance(updated, list):
-        for it in updated:
-            mid = it.get("materialId")
+    amap = read_json(wpath(work, "adopt_map.json"), {}) or {}
+    # 优先按「镜号 → 采用 outputId → materialId」对齐，保证 shot1.mp4 就是第 1 镜
+    pairs = []
+    if amap and matmap:
+        for si in sorted(int(k) for k in amap):
+            oid = str(amap[str(si)])
+            mid = matmap.get(oid)
             if mid:
-                seq.append(str(mid))
-    if not seq:
-        seq = list(matmap.values())
-    if not seq:
+                pairs.append((si, str(mid)))
+    if not pairs:
+        pairs = [(i, str(m)) for i, m in enumerate(matmap.values(), 1)]
+    if not pairs:
         die("没有 materialId，先跑 save")
 
     d = wpath(work, out_dir)
     os.makedirs(d, exist_ok=True)
     got = []
-    for i, mid in enumerate(seq, 1):
+    for si, mid in pairs:
         info = api("GET", "/material/%s" % mid, work, timeout=60)
         md = info.get("data") or info
         url = (md.get("repository") or md.get("url") or md.get("fileUrl")
@@ -665,13 +795,13 @@ def cmd_material(work, out_dir="segments"):
         if not url:
             print("★ materialId %s 无直链: %s" % (mid, json.dumps(md, ensure_ascii=False)[:300]))
             continue
-        fp = os.path.join(d, "shot%d.mp4" % i)
-        print("下载 镜%d ← %s" % (i, url[:120]))
+        fp = os.path.join(d, "shot%d.mp4" % si)
+        print("下载 镜%d ← %s" % (si, url[:120]))
         raw = api("GET", url, work, timeout=300, raw=True)
         with open(fp, "wb") as f:
             f.write(raw)
         m = probe_media(fp)
-        got.append({"index": i, "materialId": mid, "file": fp,
+        got.append({"index": si, "materialId": mid, "file": fp,
                     "duration": m["duration"], "size": os.path.getsize(fp)})
         print("  → %s  %.2f 秒  %.1fMB" % (fp, m["duration"], os.path.getsize(fp) / 1048576))
     write_json(wpath(work, "segments.json"), got)
@@ -808,6 +938,8 @@ def main():
     p = sub.add_parser("poll"); p.add_argument("work")
     p.add_argument("--targets"); p.add_argument("--interval", type=int, default=10)
     p.add_argument("--timeout", type=int, default=1800)
+    p = sub.add_parser("storyboard"); p.add_argument("work")
+    p.add_argument("--role-name", default="围裙女子"); p.add_argument("--model")
     p = sub.add_parser("submit"); p.add_argument("work"); p.add_argument("--role-name", default="围裙女子")
     p = sub.add_parser("force"); p.add_argument("work"); p.add_argument("--role-name", default="围裙女子")
     p = sub.add_parser("generate"); p.add_argument("work")
@@ -835,6 +967,7 @@ def main():
     elif c == "build": cmd_build(a.work, a.role_name, a.ref, a.out_name)
     elif c == "create": cmd_create(a.work, a.video, a.ref_image, a.name, a.model, a.ratio)
     elif c == "poll": cmd_poll(a.work, a.targets, a.interval, a.timeout)
+    elif c == "storyboard": cmd_storyboard(a.work, a.role_name, a.model)
     elif c == "submit": cmd_submit(a.work, a.role_name)
     elif c == "force": cmd_force(a.work, a.role_name)
     elif c == "generate": cmd_generate(a.work, a.indexes, a.model)
