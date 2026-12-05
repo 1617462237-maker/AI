@@ -173,20 +173,48 @@ def classify(rc: int, text: str, timed_out: bool) -> tuple[int, str]:
     return 1, "error"
 
 
+def compare_prev(prev: dict | None) -> str:
+    """环比文案。上次运行不是昨天时，不做差值比较——中间漏跑几天会把累计差值说成单日变化。"""
+    if not prev:
+        return ""
+    last_date = prev.get("date")
+    if not last_date:
+        return ""
+    try:
+        last = datetime.strptime(str(last_date), "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    today = datetime.now().date()
+    gap = (today - last).days
+    if gap == 0:
+        return "（今日已跑过一次）"
+    if gap == 1:
+        return "（较昨日）"
+    return f"（距上次运行 {gap} 天，{last_date}）"
+
+
 def broadcast(data: dict, prev: dict | None, code: str) -> str:
     balance = data.get("balance")
+    prev_note = compare_prev(prev)
     delta = None
-    if balance is not None and prev and isinstance(prev.get("balance"), int):
+    if balance is not None and prev and isinstance(prev.get("balance"), int) and prev_note in ("（较昨日）", "（今日已跑过一次）"):
         delta = balance - prev["balance"]
 
     lines = []
     if balance is not None:
-        delta_txt = f"（较上次 {delta:+d}）" if delta is not None else ""
+        if delta is not None:
+            delta_txt = f"（较上次 {delta:+d}）"
+        else:
+            delta_txt = prev_note
         lines.append(f"积分余额：{balance} 分{delta_txt}")
     else:
         lines.append("积分余额：未打印")
 
-    lines.append(f"今日记录：{data.get('today') or '未打印'}")
+    today_txt = data.get("today") or "未打印"
+    month_days = data.get("month_days")
+    if "已记录" in today_txt and month_days == 0:
+        today_txt += "（自然月/自然周已归零，非断签）"
+    lines.append(f"今日记录：{today_txt}")
 
     if data.get("streak"):
         lines.append(f"连续登录：{data['streak']}")
@@ -201,20 +229,27 @@ def broadcast(data: dict, prev: dict | None, code: str) -> str:
         gap_parts.append(f"活动剩余 {data['days_left']} 天，{tail}")
     lines.append("下一档缺口：" + ("；".join(gap_parts) if gap_parts else "未打印"))
 
+    claimed = [a for a in data.get("auto_actions", []) if "领取" in a]
+    sent = [a for a in data.get("auto_actions", []) if "派出" in a]
+    skipped = [a for a in data.get("auto_actions", []) if "跳过" in a]
+
+    # 旅行状态是签到前的快照；若本次刚派出新行程，用派出结果覆盖，避免同一次输出里新旧状态混排。
     travel = [data.get("travel_status") or "未打印"]
-    if data.get("destination"):
-        travel.append(data["destination"])
+    dispatched = False
+    if sent and "旅行中" not in travel[0]:
+        loc = re.search(r"前往【(.+?)】", sent[0])
+        travel[0] = f"已出发（{loc.group(1)}）" if loc else "已出发"
+        dispatched = True
+    if data.get("destination") and not (dispatched and data["destination"] in travel[0]):
+        travel.append(f"地点 {data['destination']}")
     if data.get("travel_eta"):
         travel.append(f"倒计时 {data['travel_eta']}")
     if data.get("travel_reward") is not None:
-        travel.append(f"可领 {data['travel_reward']} 分")
+        travel.append(f"可领积分 {data['travel_reward']} 分")
     if data.get("travel_cap"):
         travel.append(data["travel_cap"])
     lines.append("旅行：" + "｜".join(travel))
 
-    claimed = [a for a in data.get("auto_actions", []) if "领取" in a]
-    sent = [a for a in data.get("auto_actions", []) if "派出" in a]
-    skipped = [a for a in data.get("auto_actions", []) if "跳过" in a]
     result_parts = [
         claimed[0] if claimed else "无奖励可领",
         sent[0] if sent else (skipped[0] if skipped else (data.get("travel_cap") or "未派遣")),
