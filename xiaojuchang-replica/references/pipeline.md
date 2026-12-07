@@ -209,10 +209,15 @@ python scripts/rc.py stable   <work> --out "<work>/cut.mp4"
 用户口径：**口播说英语、字幕也是英语，但字幕只给 .srt，画面里一个字都不许出现。**
 
 ```bash
-python scripts/rc.py dub  <work> --video "<work>/cut.mp4" --out "<work>/final.mp4" --lang en
-python scripts/rc.py subs <work> --out "<work>/subs_en.srt" --lang en
+python scripts/rc.py sync   <work> --video "<work>/cut.mp4"   # 口型对位闸门
+python scripts/rc.py dub    <work> --video "<work>/cut.mp4" --out "<work>/final.mp4" --lang en
+python scripts/rc.py subs   <work> --out "<work>/subs_en.srt" --lang en
 python scripts/rc.py stable <work> --out "<work>/final.mp4"
 ```
+
+**`sync` 判定口径（v2.1）**：先用 `select='gt(scene,0.35)'` 找出成片所有切点，再抽帧问视觉模型"这句台词期间画面里有没有人张嘴说话"。两条硬失败：
+① 台词右端越过切点（声音还在说、画面已切走）；② 台词期间画面没人说话（脸闭着嘴 / 只有手 / 只有界面）。
+`--fix` 把台词吸附到所在画面段开头；`--allow-vo` 只给整条确实是旁白的片子用。
 
 `dialogue.json` 是唯一台词源，时间码一律写成片时间轴（源片时间码 ÷ 倍率）：
 

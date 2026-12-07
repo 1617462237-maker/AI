@@ -103,7 +103,22 @@ RULES: list[Rule] = [
          5, "high", "删掉慢速词。动作要么猛、要么快、要么干脆不动；写了'缓'模型就给你磨"),
     Rule("A1", "拖沓连词", r"逐渐|渐渐|慢慢开始|缓缓开始|一点一点",
          4, "mid", "动作起势要干脆：直接写第一下，不要'逐渐'"),
+
+    # P · 物理与真人动作（v2.1）—— 动作假的两个直接来源：无重量的位移、没有受力与收势
+    Rule("P1", "无重量位移", r"漂浮|悬浮|滑行|匀速|平滑地|无声地(移动|滑)|整体(平移|移动|滑动)|像被?托着|飘过去|飘进来",
+         6, "high", "位移必须有来源与去处：脚蹬地、手撑台面、身体前倾；写明支撑点与摩擦，不能整体平移"),
+    Rule("P2", "慢动作升格", r"慢动作|慢镜头|升格|子弹时间|时间(仿佛|好像)?(静止|凝固)|定格(一般|般)",
+         8, "high", "真人实拍不升格。用正常速度的两拍动作（起势→落点），节奏靠剪辑不靠放慢"),
+    Rule("P3", "橡皮人关节", r"身体(以|呈).{0,6}(角度|弧度)弯|关节(反向|反折)|腰(部)?直接(转|扭)过|头(部)?直接转(到|向)(背后|身后)",
+         6, "high", "关节有活动范围：转身要带肩胯、上身先动下身跟；写清哪只脚吃力、哪侧先动"),
 ]
+
+# 物理线索：出现任意一个，说明这句话写了“力”而不只是“位”（重心、支撑、受力、惯性、次级动态）
+PHYS_CUES = (r"重心|支撑|蹬|踩实|发力|惯性|反作用|形变|凹陷|回弹|震颤|晃动|颤抖|水花|溅|"
+             r"尘|灰|衣摆|衣角|发丝|头发(被|向|甩|飘|扫)|绷紧|前倾|后坐|踉跄|打滑|"
+             r"压(下|弯|低)|反弹|下坠|坠落|砸|撞|摩擦|顺势|收势|滞后")
+PHYS_RE = re.compile(PHYS_CUES)
+TALK_RE = re.compile(r"台词|说完|念出|开口(说|讲)|对白|说出这句话|嘴唇?微动")
 
 COMPILED = [(r, re.compile(r.regex)) for r in RULES]
 
@@ -324,6 +339,28 @@ def scan_shot(index: int, title: str, script: str) -> ShotReport:
                              "%.1f-%.1f秒 只有机位运动，无主体动作" % (s["start"], s["end"]),
                              "机位动不等于画面有事件；补一个可见动作，或改成机位固定", 6))
                 break
+
+        # v2.1 · S1 台词镜拆镜：说话这一镜一旦分拍，模型会切成 2–3 个子镜头，
+        # 声音落在没有嘴的近景/屏幕上，听感就是"声音和画面对不上"
+        if TALK_RE.search(script) and len(timed) >= 2:
+            rep.structure.append(
+                SegIssue("S1", "台词镜拆镜",
+                         "这一镜有台词，却分了 %d 条时间码（会被切成多个子镜头）" % len(timed),
+                         "说话镜必须单镜连续：一条时间码写满整镜、不切屏幕不切手部，"
+                         "并在正文写明'持续说话 3 秒以上、全程不切镜'", 12))
+
+        # v2.1 · P4 动作缺物理细节：全是"抬手/转身"，没有一个受力或收势
+        acted = [s for s in timed if BODY_RE.search(CAMERA_CLAUSE_RX.sub("", s["text"]))]
+        if len(acted) >= 2:
+            phys = [s for s in acted if PHYS_RE.search(s["text"])]
+            ratio = len(phys) / len(acted)
+            if ratio < 0.4:
+                rep.structure.append(
+                    SegIssue("P4", "动作无物理",
+                             "%d 条动作里只有 %d 条写了受力/重心/收势（%.0f%%）"
+                             % (len(acted), len(phys), ratio * 100),
+                             "每个动作写三拍：预备（重心下沉、支撑脚踩实）→ 发力（接触点形变、反作用）"
+                             "→ 收势（惯性带出的跟随、衣摆发丝滞后）；只写'抬手抬手'模型就给你飘", 6))
     elif segs:
         # 整镜只有一个「起幅/全程」段落，没有秒数 —— 平台拿不到分拍，只能生成一条连续画面
         rep.structure.append(
@@ -387,7 +424,8 @@ def build_directives(rep: ShotReport) -> list[str]:
     by_code = {}
     for h in rep.hits + rep.structure:
         by_code.setdefault(h.code, []).append(h)
-    for code in ["D1", "D3", "A1", "A2", "A3", "A4", "D5", "D7", "D6", "D4", "D8", "D9", "L2", "L3", "L1", "L4", "L5"]:
+    for code in ["D1", "D3", "A1", "A2", "A3", "A4", "S1", "P1", "P2", "P3", "P4",
+                 "D5", "D7", "D6", "D4", "D8", "D9", "L2", "L3", "L1", "L4", "L5"]:
         if code in by_code:
             d.append("%s %s：%s" % (code, by_code[code][0].name, by_code[code][0].hint))
     if rep.static_segs and rep.seg_count:

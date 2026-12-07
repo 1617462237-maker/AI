@@ -695,6 +695,17 @@ def cmd_deai(work, only=None, force=False, model=None, max_rounds=2, below=80):
     report = read_json(report_p, {}) or {}
     shot_reps = {int(s["index"]): s for s in report.get("shots", [])}
     todo = [i for i in idx if shot_reps.get(i, {}).get("score", 100) < below]
+    # v2.1 硬规则：S1（台词镜拆镜）/ P2（慢动作升格）即使总分过线也必须改——
+    # 这两条不体现在分数上，但直接决定"口型对不上"和"动作假"
+    HARD = {"S1", "P2"}
+    hard = [i for i in idx
+            if any(h.get("code") in HARD
+                   for h in (shot_reps.get(i, {}).get("hits") or [])
+                   + (shot_reps.get(i, {}).get("structure") or []))]
+    if hard:
+        print("\n★ 命中硬规则（%s）的镜头，无论分数一律改写：%s"
+              % ("/".join(sorted(HARD)), hard))
+    todo = sorted(set(todo) | set(hard))
     # --force 时 --only 指定的镜头一律改写（不只改不达标的），便于针对性打磨
     if force and only:
         todo = sorted(set(todo) | set(idx))
@@ -913,6 +924,13 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
         # v2.0 海外线：画面必须干净，字幕只出 srt 文件，绝不烧进画面
         out.append("- 画面语言：全片画面内不得出现任何文字、字幕、招牌、标牌、水印；"
                    "人物对白为英语，只在音轨里，不落在画面上。")
+    # v2.1：动作物理 + 说话镜不拆镜（口型对不上声音的两个根源）
+    out.append("- 动作口径：真人实拍。每个动作写三拍——预备（重心下沉、支撑脚踩实、肌肉绷紧）"
+               "→ 发力（接触点受力形变、身体前倾、反作用）→ 收势（惯性带出的跟随动作、"
+               "衣摆与发丝滞后、尘土水花飞溅）；位移必须有来源与去处，"
+               "禁止整体平移、漂浮感、慢动作升格、关节反折。")
+    out.append("- 说话镜：有人物念台词的那一镜**单镜连续、不切镜**（不切屏幕、不切手部），"
+               "时长 ≥ 台词时长 + 0.3 秒，台词在本镜内说完。")
     out.append("")
 
     for r in rows:
@@ -1999,6 +2017,108 @@ def cmd_subs(work, out=None, lang=None):
     return out
 
 
+def _scene_cuts(video, th=0.35):
+    """返回成片里的镜头切点时间（秒）。"""
+    p = sh(["ffmpeg", "-hide_banner", "-nostats", "-i", video, "-vf",
+            "select='gt(scene,%.2f)',metadata=print" % th, "-an", "-f", "null", "-"],
+           check=False)
+    return sorted(float(x) for x in re.findall(r"pts_time:([0-9.]+)", p.stderr or ""))
+
+
+def cmd_sync(work, video=None, lang=None, fix=False, allow_vo=False, model=None):
+    """口型/音画对位检查（v2.1）：台词必须落在「看得见在说话」的那一镜画面里。
+    做法：detect 切点 → 找出台词起点所在的画面段 → 抽 2 帧问视觉模型「有没有人在说话」
+    → 台词跨切点 / 落在没人说话的画面，都判失败。--fix 把台词吸附到该段开头。"""
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    lang = lang or ref.get("lang") or LANG_DEFAULT
+    dlg = read_json(wpath(work, "dialogue.json"), [])
+    if not dlg:
+        die("缺少 dialogue.json（[{start,end,role,text}]）")
+    video = video or wpath(work, "dub_src.mp4")
+    if not os.path.exists(video):
+        die("找不到待检查的视频: %s" % video)
+    dur = float(probe_media(video)["duration"])
+    cuts = [c for c in _scene_cuts(video) if 0.05 < c < dur - 0.05]
+    bounds = [0.0] + cuts + [dur]
+    segs = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+    tmpdir = wpath(work, "_diag", "sync")
+    os.makedirs(tmpdir, exist_ok=True)
+
+    bad, warns, rows = [], [], []
+    for i, d in enumerate(dlg, 1):
+        text = (d.get(lang) or d.get("text") or "").strip()
+        if not text:
+            continue
+        start, end = float(d["start"]), float(d["end"])
+        k = next((j for j, (a, b) in enumerate(segs) if a <= start < b), len(segs) - 1)
+        a, b = segs[k]
+
+        frames = []
+        for n, frac in enumerate((0.3, 0.75)):
+            t = a + (b - a) * frac
+            fp = os.path.join(tmpdir, "line%02d_%d.jpg" % (i, n))
+            sh(["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.3f" % t, "-i", video,
+                "-frames:v", "1", "-q:v", "3", fp])
+            frames.append(("%.2fs" % t, fp))
+        ask = ("这两张是同一镜头的截图（时间点 %s、%s）。只输出 JSON，不要解释：\n"
+               '{"frames":[{"subject":"人物近景|人物中景|人物全景|无人|只有手/物",'
+               '"mouth":"张开说话|闭合|看不到嘴|没有脸","speaking":true/false}]}\n'
+               "speaking 只在「画面里有人且嘴明显张开/正在说话」时为 true。"
+               % (frames[0][0], frames[1][0]))
+        speaking, subjects = False, []
+        try:
+            txt = vision_chat(work, frames, ask, model=model or "qwen4-max", max_tokens=500)
+            m = re.search(r"\{[\s\S]*\}", txt)
+            data = _loads_loose(m.group(0)) if m else {}
+            for fr in (data.get("frames") or []):
+                subjects.append(str(fr.get("subject") or ""))
+                if fr.get("speaking") is True:
+                    speaking = True
+        except Exception as e:
+            warns.append("第%d条 视觉判定失败（%r），跳过说话检测" % (i, e))
+
+        # 台词右端越过切点：声音会延续到下一镜，嘴和声音必然错位
+        cross = max(0.0, end - (b - 0.05))
+        rows.append({"index": i, "start": start, "end": end,
+                     "segment": [round(a, 3), round(b, 3)], "speaking": speaking,
+                     "subjects": subjects, "cross_cut": round(cross, 3)})
+        if cross > 0.02:
+            bad.append("第%d条 台词跨切点 %.2f 秒（%.2f 秒画面已切走，声音还在说）"
+                       % (i, cross, b))
+        if not speaking and subjects:
+            bad.append("第%d条 台词期间画面没人说话（%s）——口型对不上，听感就是音画不同步"
+                       % (i, " / ".join(s for s in subjects if s) or "未识别"))
+        if start < a - 0.02:
+            warns.append("第%d条 台词比该镜画面早 %.2f 秒开口" % (i, a - start))
+        if fix and (cross > 0.02 or not speaking):
+            d["start"] = round(a + 0.12, 3)
+            d["end"] = round(min(end, b - 0.08), 3)
+            print("  · 第%d条 → 吸附到 %.2f–%.2f（该镜 %0.2f–%.2f）"
+                  % (i, d["start"], d["end"], a, b))
+
+    if fix:
+        write_json(wpath(work, "dialogue.json"), dlg)
+    write_json(wpath(work, "sync.json"), {"video": os.path.abspath(video),
+                                          "cuts": [round(c, 3) for c in cuts], "lines": rows})
+    print("对位检查：%d 句 / %d 个画面段" % (len(rows), len(segs)))
+    for r in rows:
+        print("  第%d条 %.2f–%.2f 落在段 %.2f–%.2f  说话=%s  %s"
+              % (r["index"], r["start"], r["end"], r["segment"][0], r["segment"][1],
+                 "是" if r["speaking"] else "否", " | ".join(r["subjects"])))
+    if warns:
+        for w in warns:
+            print("  ! " + w)
+    if bad and not allow_vo:
+        print("\n★ 对位不通过 %d 条：" % len(bad))
+        for b in bad:
+            print("  ✗ " + b)
+        print("  处理：要么把台词挪进「有人说话」的那一镜（--fix），要么改剧本让说话镜单镜连续；"
+              "整条确实要配旁白时加 --allow-vo")
+        sys.exit(2)
+    print("\n对位：%s" % ("通过" if not bad else "旁白放行（%d 条不在说话画面）" % len(bad)))
+    return rows
+
+
 def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=1.35,
             voice=None, bed="duck"):
     """英语口播：逐条 TTS → 按源片时间码贴回 → 原环境声压到 Ambient 作底噪。
@@ -2201,6 +2321,19 @@ def cmd_check(work):
         if bad:
             problems.append("去 AI 味未达标镜头: %s（跑 `deai --force` 改写）"
                             % ",".join("镜%d(%d分)" % (s["index"], s["score"]) for s in bad))
+        hard = [s for s in dr.get("shots", [])
+                if any(h.get("code") in ("S1", "P2")
+                       for h in (s.get("hits") or []) + (s.get("structure") or []))]
+        if hard:
+            problems.append("命中硬规则 S1(台词镜拆镜)/P2(慢动作): %s（跑 `deai --force` 必须改）"
+                            % ",".join("镜%d" % s["index"] for s in hard))
+    sy = read_json(wpath(work, "sync.json"), None)
+    if sy:
+        badl = [l for l in (sy.get("lines") or [])
+                if (not l.get("speaking")) or float(l.get("cross_cut") or 0) > 0.02]
+        if badl:
+            problems.append("音画对位未过（sync）: %s — 台词要挪进有人说话的画面"
+                            % ",".join("第%d条" % l["index"] for l in badl))
     refcfg = read_json(wpath(work, "ref.json"), {}) or {}
     if refcfg.get("referenceImageId"):
         sb = read_text(wpath(work, "storyboard_final.txt"))
@@ -2223,7 +2356,7 @@ def cmd_check(work):
 # ---------------------------------------------------------------- 入口
 
 def main():
-    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v2.0 流水线（S0-S10）")
+    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v2.1 流水线（S0-S10：含 sync 对位闸门）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, **kw):
@@ -2293,6 +2426,12 @@ def main():
     p.add_argument("--target", type=float, help="目标时长，默认取 source_meta 的源片时长")
     p = sub.add_parser("subs"); p.add_argument("work")
     p.add_argument("--out"); p.add_argument("--lang", default=None)
+    p = sub.add_parser("sync"); p.add_argument("work")
+    p.add_argument("--video", help="成片或待配音视频，默认 <work>/dub_src.mp4")
+    p.add_argument("--lang", default=None)
+    p.add_argument("--fix", action="store_true", help="把台词吸附到所在画面段开头")
+    p.add_argument("--allow-vo", action="store_true", help="允许纯旁白（台词不在说话画面）")
+    p.add_argument("--model", help="视觉判定模型，默认 qwen4-max")
     p = sub.add_parser("dub"); p.add_argument("work")
     p.add_argument("--video", help="待配音的成片，默认 <work>/dub_src.mp4")
     p.add_argument("--out"); p.add_argument("--lang", default=None)
@@ -2346,6 +2485,7 @@ def main():
                                    a.target, a.fps_out, a.max_trim)
     elif c == "stable": cmd_stable(a.work, a.out, a.target)
     elif c == "subs": cmd_subs(a.work, a.out, a.lang)
+    elif c == "sync": cmd_sync(a.work, a.video, a.lang, a.fix, a.allow_vo, a.model)
     elif c == "dub": cmd_dub(a.work, a.video, a.out, a.lang, a.ambient_db, voice=a.voice,
                              bed=a.bed)
     elif c == "level": cmd_level(a.work, a.video, a.out, a.target)
