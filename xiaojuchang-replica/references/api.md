@@ -76,14 +76,16 @@ created → parsing → awaiting_storyboard → awaiting_generate → generating
 
 | 模型 | 结论 |
 |---|---|
-| `qwen4-max` | ✅ 主用，图片理解稳定 |
-| `qwen3.8-max` | ✅ 备用，可用 |
-| `deepseek-*` | ❌ 网关会剥掉图片，等于纯文本 |
+| `qwen4-max` | ✅ 主用，图片理解稳定（约 3.4s） |
+| `doubao-seed-2-0-pro` | ✅ 可用，判断偏保守（约 10.9s） |
+| `qwen3.8-max` | ✅ 可用，描述最细（约 11.6s） |
+| `doubao-seed-2-1-pro` | ✅ 可用但慢（约 53.9s），仅作降级 |
+| `deepseek-flash` | ⚠️ 图能读，但答案写在 reasoning_content，易被截断，仅兜底 |
+| `glm-5.2` | ❌ 仅文本，不读图 |
 | `gpt-*` | ❌ 403（额度） |
-| `glm-*` | ❌ 503 |
-| `qwen3.7-max` | ❌ 400 |
+| `qwen3.7-max` | ❌ 400（content 结构不符） |
 
-所以三版候选**不要找第三个模型**，用同一模型换写作视角（忠实还原 / 情绪强化 / 镜头语言）。
+三版候选取三家不同厂商：`qwen4-max` / `doubao-seed-2-0-pro` / `qwen3.8-max`，同一模型不得占两个槽位；失败按 `FALLBACK_POOL` 换，已占用的模型不复用。三版视角统一为还原原片（人物动作 / 场景道具 / 机位构图），差异只来自观察维度。
 
 ### 图片输入限制
 
