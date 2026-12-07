@@ -97,6 +97,12 @@ RULES: list[Rule] = [
     # D8 / D9 · 句长、段落对称（结构项，正则只是辅助，真正判定在结构检查里）
     Rule("D8", "同质连接词", r"接着|然后|随后|与此同时.{0,4}随后|再(次)?将",
          2, "low", "用时间码推进，不用'然后'串联"),
+
+    # A · 动作力度（v1.4 新增）—— 文本过线不等于画面利索，慢速词与等动作是"假"的直接来源
+    Rule("A1", "慢速修饰", r"缓慢|缓缓|慢慢|轻轻|微微|徐徐|轻柔地|小心翼翼地|不紧不慢|轻缓",
+         5, "high", "删掉慢速词。动作要么猛、要么快、要么干脆不动；写了'缓'模型就给你磨"),
+    Rule("A1", "拖沓连词", r"逐渐|渐渐|慢慢开始|缓缓开始|一点一点",
+         4, "mid", "动作起势要干脆：直接写第一下，不要'逐渐'"),
 ]
 
 COMPILED = [(r, re.compile(r.regex)) for r in RULES]
@@ -106,9 +112,28 @@ ACTION_VERBS = (
     "走|跑|冲|站|坐|蹲|跪|躺|倒|转|扭|抬|低|伸|收|握|松|抓|攥|按|点|划|滑|插|拔|扔|抛|接|"
     "推|拉|开|关|抱|搂|亲|吻|贴|靠|碰|触|撞|打|击|挥|甩|扬|飘|飞|落|坠|升|降|穿|射|拉弓|"
     "张|合|闭|睁|看|望|盯|扫|瞥|笑|皱眉|咬|叹气|摇头|点头|起身|坐下|转身|迈步|前倾|后仰|"
-    "亮|灭|闪|泛起|跳出|弹出|震动|发光|熄灭|炸|散|聚"
+    "亮|灭|闪|泛起|跳出|弹出|震动|发光|熄灭|炸|散|聚|"
+    # v1.4 补：火焰/物理类动词，避免「火焰窜起」被误判成空镜
+    "窜|燃|烧|冒|涌|溢|滴|流|淌|颤|抖|摸|抚|掐|拽|扯|撬|砸|捅|戳|踹|踢|踏|跺|踩|蹭|扑|爬|滚|翻|跃|跳|磨|擦|抹|"
+    # v1.4.1 补：提/撑/丢/劈这类高频实拍动作，漏了会把正常动作句误判成空镜
+    "撑|丢|直起|提|劈|托|拎|扛|扶|攀|蹬|跨|退|躲|藏|甩开|扑倒|抱住|推开|拉起|钻|拧|捏|弹|脱落"
 )
-ACTION_RE = re.compile("|".join(ACTION_VERBS))
+ACTION_RE = re.compile(ACTION_VERBS)   # v1.4 修复：这里原本写成 "|".join(ACTION_VERBS)，
+# 而 ACTION_VERBS 本身已是 "a|b|c" 字符串，join 会按**单个字符**拆开、产生大量空分支，
+# 导致 ACTION_RE 永远匹配空串 —— D3 空镜从未真正生效，清度分一直是 100。
+
+# 身体动作（不含"推/拉/开/关"这类既可以是机位也可以是动作的词）—— 用来判"只有运镜、没人动"
+BODY_VERBS = (
+    "走|跑|冲|站|坐|蹲|跪|躺|倒|转身|扭|抬|低|伸|收|握|攥|抓|按|点|划|滑|插|拔|扔|抛|接|"
+    "抱|搂|亲|吻|贴|靠|碰|触|撞|打|击|挥|甩|扬|落|坠|穿|张|合|闭|睁|看|望|盯|扫|瞥|笑|"
+    "皱眉|咬|摇头|点头|起身|迈步|前倾|后仰|"
+    "窜|燃|砸|捅|戳|踹|踢|踩|扑|爬|滚|翻|跃|跳|擦|抹|拽|扯|撬|掐|摸|抚|"
+    "撑|丢|直起|提|劈|托|拎|扛|扶|攀|蹬|跨|退|躲|藏|钻|拧|捏"
+)
+BODY_RE = re.compile(BODY_VERBS)
+CAMERA_MOVE_RE = re.compile(r"推近|推进|后拉|下移|上移|摇过|平移|跟拍|环绕|拉起|降下|变焦")
+# 去掉机位/镜头短语后再看有没有人动
+CAMERA_CLAUSE_RX = re.compile(r"(?:机位|镜头|画面|取景)[^，。；;]{0,18}?(?:固定|不动|推近|推进|后拉|下移|上移|摇|移|跟|环绕|升|降)")
 
 # 时间码行（容忍前缀标记、全角冒号、两位数秒下限）
 TC_RE = re.compile(r"^\s*(?:\*\*)?[0-9０-９]{0,2}(?:\*\*)?\s*[-–~至]\s*"
@@ -265,7 +290,49 @@ def scan_shot(index: int, title: str, script: str) -> ShotReport:
         rep.structure.append(SegIssue("D0", "无时间码", "整镜没有 0-1秒： 这样的时间码行",
                                       "改写成时间码分段形式", 20))
 
-    # 3) 语义重复（相邻两条段落高度相似）—— 连续重复越严重扣得越狠
+    # 3) v1.4 动作力度：等动作、运镜填时、时间预算
+    timed = [s for s in segs if s["start"] is not None and s["end"] is not None]
+    if timed:
+        # A2 动作滞后：第一条时间码（观众第一眼）里没人动，等于先等再动
+        first = timed[0]
+        first_plain = CAMERA_CLAUSE_RX.sub("", first["text"])
+        if (not BODY_RE.search(first_plain)) and (first["end"] - first["start"]) >= 1.2:
+            rep.structure.append(
+                SegIssue("A2", "首段等动作",
+                         "%.1f-%.1f秒 没有主体动作：%s" % (first["start"], first["end"], first["text"][:36]),
+                         "动作峰值必须落在镜头前 1/3；开场先给第一下，不要先站定再动", 6))
+        # A3 时间预算：一件事 1.2–2.0 秒，超过就是在用慢动作填时长
+        spans = [s["end"] - s["start"] for s in timed]
+        avg = sum(spans) / len(spans)
+        long_segs = [s for s in timed if (s["end"] - s["start"]) > 3.2]
+        if avg > 2.2:
+            rep.structure.append(
+                SegIssue("A3", "时间预算超支",
+                         "%d 条时间码平均 %.1f 秒/条（预算 1.2–2.0 秒）" % (len(timed), avg),
+                         "一件事给 1.2–2.0 秒；多余的秒数要么加事件，要么交还给切镜，不许留给慢动作", 5))
+        elif long_segs:
+            rep.structure.append(
+                SegIssue("A3", "单段过长",
+                         "%d 条时间码超过 3.2 秒" % len(long_segs),
+                         "长段拆成两拍：起势 + 落幅，各给一半时间", 3))
+        # A4 运镜填时：只有机位在动，画面里的人没动
+        for s in timed:
+            plain = CAMERA_CLAUSE_RX.sub("", s["text"])
+            if CAMERA_MOVE_RE.search(s["text"]) and not BODY_RE.search(plain):
+                rep.structure.append(
+                    SegIssue("A4", "运镜代替动作",
+                             "%.1f-%.1f秒 只有机位运动，无主体动作" % (s["start"], s["end"]),
+                             "机位动不等于画面有事件；补一个可见动作，或改成机位固定", 6))
+                break
+    elif segs:
+        # 整镜只有一个「起幅/全程」段落，没有秒数 —— 平台拿不到分拍，只能生成一条连续画面
+        rep.structure.append(
+            SegIssue("A3", "未分拍",
+                     "整镜 %d 段且无时间码，无法核时间预算" % len(segs),
+                     "按 1.2–2.0 秒一件事拆成多条时间码；一段到底等于把节奏交给模型自己匀",
+                     6))
+
+    # 4) 语义重复（相邻两条段落高度相似）—— 连续重复越严重扣得越狠
     dup_streak = 0
     for i in range(1, len(segs)):
         a, b = ngrams(segs[i - 1]["text"]), ngrams(segs[i]["text"])
@@ -320,7 +387,7 @@ def build_directives(rep: ShotReport) -> list[str]:
     by_code = {}
     for h in rep.hits + rep.structure:
         by_code.setdefault(h.code, []).append(h)
-    for code in ["D1", "D3", "D5", "D7", "D6", "D4", "D8", "D9", "L2", "L3", "L1", "L4", "L5"]:
+    for code in ["D1", "D3", "A1", "A2", "A3", "A4", "D5", "D7", "D6", "D4", "D8", "D9", "L2", "L3", "L1", "L4", "L5"]:
         if code in by_code:
             d.append("%s %s：%s" % (code, by_code[code][0].name, by_code[code][0].hint))
     if rep.static_segs and rep.seg_count:

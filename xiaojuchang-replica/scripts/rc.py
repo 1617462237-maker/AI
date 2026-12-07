@@ -35,6 +35,18 @@ TRANSCRIPT_MODELS = ["qwen-audio-3.0-asr-flash"]   # 建任务期会校验可调
 
 MIN_SHOT_DUR, MAX_SHOT_DUR = 4, 15
 
+# v1.4 造型口径：ref = 造型全取参考图（含服装鞋袜，正文不写服装）；src = 只换脸，服装沿用原片
+LOOK_DEFAULT = "ref"
+# v1.5 提速口径：用户把上限从 1.15 提到 1.20，但只允许这几档整数刻度。
+# 理由：24fps × 1.20 = 28.8fps，非整数倍率会让帧落不到时间轴上，只能靠丢/补帧，
+# 越随意越顿。固定刻度 + 统一输出 30fps CFR，把丢帧变成极低频率的补帧，肉眼无感。
+MAX_SPEED = 1.20
+SPEED_STEPS = (1.00, 1.05, 1.10, 1.15, 1.20)
+OUT_FPS = 30              # 提速后统一输出帧率，比 24fps 掉帧观感稳
+LANG_DEFAULT = "en"       # 海外线：台词/字幕/元数据默认英语
+
+DERIVED_DIRS = ("_diag", "frames", "segments", "_audit", "_chk")
+
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -66,6 +78,97 @@ def write_text(path, text):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+# ---------------------------------------------------------------- v1.4 造型口径
+
+def get_look(work):
+    """读 work/ref.json 的 look 字段；未设置时按默认 ref"""
+    return (read_json(wpath(work, "ref.json"), {}) or {}).get("look") or LOOK_DEFAULT
+
+
+def assert_user_ref(path):
+    """参考图必须是用户提供的原始图，不许用生成帧/裁剪帧顶替。
+    v1.3 实测事故：为救镜3 把参考图换成 _diag/ref_child.jpg（从已生成镜4 裁出），
+    结果原片服装被锁进参考位，全片造型都跟着原片走。"""
+    p = os.path.abspath(path).replace("\\", "/").lower()
+    for d in DERIVED_DIRS:
+        if ("/%s/" % d.lower()) in p:
+            die("参考图非法：%s\n"
+                "  它位于 %s/ 这类派生目录下，多半是从生成帧裁出来的。\n"
+                "  v1.4 硬规则：参考图只收用户原始图——用生成帧当参考，会把原片服装一起锁进去。\n"
+                "  确实要用裁剪图，请把成品另存到 work 目录外再传，并在 ref.json 里写明来源。" % (path, d))
+
+
+# 造型短语：只改「主体 + 穿/身着 + 衣物串」这一种结构，不动背景人群的服装描写
+CLOTH_RX = re.compile(
+    r"上衣|衬衫|T恤|卫衣|毛衣|开衫|外套|西装|背带裙|连衣裙|半身裙|短裙|长裤|短裤|裤子|"
+    r"短袜|袜子|皮鞋|短靴|靴子|球鞋|运动鞋|布鞋|围巾|鸭舌帽|帽子|裙|鞋|靴|袜|裤"
+)
+WEAR_RX = re.compile(r"穿|身着|身穿|套着|服装|造型|搭配")
+CLAUSE_SPLIT = re.compile(r"([，,；;。])")
+
+LOOK_TOKEN = "按参考图造型"
+
+
+def strip_wardrobe(text, token="@图片1"):
+    """look=ref 时把「@图片1 穿…」这一类服装描写换成「按参考图造型」。
+    只动目标角色（token / 她 / 孩子），背景人群（哀悼者、被绑女子…）的服装描写一律保留。
+    文字权重高于图，留着服装文字，参考图永远拉不回来。"""
+    hit = 0
+
+    def cloth(span):
+        return bool(CLOTH_RX.search(span))
+
+    # ① 「穿白色…的@图片1」→「@图片1」
+    def _a(m):
+        nonlocal hit
+        span = m.group(1)
+        if cloth(span):
+            hit += 1
+            return token
+        return m.group(0)
+    text = re.sub(r"([^，。；]{0,60}?的)" + re.escape(token), _a, text)
+
+    # ② 「@图片1，穿白色…（到句末）」→「@图片1，按参考图造型」
+    def _b(m):
+        nonlocal hit
+        span = m.group(2)
+        if cloth(span):
+            hit += 1
+            return m.group(1) + "，按参考图造型"
+        return m.group(0)
+    text = re.sub(r"(" + re.escape(token) + r")([，,]?\s*(?:身)?穿[^。；]{0,120})", _b, text)
+
+    # ③ 逐句判定：这段文字是不是在写"这个角色"的服装
+    parts = CLAUSE_SPLIT.split(text)
+    for i in range(0, len(parts), 2):
+        clause = parts[i]
+        if not clause.strip():
+            continue
+        # 背景人群、被绑女子、路人：一律不动
+        if re.search(r"女子|哀悼者|男性|女性|人群|众人|路人|保镖|司机|店员", clause):
+            continue
+        has_cloth = bool(CLOTH_RX.search(clause))
+        multi_cloth = len(CLOTH_RX.findall(clause)) >= 2
+        wear_verb = bool(re.search(r"穿|身着|可见|露出|搭配|裙摆|衣摆|袖口|裙身", clause))
+        color_wear = bool(re.search(r"穿[^，。；]{0,12}色", clause))
+        pronoun = bool(re.search(r"她|他|小女孩|孩子|幼儿|@图片1", clause))
+        negated = bool(re.match(r"^\s*(不穿|不系|没有穿|未穿|从不穿)", clause))
+        if negated or multi_cloth or ((has_cloth or color_wear) and (wear_verb or pronoun and color_wear)):
+            parts[i] = ""
+            hit += 1
+    text = "".join(parts)
+
+    text = re.sub(LOOK_TOKEN + r"(?:[、，,]" + LOOK_TOKEN + r")+", LOOK_TOKEN, text)
+    # 善后：清掉因删句留下的空标点
+    text = re.sub(r"[、，]\s*(?=[，、；;。\n])", "", text)
+    text = re.sub(r"([，；])[，；]+", r"\1", text)
+    text = re.sub(r"[；;]\s*[。\.]", "。", text)
+    text = re.sub(r"，，+", "，", text)
+    text = re.sub(r"；\s*；+", "；", text)
+    text = re.sub(r"^\s*[，；]+", "", text, flags=re.M)
+    return text, hit
 
 
 def die(msg):
@@ -634,9 +737,10 @@ def _deai_guard(src, new, dur):
 
 # ---------------------------------------------------------------- S5 汇总剧本（确认关卡）
 
-def cmd_norm(work, only=None, dry=False):
+def cmd_norm(work, only=None, dry=False, look=None):
     """S4.5 定稿清洗：删掉导演写进正文的制作说明（「替换为参考图…」「服装沿用原片」这类），
     并按 work/normalize.json 把造型措辞统一成一种写法。原件备份 .pre-norm.txt。
+    v1.4：look=ref 时额外删掉服装描写（造型交还参考图）；look=src 保持原样。
     normalize.json：{"pairs": [["旧写法","新写法"], ...], "strip": ["正则", ...]}（两个键都可选）"""
     rows = read_json(wpath(work, "shots.json")) or []
     if not rows:
@@ -650,6 +754,7 @@ def cmd_norm(work, only=None, dry=False):
     ]
     strip_rx = [re.compile(x) for x in strip]
     idx = [int(x) for x in str(only).split(",")] if only else [r["index"] for r in rows]
+    look = look or get_look(work)
     changed_total = 0
     for i in idx:
         fp = wpath(work, "judge", "shot%d" % i, "final_script.txt")
@@ -664,6 +769,11 @@ def cmd_norm(work, only=None, dry=False):
             out = rx.sub(rep, out)
         for a, b in pairs:
             out = out.replace(a, b)
+        # v1.4：look=ref 时删掉正文里的服装描写，把造型交还给参考图
+        if look == "ref":
+            out, hit = strip_wardrobe(out)
+            if hit:
+                print("镜%d 造型去文字化：%d 处服装描写 → 「%s」" % (i, hit, LOOK_TOKEN))
         out = re.sub(r"[ \t]+\n", "\n", out)
         if out == src:
             print("镜%d 无需清洗" % i)
@@ -719,6 +829,13 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
         _names = _replace_names(work, role_name)
         out.append("- @图片1（参考图 %s）：替换原片的 %s，发型、脸型、服饰以参考图为准"
                    % (refcfg.get("refName") or ref, "、".join(_names) or role_name))
+    if get_look(work) == "ref" and refcfg.get("referenceImageId"):
+        out.append("- 造型口径：**发型、脸型、五官、体型、服装鞋袜一律以参考图为准**；"
+                   "正文不再重复服装描写，避免文字压过参考图。")
+    if (refcfg.get("lang") or LANG_DEFAULT) == "en":
+        # v2.0 海外线：画面必须干净，字幕只出 srt 文件，绝不烧进画面
+        out.append("- 画面语言：全片画面内不得出现任何文字、字幕、招牌、标牌、水印；"
+                   "人物对白为英语，只在音轨里，不落在画面上。")
     out.append("")
 
     for r in rows:
@@ -920,10 +1037,11 @@ def _apply_replace(text, names, token="@图片1"):
     return text
 
 
-def cmd_ref(work, image=None, replace=None, role_name=None):
-    """登记人物替换：上传参考图（可选）+ 写入「原片角色 → @图片1」映射"""
+def cmd_ref(work, image=None, replace=None, role_name=None, look=None):
+    """登记人物替换：上传参考图（可选）+ 写入「原片角色 → @图片1」映射 + 造型口径"""
     ref = read_json(wpath(work, "ref.json"), {}) or {}
     if image:
+        assert_user_ref(image)
         mid = upload_material(work, image)
         ref.update({"referenceImageId": mid,
                     "refName": os.path.basename(image),
@@ -943,9 +1061,17 @@ def cmd_ref(work, image=None, replace=None, role_name=None):
         die('没有要替换的角色名：传 --replace "粉色衣服的女孩"')
     ref["characterRefMapping"] = mapping
     ref["replace"] = list(mapping.keys())
+    if look:
+        if look not in ("ref", "src"):
+            die("--look 只能是 ref 或 src")
+        ref["look"] = look
+    ref.setdefault("look", LOOK_DEFAULT)
     write_json(wpath(work, "ref.json"), ref)
+    _look_tip = ("造型全取参考图（含服装鞋袜），正文里的服装描写会被 norm 换成「%s」"
+                 % LOOK_TOKEN) if ref["look"] == "ref" else "只换脸与发型，服装沿用原片"
     print("人物替换已登记：%s → @图片1（参考图 %s / id=%s）"
           % ("、".join(mapping.keys()), ref.get("refName"), ref.get("referenceImageId")))
+    print("造型口径 look=%s：%s" % (ref["look"], _look_tip))
     print("提示：final_script 里出现这些名字（含 穿…的 / …女子 / 粉衣… 等变体）都会在 build 时并成 @图片1")
     return ref
 
@@ -959,16 +1085,23 @@ def extract_task_id(resp):
 
 
 def cmd_create(work, video_mid=None, ref_mid=None, name="小剧场复刻",
-               model=DEFAULT_GEN_MODEL, ratio="720x1280"):
+               model=None, ratio="720x1280"):
     """建复刻任务。video_mid 是输入视频的素材 id（字段名 videoId）；
     不传则用 `upload --kind video` 记在 source_meta.json 里的 videoId。
-    参考图在建任务期不收，改由 submit 阶段通过 referenceImageIds + characterRefMapping 传入。"""
+    参考图在建任务期不收，改由 submit 阶段通过 referenceImageIds + characterRefMapping 传入。
+
+    v2.0 修复：--model 必须落进 ref.json.genModel，否则 submit 读不到，
+    `create --model doubao-seedance-2-5` 会静默退回 DEFAULT_GEN_MODEL。"""
     if not video_mid:
         video_mid = (read_json(wpath(work, "source_meta.json"), {}) or {}).get("videoId")
     if not video_mid:
         die("缺少源片素材 id：先跑 `upload <work> <源片> --kind video`，或传 --video")
+    _ref = read_json(wpath(work, "ref.json"), {}) or {}
     if not ref_mid:
-        ref_mid = (read_json(wpath(work, "ref.json"), {}) or {}).get("referenceImageId")
+        ref_mid = _ref.get("referenceImageId")
+    # 模型口径：显式 --model > ref.json 已登记 > 默认 mini
+    model = model or _ref.get("genModel") or DEFAULT_GEN_MODEL
+    _ref["genModel"] = model
     body = {
         "taskName": name,
         "mode": "replica",
@@ -981,7 +1114,9 @@ def cmd_create(work, video_mid=None, ref_mid=None, name="小剧场复刻",
     }
     write_json(wpath(work, "create_body.json"), body)
     if ref_mid:
-        write_json(wpath(work, "ref.json"), {"referenceImageId": int(ref_mid)})
+        # v1.4.1 修复：create 只补参考图 id，不能覆盖已登记的映射/造型口径
+        _ref["referenceImageId"] = int(ref_mid)
+    write_json(wpath(work, "ref.json"), _ref)
     resp = api("POST", "/tool/video-replica", work, body, timeout=120)
     tid = extract_task_id(resp)
     write_json(wpath(work, "create_resp.json"), resp)
@@ -1029,6 +1164,7 @@ def cmd_submit(work, role_name="围裙女子"):
     ref_ids = [ref["referenceImageId"]] if ref.get("referenceImageId") else []
     mapping = (ref.get("characterRefMapping")
                or ({n: 1 for n in _replace_names(work, role_name)} if ref_ids else {}))
+    gen_model = ref.get("genModel") or DEFAULT_GEN_MODEL
     shots = []
     for r in rows:
         body = read_text(wpath(work, "judge", "shot%d" % r["index"], "final_script.txt")).strip()
@@ -1040,7 +1176,7 @@ def cmd_submit(work, role_name="围裙女子"):
             "durationSec": int(r["dur"]),
             "script": body,
             "title": r["title"],
-            "model": DEFAULT_GEN_MODEL,
+            "model": gen_model,
         })
     body = {"shots": shots}
     # planVersion 必填且 ≥1，取任务当前版本（乐观锁）；未初始化时用 1
@@ -1072,7 +1208,7 @@ def cmd_storyboard(work, role_name="围裙女子", model=None):
         "script": script,
         "resolution": "720p",
         "ratio": "9:16",
-        "storyboardModel": model or DEFAULT_GEN_MODEL,
+        "storyboardModel": model or ref.get("genModel") or DEFAULT_GEN_MODEL,
     }
     if ref_ids:
         body["referenceImageIds"] = ref_ids
@@ -1250,27 +1386,536 @@ def cmd_material(work, out_dir="segments"):
     return got
 
 
-def cmd_concat(work, out, segments=None):
+def _snap_speed(speed):
+    """把任意倍率吸附到 SPEED_STEPS 上（向下取，保证不会比用户要的更快）"""
+    speed = float(speed)
+    ok = [s for s in SPEED_STEPS if s <= speed + 1e-9]
+    return max(ok) if ok else SPEED_STEPS[0]
+
+
+def cmd_concat(work, out, segments=None, speed=1.0, trim_static=True,
+               target=None, fps_out=None, max_trim=0.40):
+    """S9 拼接。v1.5：倍率吸附到固定刻度（上限 1.20），提速后统一输出 30fps CFR；
+    给了 --target（源片时长）就按"削减后总时长 ÷ 目标"反算倍率，不再手拍。
+    trim_static=True 时先按帧差削掉每段首尾静止帧（每段最多 max_trim 秒）。"""
     segs = read_json(wpath(work, segments or "segments.json"), []) or []
     if len(segs) < 2:
         die("分段不足 2 个，先跑 material")
+    meta = read_json(wpath(work, "source_meta.json"), {}) or {}
+    target = float(target) if target else None
+    use = segs
+    if trim_static:
+        use = _trim_static_edges(segs, max_trim=max_trim)
+    raw_total = sum(float(s.get("duration") or 0) for s in use)
+
+    want = float(speed or 1.0)
+    if target:
+        want = raw_total / target
+        print("拼接总时长 %.3f 秒 ÷ 目标 %.3f 秒 = 需要 %.3f 倍" % (raw_total, target, want))
+    speed = _snap_speed(want)
+    if abs(speed - want) > 0.001:
+        print("倍率吸附到刻度 %.2f（原算 %.3f）" % (speed, want))
+    if speed < 1.0 - 1e-9 or speed > MAX_SPEED + 1e-9:
+        die("倍率必须在 1.00–%.2f 之间" % MAX_SPEED)
+    fps_out = int(fps_out or (OUT_FPS if speed > 1.0 + 1e-9 else 24))
+
     lst = wpath(work, "concat_list.txt")
     with open(lst, "w", encoding="utf-8") as f:
-        for s in segs:
+        for s in use:
             f.write("file '%s'\n" % os.path.abspath(s["file"]).replace("\\", "/"))
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    sh(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-        "-i", lst, "-c:v", "libx264", "-crf", "20", "-preset", "medium",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out])
+    has_a = bool(probe_media(use[0]["file"]).get("has_audio"))
+    base = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst]
+    if abs(speed - 1.0) > 1e-6:
+        if has_a:
+            fc = ("[0:v]setpts=PTS/%.6f,fps=%d[v];[0:a]atempo=%.6f[a]"
+                  % (speed, fps_out, speed))
+            base += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]"]
+        else:
+            base += ["-vf", "setpts=PTS/%.6f,fps=%d" % (speed, fps_out)]
+        base += ["-r", str(fps_out), "-fps_mode", "cfr"]
+    base += ["-c:v", "libx264", "-crf", "20", "-preset", "medium",
+             "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out]
+    sh(base)
     m = probe_media(out)
     print("成片: %s" % os.path.abspath(out))
-    print("时长 %.3f 秒 / %sx%s / %s / 音轨 %s / %.1fMB"
-          % (m["duration"], m["width"], m["height"], m["vcodec"],
-             m["acodec"] or "无", os.path.getsize(out) / 1048576))
+    print("时长 %.3f 秒 / %sx%s @%sfps / 音轨 %s / %.1fMB / 提速 %.2fx"
+          % (m["duration"], m["width"], m["height"], m.get("fps") or fps_out,
+             m["acodec"] or "无", os.path.getsize(out) / 1048576, speed))
+    if target:
+        print("与目标差: %+.3f 秒 %s" % (m["duration"] - target,
+                                       "OK" if abs(m["duration"] - target) <= 0.5 else "★超出 0.5 秒"))
     return m
 
 
-def cmd_verify(work, out):
+def _trim_static_edges(segs, max_trim=0.40, diff_th=0.010):
+    """按帧差削掉每段首尾的静止帧：AI 生成片常在动作前留 0.2–0.5 秒微动。
+    只在 ffmpeg 能读出帧差时生效，失败就原样返回，不阻塞拼接。"""
+    out = []
+    for s in segs:
+        src = s["file"]
+        try:
+            p = subprocess.run(["ffmpeg", "-i", src, "-vf",
+                                "select='gt(scene,%.3f)',showinfo" % diff_th,
+                                "-f", "null", "-"],
+                               capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            stamp = [float(x) for x in re.findall(r"pts_time:([0-9.]+)", p.stderr or "")]
+            if stamp:
+                head = max(0.0, min(stamp[0], max_trim))
+                tail = max(0.0, min(float(s["duration"]) - stamp[-1], max_trim))
+            else:
+                head = tail = 0.0
+        except Exception:
+            head = tail = 0.0
+        if head <= 0.02 and tail <= 0.02:
+            out.append(s)
+            continue
+        dst = os.path.join(os.path.dirname(os.path.abspath(src)),
+                           "trim_%s" % os.path.basename(src))
+        dur = float(s["duration"]) - head - tail
+        sh(["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.3f" % head, "-i", src,
+            "-t", "%.3f" % dur, "-c:v", "libx264", "-crf", "20", "-preset", "fast",
+            "-c:a", "aac", "-b:a", "128k", dst])
+        out.append(dict(s, file=dst, duration=dur))
+        print("镜%s 削首尾 %.2f+%.2f 秒 → %.3f 秒" % (s.get("index"), head, tail, dur))
+    return out
+
+
+def cmd_audit(work, video=None, ref_image=None, model=None):
+    """v1.4 成片验收闸门：逐镜取证 → 造型是否按参考图 + 场景是否串场。
+    这是把"像不像、连不连贯"从主观感觉变成可失败检查的地方，换片子照样跑。"""
+    import base64  # noqa: F401  (vision_chat 内部用)
+    rows = read_json(wpath(work, "shots.json"), []) or []
+    segs = read_json(wpath(work, "segments.json"), []) or []
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    tmp = wpath(work, "_diag", "audit")
+    os.makedirs(tmp, exist_ok=True)
+    pairs = []
+    if segs:
+        for s in segs:
+            dur = float(s.get("duration") or 0)
+            fp = os.path.join(tmp, "a_shot%s.jpg" % s["index"])
+            sh(["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.2f" % (dur * 0.55),
+                "-i", s["file"], "-frames:v", "1", "-vf", "scale=480:-1", fp])
+            pairs.append((s["index"], fp))
+    elif video and rows:
+        for r in rows:
+            t = (float(r["t_start"]) + float(r["t_end"])) / 2
+            fp = os.path.join(tmp, "a_shot%s.jpg" % r["index"])
+            sh(["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.2f" % t,
+                "-i", video, "-frames:v", "1", "-vf", "scale=480:-1", fp])
+            pairs.append((r["index"], fp))
+    else:
+        die("没有分段也没有 video：先跑 material，或传 --video")
+
+    rp = ref_image or ref.get("refPath")
+    has_ref = bool(rp and os.path.exists(rp))
+    imgs = [("参考图（用户提供的角色图）", rp)] if has_ref else []
+    imgs += [("镜%d" % i, fp) for i, fp in pairs]
+
+    ask = """这是同一条竖屏短剧按时间顺序的 %d 个镜头截图%s。只描述你看到的画面，不推测。
+请严格输出一个 JSON，不要任何解释文字，格式：
+{"shots":[{"index":1,"scene":"一句话写清空间：室内/室外、地面材质、背后有什么","wardrobe":"上衣/下装/鞋袜的颜色款式","char_same":true,"onscreen_text":false}],
+ "scene_chain":[{"from":1,"to":2,"same_place":true,"why":"依据什么判断"}],
+ "wardrobe_match_ref":true,
+ "problems":["只用一句话写最严重的问题"]}
+规则：char_same = 这一镜的人与上一镜是否同一个角色（长相）；same_place = 相邻两镜是否同一地点；
+wardrobe_match_ref 只在给了参考图时判断（成片里的人穿的是否就是参考图里那套），没给就写 null。
+onscreen_text = 画面里是否有任何可读文字（字幕、招牌、标签、水印、界面字），有就 true。
+场景一旦从室外变成室内、或从草地变成走廊/河边/办公室，same_place 必须为 false。""" % (len(pairs), "（第 1 张是参考图）" if has_ref else "")
+
+    txt = vision_chat(work, imgs, ask, model=model or "qwen4-max", max_tokens=2000)
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if not m:
+        print("★ 验收模型没有返回 JSON，原文：\n%s" % txt[:800])
+        sys.exit(2)
+    data = json.loads(m.group(0))
+    write_json(wpath(work, "audit.json"), data)
+
+    print("\n镜 | 场景 | 服装 | 同一角色")
+    for s in data.get("shots", []):
+        print("%2s | %s | %s | %s" % (s.get("index"), s.get("scene", "")[:26],
+                                      s.get("wardrobe", "")[:20], s.get("char_same")))
+    bad = []
+    # v1.4.1：shots.json 里声明了 space 时，换景是剧本设计（如 墓地→铁门→楼梯→走廊），
+    # 只为「声明同一空间却被拍成两个地方」判失败；没声明就维持原来的严格判定。
+    space = {int(r.get("index") or 0): (r.get("space") or "").strip() for r in rows}
+    for c in data.get("scene_chain", []):
+        if c.get("same_place") is False:
+            a, b = int(c.get("from") or 0), int(c.get("to") or 0)
+            sa, sb = space.get(a), space.get(b)
+            if sa and sb and sa != sb:
+                print("  · 镜%d→镜%d 换景（%s → %s），剧本声明内，不计失败" % (a, b, sa, sb))
+                continue
+            bad.append("镜%s→镜%s 场景不连贯：%s" % (a, b, c.get("why", "")))
+    for s in data.get("shots", []):
+        if s.get("char_same") is False:
+            bad.append("镜%s 人物不一致" % s.get("index"))
+        # v1.5 海外线：画面里不许出现任何文字（字幕会另出 SRT，平台也不吃烧字画面）
+        if s.get("onscreen_text") is True:
+            bad.append("镜%s 画面内出现文字，海外线要求零文字" % s.get("index"))
+    if has_ref and data.get("wardrobe_match_ref") is False:
+        bad.append("成片服装与参考图不一致")
+    for p in data.get("problems", []):
+        bad.append("模型提示：%s" % p)
+    print("\n验收：%s" % ("通过" if not bad else "★ 不通过 %d 条" % len(bad)))
+    for b in bad:
+        print("  ✗ " + b)
+    print("明细已写入 audit.json")
+    if bad:
+        sys.exit(2)
+    return data
+
+
+def cmd_level(work, video, out=None, target=-14.0):
+    """整片电平归一到 target LUFS，限幅到 -3 dBFS 以内，视频不重编码。"""
+    out = out or video
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", video,
+                        "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    m = re.findall(r"I:\s+(-?[0-9.]+) LUFS", p.stderr or "")
+    peak = re.findall(r"Peak:\s+(-?[0-9.]+) dBFS", p.stderr or "")
+    cur = float(m[-1]) if m else None
+    if cur is None:
+        die("读不到响度")
+    gain = target - cur
+    print("当前 %.1f LUFS / 真峰 %s dBFS → 目标 %.1f LUFS，增益 %+.1f dB"
+          % (cur, peak[-1] if peak else "?", target, gain))
+    tmp = out + ".tmp.mp4"
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-c:v", "copy",
+        "-af", "volume=%.2fdB,alimiter=level=disabled:limit=0.7:attack=3:release=80" % gain,
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp])
+    os.replace(tmp, out)
+    print("电平已归一: %s" % out)
+
+
+# ---------------------------------------------------------------- 成本核算（v1.4.1）
+
+# 火山方舟视频生成模型牌价，单位 元/百万 token（官方文档 82379/1544106，2026-12 核）
+# 元组 = (输入不含视频, 输入含视频)；复刻链路必带原片片段，走"含视频"档
+GEN_RATES = {
+    "doubao-seedance-2-0-mini":  {"720p": (23.0, 14.0)},
+    "doubao-seedance-2-0-fast":  {"720p": (37.0, 22.0)},
+    "doubao-seedance-2-0":       {"720p": (46.0, 28.0), "1080p": (51.0, 31.0)},
+    "doubao-seedance-2-5-flash": {"720p": (46.0, 28.0)},
+    "doubao-seedance-2-5":       {"720p": (70.0, 42.0), "1080p": (77.0, 46.0)},
+}
+
+
+def gen_tokens(in_sec, out_sec, w, h, fps):
+    """官方估算式：(输入视频时长+输出视频时长) × 宽 × 高 × 帧率 ÷ 1024"""
+    return (in_sec + out_sec) * w * h * fps / 1024.0
+
+
+def shot_cost(model, in_sec, out_sec, w, h, fps, res="720p"):
+    rates = GEN_RATES.get(model, {}).get(res)
+    if not rates:
+        return None
+    rate = rates[1] if in_sec > 0 else rates[0]
+    return gen_tokens(in_sec, out_sec, w, h, fps) / 1e6 * rate
+
+
+def cmd_cost(work, model=None, compare=None, runs=None, in_sec=None,
+             width=720, height=1280, fps=24, res="720p"):
+    """统一成本口径：按镜数/时长/模型折算单条花费，可与另一个模型对比差额"""
+    rows = read_json(wpath(work, "shots.json"), []) or []
+    if not rows:
+        rows = read_json(wpath(work, "plan.json"), []) or []
+    if not rows:
+        print("缺少 shots.json / plan.json，无法核算")
+        sys.exit(2)
+    refcfg = read_json(wpath(work, "ref.json"), {}) or {}
+    model = model or refcfg.get("genModel") or DEFAULT_GEN_MODEL
+    compare = compare or DEFAULT_GEN_MODEL
+
+    durs = [(int(r.get("index") or i + 1), int(r.get("dur") or 0)) for i, r in enumerate(rows)]
+    out_total = sum(d for _, d in durs)
+    per_shot_in = in_sec if in_sec else None
+
+    print("计费口径（火山方舟官方折算，无平台计费接口可查，属估算）")
+    print("  输出规格: %dx%d @ %dfps  共 %d 镜 / %d 秒" % (width, height, fps, len(durs), out_total))
+
+    def total(m):
+        s = 0.0
+        for _, d in durs:
+            cin = per_shot_in if per_shot_in is not None else d
+            c = shot_cost(m, cin, d, width, height, fps, res)
+            if c is None:
+                return None
+            s += c
+        return s
+
+    t_main, t_cmp = total(model), total(compare)
+    if t_main is None:
+        print("  ✗ 未收录模型 %s 的牌价，可选: %s" % (model, "、".join(sorted(GEN_RATES))))
+        sys.exit(2)
+
+    tok = gen_tokens(per_shot_in if per_shot_in is not None else durs[0][1],
+                     durs[0][1], width, height, fps)
+    print("  单镜 token 用量: %.0f /镜（输入 %s 秒 + 输出 %d 秒）"
+          % (tok, "%.1f" % (per_shot_in if per_shot_in is not None else durs[0][1]), durs[0][1]))
+    print("")
+    print("  %-26s %8.2f 元/条  %6.2f 元/镜  %5.2f 元/输出秒"
+          % (model, t_main, t_main / len(durs), t_main / max(out_total, 1)))
+    if t_cmp is not None and compare != model:
+        print("  %-26s %8.2f 元/条  %6.2f 元/镜  %5.2f 元/输出秒"
+              % (compare, t_cmp, t_cmp / len(durs), t_cmp / max(out_total, 1)))
+        d = t_main - t_cmp
+        print("  差额: %+.2f 元/条（%+.2f 元/镜，%.2f 倍）"
+              % (d, d / len(durs), (t_main / t_cmp) if t_cmp else 0))
+    if runs:
+        print("")
+        print("  实际生成 %d 次（重试 %d 次）: %s 约 %.2f 元，%s 约 %.2f 元"
+              % (runs, runs - len(durs), model, t_main * runs / len(durs),
+                 compare, (t_cmp or 0) * runs / len(durs)))
+        if t_cmp is not None and compare != model:
+            print("  本单因换模型多花: 约 %.2f 元" % ((t_main - t_cmp) * runs / len(durs)))
+    write_json(wpath(work, "cost.json"), {
+        "model": model, "compare": compare, "shots": len(durs),
+        "out_sec": out_total, "res": "%dx%d@%d" % (width, height, fps),
+        "per_shot_yuan": round(t_main / len(durs), 3),
+        "total_yuan": round(t_main, 2),
+        "compare_total_yuan": round(t_cmp, 2) if t_cmp is not None else None,
+        "diff_yuan": round(t_main - t_cmp, 2) if t_cmp is not None else None,
+        "runs": runs, "note": "按火山方舟官方 token 牌价折算，平台实际扣费未公开"
+    })
+    print("")
+    print("  已写入 cost.json")
+
+
+def cmd_stable(work, out, target=None):
+    """v1.5 稳定性闸门：提速后最容易坏的五件事，逐项硬检查，全过才算能交付。"""
+    meta = read_json(wpath(work, "source_meta.json"), {}) or {}
+    m = probe_media(out)
+    target = float(target) if target else float(meta.get("duration") or 0)
+    bad = []
+
+    # 1 帧率必须是整数，且提速后应当 >= 24（掉帧观感的根源）
+    fps = m.get("fps") or 0
+    if abs(fps - round(fps)) > 0.01:
+        bad.append("帧率 %.3f 非整数，丢/补帧不可控" % fps)
+    print("① 帧率: %.3f fps  %s" % (fps, "OK" if abs(fps - round(fps)) <= 0.01 else "★"))
+
+    # 2 冻帧：>=0.4 秒画面无变化
+    p = sh(["ffmpeg", "-i", out, "-vf", "freezedetect=n=-55dB:d=0.4",
+            "-map", "0:v", "-f", "null", "-"], check=False)
+    freezes = re.findall(r"freeze_duration:\s*([0-9.]+)", p.stderr or "")
+    freezes = [float(x) for x in freezes if float(x) >= 0.4]
+    if freezes:
+        bad.append("冻帧 %d 处（最长 %.2f 秒）" % (len(freezes), max(freezes)))
+    print("② 冻帧: %s" % ("无" if not freezes else "★ %d 处 %s" % (len(freezes), freezes)))
+
+    # 3 音画时长差 <= 1 帧
+    vd = float(m["duration"])
+    ad = None
+    pj = sh(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", out], check=False)
+    try:
+        for s in json.loads(pj.stdout).get("streams", []):
+            if s.get("codec_type") == "audio":
+                ad = float(s.get("duration") or 0)
+    except Exception:
+        pass
+    if ad:
+        drift = abs(vd - ad)
+        frame = 1.0 / max(fps, 1)
+        if drift > frame + 0.002:
+            bad.append("音画时长差 %.3f 秒 > 1 帧（%.3f）" % (drift, frame))
+        print("③ 音画: 视频 %.3f / 音频 %.3f，差 %.3f 秒  %s"
+              % (vd, ad, drift, "OK" if drift <= frame + 0.002 else "★"))
+    else:
+        print("③ 音画: 无音轨，跳过")
+
+    # 4 拼接点闪帧：每段切点前后 2 帧差分突变
+    segs = read_json(wpath(work, "segments.json"), []) or []
+    if len(segs) >= 2:
+        acc, cuts = 0.0, []
+        for s in segs[:-1]:
+            acc += float(s.get("duration") or 0)
+            cuts.append(acc)
+        speed = (sum(float(s.get("duration") or 0) for s in segs) / vd) if vd else 1.0
+        hits = []
+        for c in cuts:
+            t = c / speed
+            p = sh(["ffmpeg", "-ss", "%.3f" % max(t - 0.2, 0), "-t", "0.4", "-i", out,
+                    "-vf", "select='gt(scene,0.35)',metadata=print", "-an", "-f", "null", "-"],
+                   check=False)
+            n = len(re.findall(r"pts_time", p.stderr or ""))
+            if n > 1:      # 切点本身有 1 次突变是正常的，>1 说明切点抖动
+                hits.append(round(t, 2))
+        if hits:
+            bad.append("切点抖动: %s" % hits)
+        print("④ 切点: %d 个切点，异常 %d 处 %s" % (len(cuts), len(hits), "OK" if not hits else "★"))
+
+    # 5 电平
+    p = sh(["ffmpeg", "-hide_banner", "-nostats", "-i", out, "-filter_complex",
+            "ebur128=peak=true", "-f", "null", "-"], check=False)
+    lufs_m = re.findall(r"I:\s*(-?[0-9.]+)\s*LUFS", p.stderr or "")
+    peak_m = re.findall(r"Peak:\s*(-?[0-9.]+)\s*dBFS", p.stderr or "")
+    lufs = lufs_m[-1] if lufs_m else None      # 末尾那行才是汇总，前面是逐帧瞬时值
+    peak = peak_m[-1] if peak_m else None
+    if lufs:
+        lv = float(lufs)
+        ok_l = -15.0 <= lv <= -13.0
+        if not ok_l:
+            bad.append("响度 %.1f LUFS 不在 -14±1" % lv)
+        print("⑤ 电平: %s LUFS / 真峰 %s dBFS  %s"
+              % (lv, peak or "?", "OK" if ok_l else "★"))
+        if peak and float(peak) > -1.0:
+            bad.append("真峰 %s dBFS 高于 -1.0，有削波风险" % peak)
+
+    # 6 与源片时长
+    diff = vd - target
+    print("⑥ 时长: %.3f vs 目标 %.3f，差 %+.3f 秒  %s"
+          % (vd, target, diff, "OK" if abs(diff) <= 0.5 else "★超出 0.5 秒"))
+    if abs(diff) > 0.5:
+        bad.append("时长差 %+.3f 秒" % diff)
+
+    write_json(wpath(work, "stable.json"),
+               {"video": os.path.abspath(out), "fps": fps, "duration": vd,
+                "lufs": float(lufs) if lufs else None,
+                "peak": float(peak) if peak else None,
+                "problems": bad})
+    print("\n稳定性: %s" % ("通过" if not bad else "★ 不通过 %d 条" % len(bad)))
+    for b in bad:
+        print("  ✗ " + b)
+    if bad:
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------- S10 英语口播 + SRT（v1.5）
+
+# 海外线：人物口播统一英语；画面里不出现任何字幕，字幕单独出 .srt 交付
+VOICES = {
+    "girl": "en-US-AnaNeural",      # 小女孩
+    "boy": "en-US-AnaNeural",
+    "woman": "en-US-AriaNeural",    # 成年女
+    "man": "en-US-GuyNeural",       # 成年男
+    "narrator": "en-US-GuyNeural",
+}
+
+
+def _wrap_subs(text, width=42, max_lines=2):
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= width:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:                      # 超两行就均分成两行，宁短不断句
+        mid = len(lines) // 2
+        lines = [" ".join(lines[:mid]), " ".join(lines[mid:])]
+    return "\n".join(lines)
+
+
+def _srt_time(sec):
+    ms = int(round(float(sec) * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
+
+
+def cmd_subs(work, out=None, lang=None):
+    """把 dialogue.json 出成 .srt（不烧进画面）。"""
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    lang = lang or ref.get("lang") or LANG_DEFAULT
+    dlg = read_json(wpath(work, "dialogue.json"), [])
+    if not dlg:
+        die("缺少 dialogue.json（[{start,end,role,text}]），先写台词稿")
+    out = out or wpath(work, "subs_%s.srt" % lang)
+    blocks = []
+    for i, d in enumerate(dlg, 1):
+        blocks.append("%d\n%s --> %s\n%s\n" % (
+            i, _srt_time(d["start"]), _srt_time(d["end"]),
+            _wrap_subs(d.get(lang) or d.get("text") or "")))
+    write_text(out, "\n".join(blocks))
+    print("字幕: %s（%d 条 / %s / 未烧进画面）" % (os.path.abspath(out), len(dlg), lang))
+    return out
+
+
+def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=1.35,
+            voice=None):
+    """英语口播：逐条 TTS → 按源片时间码贴回 → 原环境声压到 Ambient 作底噪。
+    音画基线不变（-c:v copy），只重做音轨。"""
+    import asyncio
+    try:
+        import edge_tts
+    except Exception:
+        die("未安装 edge-tts（pip install edge-tts）")
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    lang = lang or ref.get("lang") or LANG_DEFAULT
+    dlg = read_json(wpath(work, "dialogue.json"), [])
+    if not dlg:
+        die("缺少 dialogue.json（[{start,end,role,text}]）")
+    segs = read_json(wpath(work, "segments.json"), []) or []
+    video = video or wpath(work, "dub_src.mp4")
+    if not os.path.exists(video):
+        die("找不到待配音的视频: %s" % video)
+    tmp = wpath(work, "_diag", "tts")
+    os.makedirs(tmp, exist_ok=True)
+
+    parts, filters, labels = [], [], []
+    for i, d in enumerate(dlg, 1):
+        text = d.get(lang) or d.get("text") or ""
+        if not text.strip():
+            continue
+        v = voice or VOICES.get(str(d.get("role") or "woman"), VOICES["woman"])
+        fp = os.path.join(tmp, "line%02d.mp3" % i)
+        speed = float(d.get("rate") or 0)
+
+        async def _say(t=text, vv=v, path=fp, rt=speed):
+            await edge_tts.Communicate(t, vv, rate="%+d%%" % int(rt)).save(path)
+        for attempt in range(3):
+            try:
+                asyncio.run(_say())
+                break
+            except Exception as e:
+                if attempt == 2:
+                    die("TTS 失败（第 %d 条）：%s" % (i, e))
+                time.sleep(1.5)
+        m = probe_media(fp)
+        slot = float(d["end"]) - float(d["start"])
+        tempo = 1.0
+        if m["duration"] > slot > 0:
+            tempo = min(m["duration"] / slot, max_atempo)
+            print("  第%d条 %.2f 秒 > 槽位 %.2f 秒 → 加速 %.2fx" % (i, m["duration"], slot, tempo))
+        chain = "atempo=%.4f," % tempo if tempo > 1.001 else ""
+        filters.append("[%d:a]%sadelay=%d|%d,volume=1.0[l%d]"
+                       % (len(parts) + 1, chain, int(float(d["start"]) * 1000),
+                          int(float(d["start"]) * 1000), i))
+        parts.append(fp)
+        labels.append("[l%d]" % i)
+
+    if not parts:
+        die("dialogue.json 里没有可配音的台词")
+    # 输入 0 是成片，1..n 是各条配音
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", video]
+    for p in parts:
+        cmd += ["-i", p]
+    mix = ("[0:a]volume=%.1fdB[amb];" % ambient_db) + ";".join(filters)
+    mix += ";%s[amb]amix=inputs=%d:duration=first:dropout_transition=0:normalize=0[mix0]"
+    mix = mix % ("".join(labels), len(labels) + 1)
+    # 压混后再统一提电平到 -14 LUFS 量级（与 S9 同一套参数，避免两条链路响度不一致）
+    mix += ";[mix0]volume=16dB,alimiter=level=disabled:limit=0.7:attack=3:release=80[mix]"
+    out = out or wpath(work, "dub_%s.mp4" % lang)
+    cmd += ["-filter_complex", mix, "-map", "0:v", "-map", "[mix]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", out]
+    sh(cmd)
+    m = probe_media(out)
+    print("配音成片: %s（%.3f 秒 / %d 条%s口播）"
+          % (os.path.abspath(out), m["duration"], len(parts), lang))
+    return out
+
+
+def cmd_verify(work, out, speed=1.0):
     meta = read_json(wpath(work, "source_meta.json"), {})
     m = probe_media(out)
     src = float(meta.get("duration") or 0)
@@ -1278,10 +1923,17 @@ def cmd_verify(work, out):
                                      meta.get("acodec") or "无音轨"))
     print("成片: %.3f 秒 %sx%s %s" % (m["duration"], m["width"], m["height"],
                                      m["acodec"] or "无音轨"))
-    diff = m["duration"] - src
+    # 提速版要折算回原速再比，否则必然差出一大截（v1.4.1）
+    if speed and abs(speed - 1.0) > 1e-6:
+        parsed = m["duration"] * speed
+        print("提速 %.2fx：折算回原速 %.3f 秒" % (speed, parsed))
+        diff = parsed - src
+    else:
+        diff = m["duration"] - src
     print("时长差: %+.3f 秒  %s" % (diff, "OK" if abs(diff) <= 0.5 else "★超出 0.5 秒"))
     if meta.get("height") and m["height"] and meta["height"] != m["height"]:
-        print("★ 分辨率不一致")
+        print("分辨率: 源片 %sP → 成片 %sP（复刻按平台最高 720P 出片，属预期）"
+              % (meta["height"], m["height"]))
     if meta.get("has_audio") and not m["has_audio"]:
         print("★ 成片丢音轨")
     return abs(diff) <= 0.5
@@ -1389,7 +2041,7 @@ def cmd_check(work):
 # ---------------------------------------------------------------- 入口
 
 def main():
-    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v1.2 流水线（9 阶段）")
+    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v2.0 流水线（S0-S10）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, **kw):
@@ -1405,6 +2057,8 @@ def main():
     p.add_argument("--image", help="参考图本地路径；给了就顺带上传")
     p.add_argument("--replace", help='要替换的原片角色名，多个用逗号：--replace "粉色衣服的女孩"')
     p.add_argument("--role-name", default=None)
+    p.add_argument("--look", choices=["ref", "src"], default=None,
+                   help="造型口径：ref=全取参考图（默认），src=只换脸、服装沿用原片")
     p = sub.add_parser("probe"); p.add_argument("work"); p.add_argument("video")
     p.add_argument("--fps", type=float, default=5)
     p = sub.add_parser("frames"); p.add_argument("work"); p.add_argument("video")
@@ -1425,12 +2079,13 @@ def main():
     p.add_argument("--below", type=float, default=80, help="改写阈值，默认 80；配合 --force 可打磨 80-95 分的镜头")
     p = sub.add_parser("norm"); p.add_argument("work")
     p.add_argument("--only"); p.add_argument("--dry", action="store_true")
+    p.add_argument("--look", choices=["ref", "src"], default=None)
     p = sub.add_parser("build"); p.add_argument("work")
     p.add_argument("--role-name", default="围裙女子"); p.add_argument("--ref", default="摩西1")
     p.add_argument("--out-name", default="storyboard_final.txt")
     p = sub.add_parser("create"); p.add_argument("work")
     p.add_argument("--video"); p.add_argument("--ref-image"); p.add_argument("--name", default="小剧场复刻")
-    p.add_argument("--model", default=DEFAULT_GEN_MODEL); p.add_argument("--ratio", default="720x1280")
+    p.add_argument("--model", help="生成模型；不传则沿用 ref.json 的 genModel，再回落 %s" % DEFAULT_GEN_MODEL); p.add_argument("--ratio", default="720x1280")
     p = sub.add_parser("poll"); p.add_argument("work")
     p.add_argument("--targets"); p.add_argument("--interval", type=int, default=10)
     p.add_argument("--timeout", type=int, default=1800)
@@ -1447,7 +2102,35 @@ def main():
     p = sub.add_parser("material"); p.add_argument("work"); p.add_argument("--out-dir", default="segments")
     p = sub.add_parser("concat"); p.add_argument("work"); p.add_argument("--out", required=True)
     p.add_argument("--segments")
+    p.add_argument("--speed", type=float, default=1.0, help="提速倍率，自动吸附到 1.00/1.05/1.10/1.15/1.20")
+    p.add_argument("--target", type=float, help="目标时长（源片秒数）；给了就按总时长反算倍率，忽略 --speed")
+    p.add_argument("--fps-out", type=int, default=None, help="输出帧率，提速默认 30")
+    p.add_argument("--max-trim", type=float, default=0.40, help="每段首尾最多削多少秒静止帧")
+    p.add_argument("--no-trim", action="store_true", help="不削每段首尾静止帧")
+    p = sub.add_parser("stable"); p.add_argument("work"); p.add_argument("--out", required=True)
+    p.add_argument("--target", type=float, help="目标时长，默认取 source_meta 的源片时长")
+    p = sub.add_parser("subs"); p.add_argument("work")
+    p.add_argument("--out"); p.add_argument("--lang", default=None)
+    p = sub.add_parser("dub"); p.add_argument("work")
+    p.add_argument("--video", help="待配音的成片，默认 <work>/dub_src.mp4")
+    p.add_argument("--out"); p.add_argument("--lang", default=None)
+    p.add_argument("--voice", help="强制指定 edge-tts 声线，覆盖 role 默认")
+    p.add_argument("--ambient-db", type=float, default=-11.0, help="原环境声压低多少 dB")
+    p = sub.add_parser("level"); p.add_argument("work"); p.add_argument("--video", required=True)
+    p.add_argument("--out", help="默认原地覆盖")
+    p.add_argument("--target", type=float, default=-14.0, help="目标整片响度 LUFS，默认 -14")
+    p = sub.add_parser("audit"); p.add_argument("work"); p.add_argument("--video")
+    p.add_argument("--ref-image"); p.add_argument("--model")
+    p = sub.add_parser("cost"); p.add_argument("work")
+    p.add_argument("--model", help="本次用的生成模型，默认取 ref.json 的 genModel")
+    p.add_argument("--compare", help="对比基准模型，默认 doubao-seedance-2-0-mini")
+    p.add_argument("--runs", type=int, help="实际生成次数（含重试），给了就按真实次数算总账")
+    p.add_argument("--in-sec", type=float, help="单镜输入视频时长，默认等于该镜输出时长")
+    p.add_argument("--width", type=int, default=720); p.add_argument("--height", type=int, default=1280)
+    p.add_argument("--fps", type=int, default=24)
+    p.add_argument("--res", default="720p", choices=["720p", "1080p"])
     p = sub.add_parser("verify"); p.add_argument("work"); p.add_argument("--out", required=True)
+    p.add_argument("--speed", type=float, default=1.0, help="成片的提速倍率；给了就折算回原速再比时长")
     p = sub.add_parser("status"); p.add_argument("work")
     p = sub.add_parser("check"); p.add_argument("work")
 
@@ -1455,7 +2138,7 @@ def main():
     c = a.cmd
     if c == "init": cmd_init(a.work)
     elif c == "upload": cmd_upload(a.work, a.file, a.kind, a.name)
-    elif c == "ref": cmd_ref(a.work, a.image, a.replace, a.role_name)
+    elif c == "ref": cmd_ref(a.work, a.image, a.replace, a.role_name, a.look)
     elif c == "probe": cmd_probe(a.work, a.video, a.fps)
     elif c == "frames": cmd_frames(a.work, a.video, a.fps, a.width)
     elif c == "analyze": cmd_analyze(a.work, a.full, a.synth, a.batch, a.fps)
@@ -1463,7 +2146,7 @@ def main():
     elif c == "playbook": cmd_playbook(a.work, a.ref_image, a.desc, a.fps)
     elif c == "playbook-run": cmd_playbook_run(a.work, a.models, a.only)
     elif c == "deai": cmd_deai(a.work, a.only, a.force, a.model, a.max_rounds, a.below)
-    elif c == "norm": cmd_norm(a.work, a.only, a.dry)
+    elif c == "norm": cmd_norm(a.work, a.only, a.dry, a.look)
     elif c == "build": cmd_build(a.work, a.role_name, a.ref, a.out_name)
     elif c == "create": cmd_create(a.work, a.video, a.ref_image, a.name, a.model, a.ratio)
     elif c == "poll": cmd_poll(a.work, a.targets, a.interval, a.timeout)
@@ -1475,8 +2158,16 @@ def main():
     elif c == "adopt": cmd_adopt(a.work, a.indexes)
     elif c == "save": cmd_save(a.work, a.prefix, a.indexes)
     elif c == "material": cmd_material(a.work, a.out_dir)
-    elif c == "concat": cmd_concat(a.work, a.out, a.segments)
-    elif c == "verify": cmd_verify(a.work, a.out)
+    elif c == "concat": cmd_concat(a.work, a.out, a.segments, a.speed, not a.no_trim,
+                                   a.target, a.fps_out, a.max_trim)
+    elif c == "stable": cmd_stable(a.work, a.out, a.target)
+    elif c == "subs": cmd_subs(a.work, a.out, a.lang)
+    elif c == "dub": cmd_dub(a.work, a.video, a.out, a.lang, a.ambient_db, voice=a.voice)
+    elif c == "level": cmd_level(a.work, a.video, a.out, a.target)
+    elif c == "audit": cmd_audit(a.work, a.video, a.ref_image, a.model)
+    elif c == "cost": cmd_cost(a.work, a.model, a.compare, a.runs, a.in_sec,
+                               a.width, a.height, a.fps, a.res)
+    elif c == "verify": cmd_verify(a.work, a.out, a.speed)
     elif c == "status": cmd_status(a.work)
     elif c == "check": cmd_check(a.work)
 
