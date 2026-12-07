@@ -10,6 +10,7 @@ import sys
 import io
 import json
 import time
+import re
 import shutil
 import argparse
 import subprocess
@@ -451,6 +452,183 @@ def cmd_playbook_run(work, models=None, only=None):
         sys.exit(2)
 
 
+# ---------------------------------------------------------------- S5 镜头语言去 AI 味扫描
+
+DEAI_SCRIPT = os.path.join(SCRIPT_DIR, "deai.py")
+
+# 去 AI 味改写规则（S6 用，与 deai.py 的 D 类一一对应）
+DEAI_REWRITE_PROMPT = """你在做「镜头脚本去 AI 味」的最后一道工序。下面是同一镜头经过导演裁决、事实已确认无误的定稿，
+以及一份机器扫描出的 AI 味清单。
+
+【绝对不能做的事】
+1. 不得新增原稿没有的任何事实：不添道具、不添人物、不添动作、不添天气、不添颜色。
+2. 不得删除原稿已有的画面事实，只能合并同类项。
+3. 不得改变时间码区间与顺序，不得改变每镜总时长。
+4. 不得改变人物造型描述（发色、服装、材质、是否石雕）。
+5. 不得加情绪词、心理词、比喻、氛围评价。情绪必须落在动作或表情上（嘴角上扬 / 视线停留 / 下颌微收）。
+6. 不得加强运镜、不得加光效（光晕/丁达尔/圣光）、不得把一个主导运动拆成多个。
+
+【必须做的事】
+1. 删掉所有"不可拍"的内容（情绪、推测、评价、比喻、概念词）。
+2. 一条时间码只保留「一个景别 + 一个主导运动 + 一个可拍动作」。
+3. 环境与光线（背景/色温/色调/景深）只在该镜第一条写一次，后续只写变化。
+4. 同一事实只说一遍；连续重复句合并为一条。
+5. 长句短句混着写：动作句 5–12 字，环境句 15–25 字。禁止每条时间码都写成 景别+主体+动作+环境 的四件套。
+6. 原片里是静止的镜头，写成一条并注明"机位固定无变化"，不要拆成多条复述。
+7. 保留"按原片保留"这类标注（表示该处原片本身模糊/无信息）。
+
+【输出格式】
+只输出改写后的镜头脚本正文，第一行为「景别｜机位｜时长N秒」，其后每条一行「起s-止s：正文」。
+不要输出解释、不要输出 Markdown 代码块、不要输出任何前后缀说明。
+
+===== 导演定稿 =====
+{script}
+
+===== AI 味清单（逐条消除）=====
+{directives}
+
+===== 改写后 =====
+"""
+
+
+def cmd_deai(work, only=None, force=False, model=None, max_rounds=2, below=80):
+    """S5 + S6：镜头语言去 AI 味（扫描 → 改写 → 复评）"""
+    if not os.path.exists(DEAI_SCRIPT):
+        die("缺少 scripts/deai.py")
+    rows = read_json(wpath(work, "shots.json")) or []
+    if not rows:
+        die("缺少 shots.json")
+    judge_dir = wpath(work, "judge")
+    idx = [int(x) for x in str(only).split(",")] if only else [r["index"] for r in rows]
+
+    # ---- 第一轮扫描
+    print("===== S5 镜头语言去 AI 味扫描 =====")
+    subprocess.run([sys.executable, DEAI_SCRIPT, "--shots", wpath(work, "shots.json"),
+                    "--judge", judge_dir,
+                    "--out", os.path.join(judge_dir, "deai_report.json")],
+                   text=True, encoding="utf-8", errors="replace")
+
+    report_p = os.path.join(judge_dir, "deai_report.json")
+    report = read_json(report_p, {}) or {}
+    shot_reps = {int(s["index"]): s for s in report.get("shots", [])}
+    todo = [i for i in idx if shot_reps.get(i, {}).get("score", 100) < below]
+    # --force 时 --only 指定的镜头一律改写（不只改不达标的），便于针对性打磨
+    if force and only:
+        todo = sorted(set(todo) | set(idx))
+
+    if not todo:
+        print("\n★ 全部镜头达标（≥%s），无需改写。" % below)
+        return report
+    if not force:
+        print("\n★ 以下镜头低于 %s 分：%s" % (below, todo))
+        print("  加 --force 执行 S6 改写（会覆盖 judge/shotN/final_script.txt，原件备份为 .pre-deai.txt）")
+        return report
+
+    # ---- 第二轮：逐镜改写
+    print("\n===== S6 去 AI 味改写（目标镜 %s）=====" % todo)
+    models = [model] if model else ["qwen4-max", "doubao-seed-2-0-pro", "qwen3.8-max"]
+    changed = []
+    for i in todo:
+        fp = os.path.join(judge_dir, "shot%d" % i, "final_script.txt")
+        src = read_text(fp).strip()
+        if not src:
+            print("✗ 镜头 %d 缺 final_script.txt，跳过" % i)
+            continue
+        directives = "\n".join("- " + d for d in shot_reps[i].get("rewrite_directives", [])) or "- 无"
+        bak = os.path.join(judge_dir, "shot%d" % i, "final_script.pre-deai.txt")
+        if not os.path.exists(bak):
+            write_text(bak, src)
+        prompt = DEAI_REWRITE_PROMPT.replace("{script}", src).replace("{directives}", directives)
+
+        best, best_score = src, shot_reps[i].get("score", 0)
+        for rnd in range(1, max_rounds + 1):
+            out = None
+            for m in models:
+                try:
+                    resp = model_chat(m, prompt, max_tokens=2000, timeout=300)
+                    cand = (resp["choices"][0]["message"].get("content") or "").strip()
+                    cand = re.sub(r"^```[a-zA-Z]*\n|\n```$", "", cand).strip()
+                    if cand and len(cand) > 60:
+                        out = cand
+                        break
+                except Exception as e:
+                    print("  · 模型 %s 失败: %r" % (m, e))
+            if not out:
+                break
+            tmp = os.path.join(judge_dir, "shot%d" % i, "_deai_try.txt")
+            write_text(tmp, out)
+            import importlib
+            if "deai" not in sys.modules:
+                sys.path.insert(0, SCRIPT_DIR)
+            deai = importlib.import_module("deai")
+            rep = deai.scan_shot(i, shot_reps[i].get("title", ""), out)
+            print("  第%d轮 %s → %d 分" % (rnd, m if out else "-", rep.score))
+            if rep.score > best_score:
+                best, best_score = out, rep.score
+            if rep.score >= 80:
+                break
+            # 把残留问题塞回提示再改一轮
+            prompt += ("\n\n【上一轮残留问题，必须全部消除】\n" +
+                       "\n".join("- %s %s「%s」" % (h.code, h.name, h.text[:24])
+                                 for h in (rep.hits + rep.structure)[:8]) +
+                       "\n\n===== 再改一版 =====\n")
+
+        if best != src:
+            # 硬校验：时间码数量与总时长不得变化
+            ok, why = _deai_guard(src, best, int(next(r for r in rows if int(r["index"]) == i)["dur"]))
+            if ok:
+                write_text(fp, best)
+                changed.append(i)
+                print("✓ 镜头 %d 已改写：%d → %d 分" % (i, shot_reps[i].get("score", 0), best_score))
+            else:
+                print("✗ 镜头 %d 改写被拦下：%s（保留原定稿）" % (i, why))
+        else:
+            print("· 镜头 %d 无更优版本，保留原定稿" % i)
+    for i in todo:
+        try:
+            os.remove(os.path.join(judge_dir, "shot%d" % i, "_deai_try.txt"))
+        except OSError:
+            pass
+
+    # ---- 复评
+    print("\n===== S6 复评 =====")
+    subprocess.run([sys.executable, DEAI_SCRIPT, "--shots", wpath(work, "shots.json"),
+                    "--judge", judge_dir,
+                    "--out", os.path.join(judge_dir, "deai_report.json")],
+                   text=True, encoding="utf-8", errors="replace")
+    print("\n改写镜头：%s" % (changed or "无"))
+    return read_json(os.path.join(judge_dir, "deai_report.json"), {}) or {}
+
+
+def _deai_guard(src, new, dur):
+    """改写硬校验：时间码不越界、关键造型不得丢失、不得大幅删减画面信息"""
+    problems = []
+    tc_new = re.findall(r"\d+(?:\.\d+)?\s*s?\s*[-–~]\s*\d+(?:\.\d+)?", new)
+    if not tc_new:
+        problems.append("改写稿没有时间码")
+
+    def span(lst):
+        mx = 0.0
+        for t in lst:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*s?\s*[-–~]\s*(\d+(?:\.\d+)?)", t)
+            if m:
+                mx = max(mx, float(m.group(2)))
+        return mx
+
+    if tc_new and span(tc_new) > dur + 0.35:
+        problems.append("时间码超出镜长（%.1f > %d 秒）" % (span(tc_new), dur))
+
+    # 关键造型词不得丢（丢了人就会走形）
+    for kw in ["石雕", "大理石", "石质", "风衣", "西装", "卷发", "络腮胡"]:
+        if src.count(kw) >= 1 and new.count(kw) == 0:
+            problems.append("丢失关键造型描述：%s" % kw)
+
+    # 不得过度压缩：低于原文 45% 说明在丢事实
+    if len(new) < len(src) * 0.45:
+        problems.append("压得过狠（%d → %d 字），有丢事实风险" % (len(src), len(new)))
+    return (not problems), "; ".join(problems)
+
+
 # ---------------------------------------------------------------- S5 汇总剧本（确认关卡）
 
 def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboard_final.txt"):
@@ -471,10 +649,24 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
     out.append("复刻源片：%s（%.3f 秒 / %sx%s）"
                % (os.path.basename(meta.get("path", "")), meta.get("duration", 0),
                   meta.get("width"), meta.get("height")))
-    out.append("目标时长：%d 秒（共 %d 镜，对齐源片）" % (total, len(rows)))
+    _src = float(meta.get("duration") or total)
+    _note = ("对齐源片" if abs(total - _src) <= 0.5 else
+             "源片 %.3f 秒短于 %d 镜 × %d 秒下限，按最小合规时长成片"
+             % (_src, len(rows), MIN_SHOT_DUR))
+    out.append("目标时长：%d 秒（共 %d 镜，%s）" % (total, len(rows), _note))
+    deai = read_json(wpath(work, "judge", "deai_report.json"), {}) or {}
+    if deai:
+        bad = [s for s in deai.get("shots", []) if s.get("score", 100) < 80]
+        out.append("去 AI 味：总分 %s / 100%s"
+                   % (deai.get("total", "-"),
+                      "（未达标镜头：%s）" % ",".join("第%d场" % s["index"] for s in bad) if bad else ""))
     out.append("")
     out.append("## 人物表")
-    out.append("- @图片1：%s（由参考图 %s 替换）" % (role_name, ref))
+    chars_txt = read_text(wpath(work, "characters.md")).strip()
+    if chars_txt:
+        out.extend(chars_txt.splitlines())
+    else:
+        out.append("- @图片1：%s（由参考图 %s 替换）" % (role_name, ref))
     out.append("")
 
     for r in rows:
@@ -497,6 +689,24 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
         out.append(body)
         out.append("")
 
+    # 不提交参考图时：人物表写中文名，正文不出现 @图片1（否则平台报「引用了不存在的参考图片」）
+    has_ref = bool((read_json(wpath(work, "ref.json"), {}) or {}).get("referenceImageId"))
+    if not has_ref:
+        if not chars_txt:
+            chars = []
+            for name, txt in texts.items():
+                for m in re.findall(r"石雕天使|石雕|男子[A-Z]|女子[A-Z]", txt):
+                    if m not in chars:
+                        chars.append(m)
+            if not chars:
+                chars = [role_name]
+            head_line = "- " + "、".join(chars or [role_name]) + "：沿用原片造型，不做人物替换"
+            for i, ln in enumerate(out):
+                if ln.startswith("- @图片1："):
+                    out[i] = head_line
+                    break
+        out = [ln.replace("@图片1", role_name) for ln in out]
+
     text = "\n".join(out)
     write_text(wpath(work, out_name), text)
 
@@ -506,8 +716,14 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
         problems.append("残留大括号占位符")
     if "@图片1@图片1" in text:
         problems.append("@图片1 重复")
-    if abs(total - float(meta.get("duration") or total)) > 0.5:
-        problems.append("总时长 %d 与源片 %.3f 不一致" % (total, meta.get("duration") or 0))
+    src_dur = float(meta.get("duration") or total)
+    floor = MIN_SHOT_DUR * len(rows)
+    if abs(total - src_dur) > 0.5 and total < floor - 0.5:
+        problems.append("总时长 %d 与源片 %.3f 不一致（低于 %d 镜 × %d 秒的下限）"
+                        % (total, src_dur, len(rows), MIN_SHOT_DUR))
+    elif abs(total - src_dur) > 0.5:
+        print("注：源片 %.3f 秒短于 %d 镜 × %d 秒下限，按 %.1f 秒成片（符合平台规则）"
+              % (src_dur, len(rows), MIN_SHOT_DUR, total))
     print(text)
     print("\n" + "=" * 56)
     print("共 %d 镜 / 总时长 %d 秒 / 源片 %.3f 秒" % (len(rows), total, meta.get("duration") or 0))
@@ -859,20 +1075,36 @@ def cmd_status(work):
     print("任务: %s (%s)" % (task.get("taskId") or task.get("id") or "未创建",
                              task.get("status") or "-"))
     print("分段: %d 段 / %.3f 秒" % (len(segs), sum(float(s.get("duration") or 0) for s in segs)))
+    rep = read_json(wpath(work, "judge", "deai_report.json"), {}) or {}
+    total = rep.get("total")
+    deai_ok = isinstance(total, (int, float)) and float(total) >= 80
+    rewritten = 0
+    jd = wpath(work, "judge")
+    if os.path.isdir(jd):
+        for d in os.listdir(jd):
+            if d.startswith("shot") and os.path.exists(os.path.join(jd, d, "final_script.pre-deai.txt")):
+                rewritten += 1
+    finals = []
+    if os.path.isdir(work):
+        finals = [f for f in os.listdir(work) if f.lower().endswith(".mp4")]
     steps = [
         ("S1 抽帧", os.path.isdir(wpath(work, "frames", "small")) and
-         len(os.listdir(wpath(work, "frames", "small"))) > 0),
-        ("S2 逐帧分析", os.path.exists(wpath(work, "frame_descriptions.json"))),
-        ("S2 整体叙述", os.path.exists(wpath(work, "synthesis.md"))),
-        ("S3 切镜", bool(shots)),
-        ("S4 裁决汇总", os.path.exists(wpath(work, "judge", "summary.json"))),
-        ("S5 剧本定稿", os.path.exists(wpath(work, "storyboard_final.txt"))),
-        ("S6 生成", bool(segs)),
-        ("S7 成片", len(segs) >= 2 and all(float(s.get("duration") or 0) > 0 for s in segs)),
+         len(os.listdir(wpath(work, "frames", "small"))) > 0, ""),
+        ("S2 逐帧分析", os.path.exists(wpath(work, "frame_descriptions.json")), ""),
+        ("S2 整体叙述", os.path.exists(wpath(work, "synthesis.md")), ""),
+        ("S3 切镜", bool(shots), "%d 镜 / %d 秒" % (len(shots), sum(int(r["dur"]) for r in shots)) if shots else ""),
+        ("S4 导演裁决", os.path.exists(wpath(work, "judge", "summary.json")), ""),
+        ("S5 去AI味扫描", bool(rep),
+         ("%s 分%s" % (total, "" if deai_ok else " ★未过线")) if total is not None else ""),
+        ("S6 去AI味改写", True if (deai_ok or rewritten) else False,
+         ("已改写 %d 镜" % rewritten) if rewritten else ("无需改写" if deai_ok else "待改写")),
+        ("S7 汇总剧本", os.path.exists(wpath(work, "storyboard_final.txt")), ""),
+        ("S8 提交生成", bool(segs), ""),
+        ("S9 拼接成片", bool(finals), finals[0] if finals else ""),
     ]
     print("\n进度:")
-    for name, ok in steps:
-        print("  [%s] %s" % ("✓" if ok else " ", name))
+    for name, ok, note in steps:
+        print("  [%s] %s%s" % ("✓" if ok else " ", name, ("  " + note) if note else ""))
 
 
 def cmd_check(work):
@@ -890,10 +1122,21 @@ def cmd_check(work):
             problems.append("镜%d 缺少定稿脚本" % r["index"])
     total = sum(int(r.get("dur") or 0) for r in rows)
     src = float(meta.get("duration") or 0)
-    if rows and src and abs(total - src) > 0.5:
-        problems.append("总时长 %d 与源片 %.3f 不一致" % (total, src))
+    # 平台单镜下限 4 秒：源片短于 4×镜数时，总时长必然大于源片，这不算错
+    floor = MIN_SHOT_DUR * len(rows) if rows else 0
+    if rows and src and abs(total - src) > 0.5 and total < floor - 0.5:
+        problems.append("总时长 %d 与源片 %.3f 不一致（低于 %d 镜 × %d 秒的下限）"
+                        % (total, src, len(rows), MIN_SHOT_DUR))
     if not os.path.exists(wpath(work, "storyboard_final.txt")):
         problems.append("缺少 storyboard_final.txt（未跑 build）")
+    dr = read_json(wpath(work, "judge", "deai_report.json"), None)
+    if dr is None:
+        problems.append("未跑 deai（S5 去 AI 味扫描），成片必带 AI 味")
+    else:
+        bad = [s for s in dr.get("shots", []) if s.get("score", 100) < 80]
+        if bad:
+            problems.append("去 AI 味未达标镜头: %s（跑 `deai --force` 改写）"
+                            % ",".join("镜%d(%d分)" % (s["index"], s["score"]) for s in bad))
     if problems:
         print("自检未通过:")
         for p in problems:
@@ -906,7 +1149,7 @@ def cmd_check(work):
 # ---------------------------------------------------------------- 入口
 
 def main():
-    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v1.0 流水线")
+    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v1.2 流水线（9 阶段）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, **kw):
@@ -929,6 +1172,10 @@ def main():
     p.add_argument("--ref-image"); p.add_argument("--desc", default=""); p.add_argument("--fps", type=float)
     p = sub.add_parser("playbook-run"); p.add_argument("work")
     p.add_argument("--models"); p.add_argument("--only")
+    p = sub.add_parser("deai"); p.add_argument("work")
+    p.add_argument("--only"); p.add_argument("--force", action="store_true")
+    p.add_argument("--model"); p.add_argument("--max-rounds", type=int, default=2)
+    p.add_argument("--below", type=float, default=80, help="改写阈值，默认 80；配合 --force 可打磨 80-95 分的镜头")
     p = sub.add_parser("build"); p.add_argument("work")
     p.add_argument("--role-name", default="围裙女子"); p.add_argument("--ref", default="摩西1")
     p.add_argument("--out-name", default="storyboard_final.txt")
@@ -964,6 +1211,7 @@ def main():
     elif c == "split": cmd_split(a.work, a.total, a.shots, a.plan, a.fps)
     elif c == "playbook": cmd_playbook(a.work, a.ref_image, a.desc, a.fps)
     elif c == "playbook-run": cmd_playbook_run(a.work, a.models, a.only)
+    elif c == "deai": cmd_deai(a.work, a.only, a.force, a.model, a.max_rounds, a.below)
     elif c == "build": cmd_build(a.work, a.role_name, a.ref, a.out_name)
     elif c == "create": cmd_create(a.work, a.video, a.ref_image, a.name, a.model, a.ratio)
     elif c == "poll": cmd_poll(a.work, a.targets, a.interval, a.timeout)

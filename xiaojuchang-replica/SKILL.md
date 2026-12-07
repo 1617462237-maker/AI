@@ -1,15 +1,17 @@
 ---
 name: xiaojuchang-replica
-description: 小剧场复刻v1.1——把源视频（短剧/小剧场）逐帧复刻成新成片，并把指定角色替换为参考图人物。完整流水线：时长基准 + 5fps抽帧 → 逐帧视觉分析(脚本分析+整体叙述) → 按时长切镜 → 三版候选脚本+导演对照抽帧裁决（动作证据带 + 优化点逐条可校验）→ 汇总易创剧本【等用户确认】→ 提交分镜+生成（强制改回目标时长）→ 采用保存下载拼接交付。触发词：小剧场复刻、视频复刻、复刻这个视频、换人、角色替换、一秒钟截五帧做脚本、导演裁决、按原片时长复刻。
+description: 小剧场复刻v1.2——把源视频（短剧/小剧场）逐帧复刻成新成片，并把指定角色替换为参考图人物。完整流水线：时长基准 + 5fps抽帧 → 逐帧视觉分析(脚本分析+整体叙述) → 按时长切镜 → 三版候选脚本+导演对照抽帧裁决（动作证据带 + 优化点逐条可校验）→ 镜头语言去AI味扫描（不可拍内容/空镜凑时长/模板运镜/语义重复量化打分）→ 去AI味改写+复评 → 汇总易创剧本【等用户确认】→ 提交分镜+生成（强制改回目标时长）→ 采用保存下载拼接交付。触发词：小剧场复刻、视频复刻、复刻这个视频、换人、角色替换、一秒钟截五帧做脚本、导演裁决、AI味太重、去AI味、按原片时长复刻。
 agent_created: true
-version: 1.1
+version: 1.2
 ---
 
-# 小剧场复刻 v1.1
+# 小剧场复刻 v1.2
 
 把源视频里的人物换成参考图中的人物，**时长、镜头节奏、画面内容全部对齐源片**，输出新成片。
 
 这个 Skill 是 `e-create-video-replica`（平台 API 细节）、`script-director-judge`（裁决算法）之上的一层**完整流水线编排**，把两者串成一条可复用生产线，并把用户踩过的坑写成硬规则。
+
+**v1.2 新增 S5 / S6 两阶段**：导演裁决只能保证"事实没说错"，保证不了"话说得像人说的"。台词/脚本一有 AI 味，平台就会套模板镜头生成——这是"AI 味太重"的真正来源，光靠换模型治不了。
 
 ---
 
@@ -33,21 +35,30 @@ version: 1.1
 - 抽帧分析、逐镜裁决、批量生成，一律 `run_in_background` 后台跑，前台汇报进度。
 - 看进度用 `python scripts/rc.py status <work>`，**不要**用 sleep 轮询。
 
+### 铁律 4：去 AI 味不过线，不许提交生成（v1.2 新增）
+
+- `deai` 报告总分 < 80 或任一镜 < 80 → 必须 `deai --force` 改写，改完复评仍未过线就回到 S4 让导演重看该镜。
+- **去 AI 味只许删与改写，不许加**：不得新增原稿没有的道具、动作、人物、颜色、天气。
+- 情绪、心理、氛围评价、比喻一律不可写入分镜，情绪只能落在动作与表情上（嘴角上扬 / 视线停留方向 / 下颌微收）。
+- `check` 已把"未跑 deai"和"去 AI 味未达标"列为硬失败，过不了就走不到 `generate`。
+
 ---
 
-## 全流水线（7 阶段）
+## 全流水线（9 阶段）
 
 ```
-S1 时长基准 + 抽帧        rc.py probe / frames             → 时长、150帧/30秒
-S2 逐帧视觉分析 + 叙述      rc.py analyze --full            → frame_descriptions.json、synthesis.md
-S3 按时长切镜              rc.py split --total <源片秒>    → shots.json（时长必须凑准）
-S4 三版候选 + 导演裁决      rc.py playbook → playbook_run    → judge/summary.json
-S5 汇总易创剧本【确认关卡】  rc.py build → **给用户确认** ←── 铁律 2
-S6 提交分镜 + 生成          rc.py create/poll/submit/force/generate/retry
-S7 采用保存下载拼接        rc.py adopt/save/material/concat → 成片
+S1  时长基准 + 抽帧        rc.py probe / frames             → 时长、150帧/30秒
+S2  逐帧视觉分析 + 叙述     rc.py analyze --full            → frame_descriptions.json、synthesis.md
+S3  按时长切镜             rc.py split --total <源片秒>     → shots.json（时长必须凑准）
+S4  三版候选 + 导演裁决     rc.py playbook → playbook_run    → judge/summary.json
+S5  镜头语言去 AI 味扫描    rc.py deai                      → judge/deai_report.json（≥80 才放行）
+S6  去 AI 味改写 + 复评     rc.py deai --force               → 覆盖 final_script.txt（备份 .pre-deai.txt）
+S7  汇总易创剧本【确认关卡】 rc.py build → **给用户确认** ←── 铁律 2
+S8  提交分镜 + 生成         rc.py create/poll/submit/force/generate/retry
+S9  采用保存下载拼接        rc.py adopt/save/material/concat → 成片
 ```
 
-各阶段命令细节见 `references/pipeline.md`；平台 API 与模型通道见 `references/api.md`。
+各阶段命令细节见 `references/pipeline.md`；平台 API 与模型通道见 `references/api.md`；去 AI 味规则库见 `references/deai.md`。
 
 ---
 
@@ -111,19 +122,70 @@ python scripts/rc.py playbook-run <work>                              # 后台�
 - 每镜产物：`judge/shotN/{candidates.json, judge_result.json, final_script.txt}`，汇总 `judge/summary.json`；`judge_result.json` 新增 `motion_track` / `seq_frames` / `optimization_items` / `checks`（自检轮次）字段。
 - 任何单镜裁决失败都要重跑该镜，不能跳过——缺一镜后面总时长就不对。
 
-## S5 汇总剧本 —— 确认关卡
+## S5 镜头语言去 AI 味扫描（v1.2）
+
+```bash
+python scripts/rc.py deai <work>          # 只扫描，出报告，不改稿
+```
+
+产物 `judge/deai_report.json`：每镜三个分——**词面分**（可拍性 + 模板词命中）、**清度分**（这一秒里到底有没有事情发生）、**综合分**（取两者较低值）。
+
+九个类别（详见 `references/deai.md`）：
+
+| 类别 | 抓什么 | 为什么必须抓 |
+|---|---|---|
+| D1 不可拍 | 情绪、心理推测、氛围评价、比喻、叙事套话 | 模型读到"深情/仿佛/电影感"就只能套模板演一遍，这是 AI 味最直接的来源 |
+| D2 过修饰 | 一个名词挂两三个形容词 | 形容词越多，模型的默认打光与构图越强 |
+| D3 空镜 | 一条 ≥1 秒的时间码里没有任何动作 | AI 视频最典型的"风光片感"就是空镜凑时长 |
+| D4 术语堆叠 | 一条时间码塞多个景别/运镜 | 指令互相打架，模型只能挑最俗的那个 |
+| D5 模板镜头 | 缓缓推近、环绕运镜、骤然拉远、光晕闪烁 | 这些是生成模型的默认姿势，写了必中 |
+| D6 语义重复 | 相邻两条相似度 ≥0.55，连续重复加罚 | 用文字凑时长，平台会照抄成静止画面 |
+| D7 概念词 | 能量、气息、宿命感、空间感 | 概念词无法转成像素，模型只能自由发挥 |
+| D8 句长同质 | 句长标准差 <6 字 | 等长句式 = 机器节奏 |
+| D9 段落对称 | 75% 以上时间码都是"景别+主体+动作+环境"四件套 | 模板句生成模板镜头 |
+| L1–L5 兜底 | 官腔、结尾升华、营销黑话、伪深度、推断句 | 借用 `qu-aiwei-zh` 的跨域思路（不复制其脚本，因为它针对中文文章而非分镜） |
+
+**判定线：总分 ≥80 且每镜 ≥80 才算过。** 不过线时走 S6 改写：
+
+```bash
+python scripts/rc.py deai <work> --force                 # 只改不达标的镜
+python scripts/rc.py deai <work> --force --only 5        # 只改第 5 镜
+python scripts/rc.py deai <work> --force --below 95      # 精修：80-95 分的镜也一起打磨
+python scripts/rc.py deai <work> --force --model qwen3.8-max --max-rounds 3
+```
+
+## S6 去 AI 味改写 + 复评（v1.2）
+
+`--force` 会做四件事，改完自动复评一次：
+
+1. 从报告里挑出 <80 分的镜，逐镜调模型按该镜的 `rewrite_directives`（机器可读的 AI 味清单）改写，每轮把残留问题塞回提示，最多 `--max-rounds` 轮；
+2. 过三道闸门（见下），任何一道不过就保留原稿并打印原因；
+3. 写回 `final_script.txt`，原件备份为 `final_script.pre-deai.txt`，可随时回滚；
+4. 重新扫描，打印"改写前 → 改写后"分数对照。
+
+三道闸门：
+
+1. **时间码闸**：改写后时间码不得超出该镜时长（允许 0.35 秒余量）；
+2. **造型闸**：石雕/大理石/石质/风衣/西装/卷发/络腮胡等关键造型词不得丢（丢了人就走形）；
+3. **压缩闸**：改写稿不得低于原文 45% 字数（压过头就是在丢事实）。
+
+复评仍未过线 → 不再硬改，回 S4 让导演重看该镜（说明底稿本身就写偏了）。
+
+## S7 汇总剧本 —— 确认关卡
 
 ```bash
 python scripts/rc.py build <work> <参考图> --role-name "围裙女子" --ref "摩西1"
 ```
 
 - 把每镜 `final_script.txt` 拼成本剧集剧本：人物表 → 第N场（标题｜原片时间码｜推荐时长）→ 分镜正文。
+- 人物表优先取 `characters.md`（手工定的造型锚点，存在就原样进剧本）；没有该文件才按正文自动归纳。
+- 剧本头会打印「去 AI 味：总分 X / 100（未达标镜头：第N场）」，一眼能看到这版脚本过没过线。
 - 角色统一替换为 `@图片1`，**残留占位符大括号必须为 0**，`@图片1@图片1` 要去重。
 - 输出 `storyboard_final.txt`，**同时直接打印全文**。
 
 然后停手，把剧本贴给用户，说明"共 N 镜 / 总时长 X 秒 / 对齐源片 Y 秒"，等确认。
 
-## S6 提交分镜与生成
+## S8 提交分镜与生成
 
 ```bash
 python scripts/rc.py create   <work> --video <原片materialId> --ref-image <图materialId> --name "<任务名>"
@@ -142,7 +204,7 @@ python scripts/rc.py retry    <work> 6      # 只重生成第 6 镜
 - **单镜失败：** 用 `retry <镜号>`，不要整批重跑。
 - 生成模型默认 `doubao-seedance-2-0-mini`，`--model` 可换。
 
-## S7 采用、保存、下载、拼接
+## S9 采用、保存、下载、拼接
 
 ```bash
 python scripts/rc.py adopt    <work>
@@ -163,15 +225,20 @@ python scripts/rc.py verify   <work> --out "<成片.mp4>"          # 对比源�
 
 | 文件 | 内容 |
 |---|---|
-| `references/pipeline.md` | 7 阶段逐命令详解、留档目录结构、故障排查表 |
+| `references/pipeline.md` | 9 阶段逐命令详解、留档目录结构、故障排查表 |
+| `references/deai.md` | 镜头语言去 AI 味 D1–D9 规则库、三分数算法、改写指令模板、评分案例 |
 | `references/api.md` | 易创端点清单、任务状态机、模型通道实测结论、复刻剧本格式 |
-| `scripts/rc.py` | 流水线主控（init/probe/frames/analyze/split/playbook/playbook-run/build/create/poll/submit/force/generate/retry/adopt/save/material/concat/verify/status/check） |
+| `scripts/rc.py` | 流水线主控（init/probe/frames/analyze/split/playbook/playbook-run/build/deai/create/poll/submit/force/generate/retry/adopt/save/material/concat/verify/status/check） |
+| `scripts/deai.py` | 镜头脚本扫描器（S5 本体，可独立跑：`python scripts/deai.py --shots <work>/shots.json --judge <work>/judge`） |
 | `scripts/judge_pipeline.py` | 三版候选 + 导演裁决（S4，由 `playbook-run` 调用，也可独立跑） |
 
 ## 故障排查速查
 
 | 现象 | 原因 / 处理 |
 |---|---|
+| **成片"AI 味太重"** | 脚本里有不可拍内容（情绪/比喻/氛围）+ 空镜凑时长 + 模板运镜，平台据此套模板生成。跑 `deai --force` 改写，<80 分不许提交 |
+| **deai 报 D0 无时间码** | 该镜段落没有 `0-2秒：` 形式的时间码，回 S3/S4 补；起幅可用行尾时间码 + 下一行正文 |
+| **deai 改写被闸门打回** | 看打印的原因：越界 → 缩短时间码跨度；丢造型 → 补回石雕/风衣等关键词；压过狠 → 让模型保留细节 |
 | 分镜不落库、planVersion=0 | 有镜头 <4 秒或 >15 秒，回 S3 调整 |
 | 生成后总时长偏长 | 平台自动切分，跑 `force` 改回 |
 | 下载 403 | 没走素材库直链，先 `save` 再 `material` |
