@@ -1087,6 +1087,7 @@ def cmd_status(work):
     finals = []
     if os.path.isdir(work):
         finals = [f for f in os.listdir(work) if f.lower().endswith(".mp4")]
+        finals.sort(key=lambda f: os.path.getmtime(os.path.join(work, f)), reverse=True)
     steps = [
         ("S1 抽帧", os.path.isdir(wpath(work, "frames", "small")) and
          len(os.listdir(wpath(work, "frames", "small"))) > 0, ""),
