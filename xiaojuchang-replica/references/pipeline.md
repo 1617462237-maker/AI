@@ -223,7 +223,10 @@ python scripts/rc.py stable <work> --out "<work>/final.mp4"
 - 声线：`girl`/`boy` → en-US-AnaNeural，`woman` → AriaNeural，`man`/`narrator` → GuyNeural。
 - 多语言：对象里加键（`{"text":"中文","en":"English"}`），`--lang en` 取对应字段；不写 `--lang` 取 `ref.json.lang`，默认 `en`。
 - TTS 超槽位自动 `atempo`（上限 1.35），打印每条时长与倍速；加速太多说明台词要写短。
-- 环境声压到 `--ambient-db -11` 作底噪，压混后统一 -14 LUFS；**不加任何 BGM**。
+- **原声处理 `--bed`（v2.0.2）**：模型生成的分镜音轨自带中文对白（实测"指令确认，目标已锁定"），直接压低混入会和英语口播叠音。
+  `duck`（默认）在口播窗口 `start-0.35 ~ end+0.15` 内硬静音原声；`none` 丢弃原声只留口播；`ambient` 是旧行为，仅原声零人声时用。
+- 混音后按实测响度补一次 `normalize_lufs`（偏差 ≤0.5dB 跳过），底噪档位换了也不用再手调固定增益；**不加任何 BGM**。
+- 交付前对成片音轨做 ASR 抽检，确认没有源语残留。
 - 字幕断行：每行 ≤42 字符、最多 2 行，超了均分，宁短不断句。
 - `dub` 只重做音轨（`-c:v copy`），画面不重编码、不叠加任何文字。
 

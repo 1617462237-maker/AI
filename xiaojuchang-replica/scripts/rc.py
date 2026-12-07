@@ -1681,8 +1681,24 @@ text_kind 只在 onscreen_text=true 时填，取其一：subtitle（字幕/台�
         if os.path.exists(sp):
             script_all += read_text(sp)
     INTENT_RX = ("血", "血点", "血痕", "血迹", "伤口", "污渍", "脏污", "泥", "汗", "水渍")
+    # 分镜表已声明"无人物"的镜头（role=False），模型再说"主角连续性中断"属于误判
+    role_by_idx = {}
+    for r in rows:
+        v = r.get("role")
+        role_by_idx[int(r.get("index") or 0)] = (v is True or str(v).lower() in ("true", "1"))
+
+    def _planned_no_person(p):
+        hit = [int(x) for x in re.findall(r"镜\s*(\d+)", p)]
+        if not hit:
+            return False
+        if not any(k in p for k in ("无人物", "没有人", "无主角", "空镜", "连续性中断", "中断")):
+            return False
+        return all(not role_by_idx.get(i, True) for i in hit)
+
     for p in data.get("problems", []):
-        if any(k in p for k in INTENT_RX) and any(k in script_all for k in INTENT_RX):
+        if _planned_no_person(p):
+            warns.append("模型提示（分镜表已声明该镜无人物，按警告记）：%s" % p)
+        elif any(k in p for k in INTENT_RX) and any(k in script_all for k in INTENT_RX):
             warns.append("模型提示（剧本已声明，按警告记）：%s" % p)
         else:
             bad.append("模型提示：%s" % p)
@@ -1697,25 +1713,40 @@ text_kind 只在 onscreen_text=true 时填，取其一：subtitle（字幕/台�
     return data
 
 
+def normalize_lufs(video, out=None, target=-14.0, limit=0.70, passes=3):
+    """把整片响度归一到 target LUFS（单遍增益 + 限幅，不用 loudnorm 动态模式），视频不重编码。
+    限幅会把峰值压掉、连带把整体响度吃掉 1~2 dB，所以量一次改一次、最多 passes 轮，
+    偏差进了 0.5 dB 就收手，避免无意义反复编码。"""
+    out = out or video
+    for k in range(passes):
+        p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", out,
+                            "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        m = re.findall(r"I:\s+(-?[0-9.]+) LUFS", p.stderr or "")
+        peak = re.findall(r"Peak:\s+(-?[0-9.]+) dBFS", p.stderr or "")
+        cur = float(m[-1]) if m else None
+        if cur is None:
+            print("★ 读不到响度，跳过归一")
+            return out
+        gain = target - cur
+        if abs(gain) <= 0.5:
+            print("电平 %.1f LUFS（真峰 %s），已在目标内" % (cur, peak[-1] if peak else "?"))
+            return out
+        print("电平 %.1f LUFS → 目标 %.1f，增益 %+.1f dB%s"
+              % (cur, target, gain, "（第 %d 轮）" % (k + 1) if k else ""))
+        tmp = out + ".tmp.mp4"
+        sh(["ffmpeg", "-y", "-loglevel", "error", "-i", out, "-c:v", "copy",
+            "-af", "volume=%.2fdB,alimiter=level=disabled:limit=%.2f:attack=3:release=80"
+            % (gain, limit),
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp])
+        os.replace(tmp, out)
+    return out
+
+
 def cmd_level(work, video, out=None, target=-14.0):
     """整片电平归一到 target LUFS，限幅到 -3 dBFS 以内，视频不重编码。"""
     out = out or video
-    p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", video,
-                        "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-    m = re.findall(r"I:\s+(-?[0-9.]+) LUFS", p.stderr or "")
-    peak = re.findall(r"Peak:\s+(-?[0-9.]+) dBFS", p.stderr or "")
-    cur = float(m[-1]) if m else None
-    if cur is None:
-        die("读不到响度")
-    gain = target - cur
-    print("当前 %.1f LUFS / 真峰 %s dBFS → 目标 %.1f LUFS，增益 %+.1f dB"
-          % (cur, peak[-1] if peak else "?", target, gain))
-    tmp = out + ".tmp.mp4"
-    sh(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-c:v", "copy",
-        "-af", "volume=%.2fdB,alimiter=level=disabled:limit=0.7:attack=3:release=80" % gain,
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp])
-    os.replace(tmp, out)
+    normalize_lufs(video, out, target)
     print("电平已归一: %s" % out)
 
 
@@ -1969,7 +2000,7 @@ def cmd_subs(work, out=None, lang=None):
 
 
 def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=1.35,
-            voice=None):
+            voice=None, bed="duck"):
     """英语口播：逐条 TTS → 按源片时间码贴回 → 原环境声压到 Ambient 作底噪。
     音画基线不变（-c:v copy），只重做音轨。"""
     import asyncio
@@ -2015,7 +2046,10 @@ def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=
             tempo = min(m["duration"] / slot, max_atempo)
             print("  第%d条 %.2f 秒 > 槽位 %.2f 秒 → 加速 %.2fx" % (i, m["duration"], slot, tempo))
         chain = "atempo=%.4f," % tempo if tempo > 1.001 else ""
-        filters.append("[%d:a]%sadelay=%d|%d,volume=1.0[l%d]"
+        # 单条语音先归一到 -14 LUFS：单条全是人声，测量准；贴回时间轴后不再整体提增益
+        # （整条含长静音时 loudnorm 会为了凑 -14 把人声推到削波）
+        filters.append("[%d:a]%sloudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
+                       "adelay=%d|%d[l%d]"
                        % (len(parts) + 1, chain, int(float(d["start"]) * 1000),
                           int(float(d["start"]) * 1000), i))
         parts.append(fp)
@@ -2027,7 +2061,22 @@ def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", video]
     for p in parts:
         cmd += ["-i", p]
-    mix = ("[0:a]volume=%.1fdB[amb];" % ambient_db) + ";".join(filters)
+    # 底噪来源（v2.0.2）——模型生成的分镜会自带源语（中文）对白，直接压低混进来会和英语口播叠音：
+    #   duck（默认）= 保留原环境声，但在每句口播窗口内把原声硬静音（窗口 = start-0.35 ~ end+0.15）
+    #   none        = 原声整轨丢弃，只留英语口播（原声里人声太多时用这个）
+    #   ambient     = 原样压低混入（旧行为，仅在确认原声零人声时用）
+    if bed == "none":
+        amb = ("anullsrc=r=48000:cl=stereo,atrim=0:%.3f[amb]"
+               % (float(probe_media(video)["duration"]) + 0.5))
+    else:
+        amb = "[0:a]volume=%.1fdB" % ambient_db
+        if bed == "duck":
+            wins = ["between(t,%.3f,%.3f)" % (max(0.0, float(d["start"]) - 0.35),
+                                              float(d["end"]) + 0.15) for d in dlg]
+            if wins:
+                amb += ",volume=0:enable='%s'" % "+".join(wins)
+        amb += ",aresample=48000[amb]"
+    mix = amb + ";" + ";".join(filters)
     mix += ";%s[amb]amix=inputs=%d:duration=first:dropout_transition=0:normalize=0[mix0]"
     mix = mix % ("".join(labels), len(labels) + 1)
     # 压混后再统一提电平到 -14 LUFS 量级（与 S9 同一套参数，避免两条链路响度不一致）
@@ -2042,6 +2091,9 @@ def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=
     m = probe_media(out)
     print("配音成片: %s（%.3f 秒 / %d 条%s口播）"
           % (os.path.abspath(out), m["duration"], len(parts), lang))
+    # 底噪一改（duck/none），混音后的整片响度就跟固定 +16dB 对不上了；
+    # 这里按实测值补一次归一，保证 -14 LUFS±1 这条闸门不看运气
+    normalize_lufs(out, out, -14.0)
     return out
 
 
@@ -2246,6 +2298,8 @@ def main():
     p.add_argument("--out"); p.add_argument("--lang", default=None)
     p.add_argument("--voice", help="强制指定 edge-tts 声线，覆盖 role 默认")
     p.add_argument("--ambient-db", type=float, default=-11.0, help="原环境声压低多少 dB")
+    p.add_argument("--bed", default="duck", choices=["duck", "none", "ambient"],
+                   help="原声处理：duck=口播窗口内静音原声（默认）；none=丢弃原声；ambient=原样压低")
     p = sub.add_parser("level"); p.add_argument("work"); p.add_argument("--video", required=True)
     p.add_argument("--out", help="默认原地覆盖")
     p.add_argument("--target", type=float, default=-14.0, help="目标整片响度 LUFS，默认 -14")
@@ -2292,7 +2346,8 @@ def main():
                                    a.target, a.fps_out, a.max_trim)
     elif c == "stable": cmd_stable(a.work, a.out, a.target)
     elif c == "subs": cmd_subs(a.work, a.out, a.lang)
-    elif c == "dub": cmd_dub(a.work, a.video, a.out, a.lang, a.ambient_db, voice=a.voice)
+    elif c == "dub": cmd_dub(a.work, a.video, a.out, a.lang, a.ambient_db, voice=a.voice,
+                             bed=a.bed)
     elif c == "level": cmd_level(a.work, a.video, a.out, a.target)
     elif c == "audit": cmd_audit(a.work, a.video, a.ref_image, a.model)
     elif c == "cost": cmd_cost(a.work, a.model, a.compare, a.runs, a.in_sec,
