@@ -1,17 +1,19 @@
 ---
 name: xiaojuchang-replica
-description: 小剧场复刻v1.2——把源视频（短剧/小剧场）逐帧复刻成新成片，并把指定角色替换为参考图人物。完整流水线：时长基准 + 5fps抽帧 → 逐帧视觉分析(脚本分析+整体叙述) → 按时长切镜 → 三版候选脚本+导演对照抽帧裁决（动作证据带 + 优化点逐条可校验）→ 镜头语言去AI味扫描（不可拍内容/空镜凑时长/模板运镜/语义重复量化打分）→ 去AI味改写+复评 → 汇总易创剧本【等用户确认】→ 提交分镜+生成（强制改回目标时长）→ 采用保存下载拼接交付。触发词：小剧场复刻、视频复刻、复刻这个视频、换人、角色替换、一秒钟截五帧做脚本、导演裁决、AI味太重、去AI味、按原片时长复刻。
+description: 小剧场复刻v1.3——把源视频（短剧/小剧场）逐帧复刻成新成片，并把指定角色替换为参考图人物。完整流水线：素材上传+人物替换登记（原片角色名→@图片N映射，120种写法变体全覆盖）→ 时长基准 + 5fps抽帧 → 逐帧视觉分析(脚本分析+整体叙述) → 按时长切镜 → 三版候选脚本+导演对照抽帧裁决（动作证据带 + 优化点逐条可校验）→ 镜头语言去AI味扫描（不可拍内容/空镜凑时长/模板运镜/语义重复量化打分）→ 去AI味改写+复评 → 汇总易创剧本【等用户确认】→ 提交分镜+生成（强制改回目标时长）→ 采用保存下载拼接交付。触发词：小剧场复刻、视频复刻、复刻这个视频、换人、角色替换、替换人物、换脸、一秒钟截五帧做脚本、导演裁决、AI味太重、去AI味、按原片时长复刻。
 agent_created: true
-version: 1.2
+version: 1.3
 ---
 
-# 小剧场复刻 v1.2
+# 小剧场复刻 v1.3
 
 把源视频里的人物换成参考图中的人物，**时长、镜头节奏、画面内容全部对齐源片**，输出新成片。
 
 这个 Skill 是 `e-create-video-replica`（平台 API 细节）、`script-director-judge`（裁决算法）之上的一层**完整流水线编排**，把两者串成一条可复用生产线，并把用户踩过的坑写成硬规则。
 
 **v1.2 新增 S5 / S6 两阶段**：导演裁决只能保证"事实没说错"，保证不了"话说得像人说的"。台词/脚本一有 AI 味，平台就会套模板镜头生成——这是"AI 味太重"的真正来源，光靠换模型治不了。
+
+**v1.3 新增 S0 人物替换登记**：把「上传素材、参考图落库、原片角色名→@图片N 映射」从手工零散操作固化成两条命令。角色名不再要求跟原片一字不差——`粉色衣服的女孩 / 粉衣女孩 / 穿粉红衣服的女生 / 粉色衣服女子` 等 120 种写法都会在 `build` 时并成同一个 `@图片1`，而裸「女子」不会被误伤。
 
 ---
 
@@ -47,6 +49,7 @@ version: 1.2
 ## 全流水线（9 阶段）
 
 ```
+S0  素材上传 + 人物替换登记  rc.py upload / ref              → source_meta.videoId、ref.json（角色→@图片1）
 S1  时长基准 + 抽帧        rc.py probe / frames             → 时长、150帧/30秒
 S2  逐帧视觉分析 + 叙述     rc.py analyze --full            → frame_descriptions.json、synthesis.md
 S3  按时长切镜             rc.py split --total <源片秒>     → shots.json（时长必须凑准）
@@ -58,7 +61,51 @@ S8  提交分镜 + 生成         rc.py create/poll/submit/force/generate/retry
 S9  采用保存下载拼接        rc.py adopt/save/material/concat → 成片
 ```
 
-各阶段命令细节见 `references/pipeline.md`；平台 API 与模型通道见 `references/api.md`；去 AI 味规则库见 `references/deai.md`。
+各阶段命令细节见 `references/pipeline.md`；平台 API 与模型通道见 `references/api.md`；去 AI 味规则库见 `references/deai.md`；人物替换规则见 `references/replace.md`。
+
+---
+
+## S0 素材上传与人物替换登记（v1.3）
+
+**先登记替换，再动分析。** 顺序反了会导致剧本已经写死原片角色名，最后还得重写一遍。
+
+```bash
+# 1) 源片上传 → materialId 写进 source_meta.json（create 时自动读，不必再传 --video）
+python scripts/rc.py upload <work> <源视频> --kind video
+
+# 2) 参考图上传 + 登记替换关系（一句话搞定）
+python scripts/rc.py ref <work> --image <参考图.png> --replace "粉色衣服的女孩"
+
+# 只想改替换名单（图已传过）：
+python scripts/rc.py ref <work> --replace "粉色衣服的女孩,白衣女子"
+```
+
+`ref.json` 结构：
+
+```json
+{
+  "referenceImageId": 2129793917169774592,
+  "refName": "摩西1.png",
+  "characterRefMapping": {"粉色衣服的女孩": 1},
+  "replace": ["粉色衣服的女孩"]
+}
+```
+
+- `characterRefMapping` 直接用于平台 `PUT /references` 与 `POST /storyboard`，键是**原片里的角色叫法**，值是 `@图片N` 的 N。
+- 多个角色配多张参考图时：`upload --kind ref` 依次上传会按顺序编号；`ref --replace A,B` 按上传顺序对应到 1、2。**顺序错了人就会串脸**，务必核对。
+- 角色名写成**用户的口语叫法**即可（「粉色衣服的女孩」），不要自己改写成「女主」——变体派生是从这个词根长出来的。
+
+**变体覆盖**（`_name_variants`，按结构拆分 + 受限组合，约 120 种）：
+
+| 词根维度 | 覆盖写法 |
+|---|---|
+| 颜色 | 粉色 / 粉 / 粉红 |
+| 衣物 | 衣服 / 衣 |
+| 结构助词 | 有「的」/ 无「的」 |
+| 性别 | 女孩 / 女子 / 女人 / 女生 / 姑娘 |
+| 动词前缀 | 有「穿」/ 无「穿」 |
+
+裸「女子」「女孩」**不会**被替换——只有带颜色或衣物限定的整体词才会命中，避免把同片其他角色一起换掉。
 
 ---
 
@@ -121,6 +168,27 @@ python scripts/rc.py playbook-run <work>                              # 后台�
 - 相似度：字符级 Jaccard，阈值 0.82，**仅作提示**。
 - 每镜产物：`judge/shotN/{candidates.json, judge_result.json, final_script.txt}`，汇总 `judge/summary.json`；`judge_result.json` 新增 `motion_track` / `seq_frames` / `optimization_items` / `checks`（自检轮次）字段。
 - 任何单镜裁决失败都要重跑该镜，不能跳过——缺一镜后面总时长就不对。
+
+### 4.1 替换规则必须交给导演，否则会被"改回去"（v1.3）
+
+实测踩坑：不告诉导演「这个角色要换人」，他会**把替换后的造型判成事实错误**，并"修正"回原片人物的长相——一镜白做。
+
+- 候选与导演都会读到 `work/replace_brief.md`（任务根目录，由 `ref` 之后手写或从 `characters.md` 派生），其中写明：**发型/脸型/五官/肤色/体型以参考图为准，服装鞋袜以原片为准**。
+- 导演提示词里第二块就是「人物替换规则（最高优先级）」：替换项不得判错、不得改回；服装、动作、位置、道具照常严格校验。
+- `replace_brief.md` 末尾可写一行 `FORBID: 浅金色, 丸子头, 金发女孩`——**这是硬闸门**：定稿里出现这些词，`judge` 直接判不合格、带问题清单退回重做（默认 3 轮）。光靠提示词，导演仍会犯，必须代码兜底。
+
+### 4.2 S4.5 定稿清洗 `norm`
+
+```bash
+python scripts/rc.py norm <work> --dry     # 先看要改什么
+python scripts/rc.py norm <work>           # 落盘，原件备份 final_script.pre-norm.txt
+```
+
+三个模型经常把**制作说明写进正文**（「（替换为参考图形象：棕卷发…）」「服装沿用原片：…」），或把同一件衣服写成四五种措辞。这些都会污染生成提示词。
+
+- 默认剥掉：`（替换为参考图…）`、`（替换后…）`、`（服装沿用原片…）`、`（镜头）`。
+- `work/normalize.json` 提供 `pairs`（字面量替换）、`regex_pairs`（正则改写）、`strip`（追加要删的正则），把造型措辞收敛成唯一写法。
+- 清洗后重跑 `deai`，分数应不降。
 
 ## S5 镜头语言去 AI 味扫描（v1.2）
 
@@ -188,17 +256,23 @@ python scripts/rc.py build <work> <参考图> --role-name "围裙女子" --ref "
 ## S8 提交分镜与生成
 
 ```bash
-python scripts/rc.py create   <work> --video <原片materialId> --ref-image <图materialId> --name "<任务名>"
-python scripts/rc.py poll     <work> --targets awaiting_storyboard,failed,cancelled
-python scripts/rc.py submit   <work> --role-name "围裙女子"
-python scripts/rc.py force    <work>        # 用裁决定稿重写分镜，时长强制改回 shots.json 的值
-python scripts/rc.py generate <work>
-python scripts/rc.py retry    <work> 6      # 只重生成第 6 镜
+python scripts/rc.py create     <work> --video <原片materialId> --name "<任务名>"
+python scripts/rc.py poll       <work> --interval 10 --timeout 600          # 等 awaiting_storyboard
+python scripts/rc.py storyboard <work>                                     # 平台立项，出第 1 版方案
+python scripts/rc.py poll       <work> --interval 15 --timeout 900          # 等 awaiting_generate
+python scripts/rc.py submit     <work>                                     # 用定稿正文覆盖平台改写 + 送参考图
+python scripts/rc.py force      <work>        # 时长强制改回 shots.json 的值
+python scripts/rc.py generate   <work>
+python scripts/rc.py retry      <work> 6      # 只重生成第 6 镜
 ```
 
 关键坑：
 
+- **顺序不能反：`create` → `poll` → `storyboard` → `poll` → `submit`/`force` → `generate`。** `planVersion=0` 时直接 `PUT /shots` 不生效（返回 200 但分镜表仍是空），必须先 `storyboard` 让平台立项出第 1 版方案，再用 `submit` 覆盖。
+- **平台会把正文改写成自己的一版**：`storyboard` 后平台重写每镜提示词，内部还带「镜头1｜2秒」这种与 `durationSec` 冲突的标签。必须再跑一次 `submit` 把 `judge/shotN/final_script.txt` 原样写回去。
 - **平台自动切分：** `storyboard` 提交后，平台会按自己的节奏重切，时长会变长（7 镜被切出 36 秒）。必须用 `force`（分镜写入接口 `PUT /shots`）按 `shots.json` 重写整张分镜表，把时长改回目标值。`force` 后重新 `poll` 一次快照再 `generate`。
+- **映射键必须是平台自己的角色名（v1.3）**：`create` 后先读快照 `videoReplica.characters[].name`，拿到形如 `{金发小女孩}` 的名字，`ref.json` 的 `characterRefMapping` 键要写**去掉大括号的那个名字**。写我们自己起的「粉色衣服的女孩」这种名字，平台匹配不到，参考图等于没传。
+- **正文要出现 `@图片1`（v1.3）**：映射只声明「谁对应哪张图」，真正让模型用参考图的是正文里的 `@图片1`。定稿里该角色第一次出现的位置必须带 `@图片1`，服装仍用文字写死（参考图的衣服往往和原片不同，不写就会被换掉）。
 - **快照覆盖：** `poll` 保存的任务快照会覆盖 `create` 存下的 taskId，所以 taskId 统一从快照 `data.taskId` 取（`rc.py` 已处理）。
 - **分镜落库状态是 `awaiting_generate`**，轮询目标别写成 `awaiting_generation`。
 - **单镜失败：** 用 `retry <镜号>`，不要整批重跑。

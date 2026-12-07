@@ -253,9 +253,63 @@ def image_content(work, indexes, text, with_timecode=False):
     return [{"role": "user", "content": content}]
 
 
+def _brief_dirs(work):
+    """`work` 可能是单镜目录 judge/shotN，按 RC_WORK → 本目录 → 上级 → 上上级 逐层查找基准文件"""
+    cands = []
+    if os.environ.get("RC_WORK"):
+        cands.append(os.environ["RC_WORK"])
+    cands += [work, os.path.dirname(work), os.path.dirname(os.path.dirname(work))]
+    return [os.path.abspath(p) for p in cands if p]
+
+
+def _brief_path(work):
+    for d in _brief_dirs(work):
+        p = os.path.join(d, "replace_brief.md")
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def _forbid_terms(work):
+    """从 replace_brief.md 的 `FORBID:` 行读取禁止残留的原片长相词（逗号分隔的字面量）"""
+    p = _brief_path(work)
+    if not p:
+        return []
+    for line in open(p, encoding="utf-8"):
+        if line.strip().upper().startswith("FORBID:"):
+            return [x.strip() for x in line.split(":", 1)[1].split(",") if x.strip()]
+    return []
+
+
+def _forbidden_hits(work, script):
+    terms = _forbid_terms(work)
+    return [t for t in terms if t and t in (script or "")]
+
+
+def _replace_brief(work):
+    """读取人物替换规则（任务根目录 replace_brief.md 优先，其次 ref.json 的 replace 名单）。
+    返回给候选/导演共用的说明文本；没有替换需求时返回空串。"""
+    p = _brief_path(work)
+    if p:
+        txt = open(p, encoding="utf-8").read().strip()
+        if txt:
+            return txt
+    for d in _brief_dirs(work):
+        try:
+            ref = json.load(open(os.path.join(d, "ref.json"), encoding="utf-8"))
+        except Exception:
+            continue
+        names = [str(x) for x in (ref.get("replace") or [])]
+        if names:
+            return ("需要替换的角色：%s。该角色的发型、脸型、五官、肤色、体型一律以参考图为准，"
+                    "服装鞋袜以原片为准。" % "、".join(names))
+    return ""
+
+
 def cmd_candidates(work, desc_file, indexes, models):
     models_cfg = load_models()
     desc = open(desc_file, encoding="utf-8").read()
+    brief = _replace_brief(work)
     candidates = []
     used_models = set()
     for i, (angle_name, angle_desc) in enumerate(ANGLES):
@@ -263,6 +317,7 @@ def cmd_candidates(work, desc_file, indexes, models):
         prompt = (
             "你是视频复刻脚本导演助理。下面是某镜头/场景的原始设定以及该场景的%d张连续抽帧画面。\n\n"
             "【场景设定】\n%s\n\n"
+            "%s"
             "【本次写作视角：%s】%s\n"
             "%s\n"
             "请基于抽帧画面与场景设定，写一条可直接用于视频生成的分镜脚本（中文）。要求：\n"
@@ -270,7 +325,10 @@ def cmd_candidates(work, desc_file, indexes, models):
             "2. 正文按时间顺序描述画面：人物及服装颜色、动作、场景、光线、机位；\n"
             "3. 严格依据抽帧画面事实，不臆造画面中没有的人物或物体；\n"
             "4. 只输出脚本正文，不要解释、不要代码块标记。"
-            % (len(indexes), desc, angle_name, angle_desc, RESTORE_RULES)
+            % (len(indexes), desc,
+               ("【人物替换（优先于画面事实）】\n%s\n凡该角色的发型/脸型/五官/肤色，一律按替换后造型写，"
+                "不要照抄原片人物的长相；服装鞋袜仍照原片写。\n\n" % brief) if brief else "",
+               angle_name, angle_desc, RESTORE_RULES)
         )
         messages = image_content(work, indexes, prompt)
         # 依次尝试：指定模型 → 降级池；已用过的模型跳过，保证三版不同源
@@ -380,10 +438,25 @@ def cmd_judge(work, indexes, seq_indexes=None):
             "凡两帧之间无法确定动作方向的，必须写「不确定」，不得猜测。\n\n"
         )
 
+    brief = _replace_brief(work)
+    replace_block = ""
+    if brief:
+        replace_block = (
+            "【人物替换规则（最高优先级，与画面事实冲突时以本规则为准）】\n"
+            "%s\n"
+            "执行方式：\n"
+            "1. 该角色的**发型、脸型、五官、肤色、体型**属于「待替换项」。候选稿写成替换后的造型是**正确**的，"
+            "**不得判为事实错误，不得改回原片人物的长相**；即使原片帧里是另一种发色发型，也不许据此纠正。\n"
+            "2. 该角色的**服装、鞋袜、动作、位置、朝向、道具**仍以原片帧为准，这些照常校验、照常纠错。\n"
+            "3. 定稿里必须明确写出替换后造型（至少发型与脸型各一处），否则视为不合格。\n"
+            "4. 其余人物（未被替换的角色）一律照原片写，不受本规则影响。\n\n"
+        )
+
     directive = (
         "你是本片导演，必须亲自介入终审，不存在跳过你的情况。\n"
         "【一致性提示】%s\n\n"
         "%s"
+        "@@REPLACE_BLOCK@@"
         "【终审四步，必须全部走完】\n"
         "1. 先不看候选稿，自己对着画面逐帧列出画面事实：人物数量与服装、动作起止、场景、道具、光线、景别机位。\n"
         "2. 拿这份事实清单逐条比对各候选稿，标出「画面有但某版漏了」「画面没有但某版编了」的项目。\n"
@@ -401,7 +474,7 @@ def cmd_judge(work, indexes, seq_indexes=None):
         "禁止写「建议加强情绪」「可以优化运镜」这类创作性建议。\n"
         "**你写的每一条 fix，必须真的出现在 final_script 里，否则视为不合格。**"
         % (sim_note, motion_directive)
-    )
+    ).replace("@@REPLACE_BLOCK@@", replace_block)
     prompt = (
         "你是资深影视导演，负责视频复刻的脚本终审。以下是该场景的画面与三个候选脚本。\n\n"
         "【画面】%s，按时间顺序排列。\n"
@@ -444,6 +517,13 @@ def cmd_judge(work, indexes, seq_indexes=None):
         ok, problems = validate_items(items, final_script)
         if items and not final_script.strip():
             ok, problems = False, ["输出为空 final_script"]
+        # 人物替换硬校验：定稿里不许残留原片人物的长相词（光靠提示词，导演会改回去）
+        if final_script.strip():
+            hits = _forbidden_hits(work, final_script)
+            if hits:
+                ok = False
+                problems = problems + ["定稿残留原片人物长相：%s（该角色已替换成参考图人物，必须改成替换后造型）"
+                                       % "、".join(sorted(set(hits)))]
         checks.append({"round": round_no + 1, "items": len(items), "ok": ok, "problems": problems})
         if ok:
             data = d
@@ -563,7 +643,12 @@ if __name__ == "__main__":
     if cmd == "candidates":
         cmd_candidates(work, desc_file, indexes, models)
     else:
-        cmd_candidates(work, desc_file, indexes, models)
+        # RC_KEEP_CANDIDATES=1 且已有候选时，跳过候选生成只重跑裁决（改提示词后复用候选，省一次生成）
+        keep = os.environ.get("RC_KEEP_CANDIDATES") == "1"
+        if not (keep and os.path.exists(os.path.join(work, "candidates.json"))):
+            cmd_candidates(work, desc_file, indexes, models)
+        else:
+            print("复用已有 candidates.json（RC_KEEP_CANDIDATES=1），只重跑裁决", flush=True)
         seq = None
         if "--seq" in sys.argv:
             seq = [int(x) for x in sys.argv[sys.argv.index("--seq") + 1].split(",")]

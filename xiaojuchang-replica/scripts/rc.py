@@ -424,6 +424,7 @@ def cmd_playbook_run(work, models=None, only=None):
         die("缺少 judge_pipeline.py")
     env = dict(os.environ)
     env["RC_FRAME_DIR"] = os.path.abspath(wpath(work, "frames"))
+    env["RC_WORK"] = os.path.abspath(work)   # 让 judge_pipeline 找到 replace_brief.md / ref.json
     for i in idx:
         row = next((r for r in rows if int(r["index"]) == i), None)
         sdir = wpath(work, "judge", "shot%d" % i)
@@ -440,11 +441,13 @@ def cmd_playbook_run(work, models=None, only=None):
         p = subprocess.run(args, text=True, encoding="utf-8", errors="replace", env=env)
         if p.returncode != 0:
             print("★ 镜头 %d 裁决失败，需重跑该镜（--only %d）" % (i, i))
-    summary = []
+    # 汇总：与已有 summary.json 合并，只覆盖本次跑的镜，避免 --only 单镜重跑把别的镜记录冲掉
+    summary = {int(s["index"]): s for s in (read_json(wpath(work, "judge", "summary.json"), []) or [])
+               if isinstance(s, dict) and "index" in s}
     for i in idx:
         fp = wpath(work, "judge", "shot%d" % i, "final_script.txt")
-        summary.append({"index": i, "ok": os.path.exists(fp),
-                        "final_script": read_text(fp)})
+        summary[i] = {"index": i, "ok": os.path.exists(fp), "final_script": read_text(fp)}
+    summary = [summary[k] for k in sorted(summary)]
     write_json(wpath(work, "judge", "summary.json"), summary)
     ok = [s for s in summary if s["ok"]]
     print("\n裁决完成 %d/%d 镜" % (len(ok), len(summary)))
@@ -631,6 +634,51 @@ def _deai_guard(src, new, dur):
 
 # ---------------------------------------------------------------- S5 汇总剧本（确认关卡）
 
+def cmd_norm(work, only=None, dry=False):
+    """S4.5 定稿清洗：删掉导演写进正文的制作说明（「替换为参考图…」「服装沿用原片」这类），
+    并按 work/normalize.json 把造型措辞统一成一种写法。原件备份 .pre-norm.txt。
+    normalize.json：{"pairs": [["旧写法","新写法"], ...], "strip": ["正则", ...]}（两个键都可选）"""
+    rows = read_json(wpath(work, "shots.json")) or []
+    if not rows:
+        die("缺少 shots.json")
+    cfg = read_json(wpath(work, "normalize.json"), {}) or {}
+    pairs = [(a, b) for a, b in (cfg.get("pairs") or []) if a]
+    rx_pairs = [(re.compile(a), b) for a, b in (cfg.get("regex_pairs") or []) if a]
+    strip = list(cfg.get("strip") or []) + [
+        r"（替换为参考图[^）]*）", r"（替换后[^）]*）",
+        r"（服装(?:鞋袜)?沿用原片[^）]*）", r"（镜头）",
+    ]
+    strip_rx = [re.compile(x) for x in strip]
+    idx = [int(x) for x in str(only).split(",")] if only else [r["index"] for r in rows]
+    changed_total = 0
+    for i in idx:
+        fp = wpath(work, "judge", "shot%d" % i, "final_script.txt")
+        src = read_text(fp)
+        if not src.strip():
+            print("镜%d 缺定稿，跳过" % i)
+            continue
+        out = src
+        for rx in strip_rx:
+            out = rx.sub("", out)
+        for rx, rep in rx_pairs:
+            out = rx.sub(rep, out)
+        for a, b in pairs:
+            out = out.replace(a, b)
+        out = re.sub(r"[ \t]+\n", "\n", out)
+        if out == src:
+            print("镜%d 无需清洗" % i)
+            continue
+        n = sum(1 for a, b in pairs if a in src) + sum(1 for rx in strip_rx if rx.search(src))
+        print("镜%d 清洗 %d 处（%d → %d 字）" % (i, n, len(src), len(out)))
+        changed_total += 1
+        if not dry:
+            bak = wpath(work, "judge", "shot%d" % i, "final_script.pre-norm.txt")
+            if not os.path.exists(bak):
+                write_text(bak, src)
+            write_text(fp, out)
+    print("完成：%d 镜被清洗%s" % (changed_total, "（dry-run，未写盘）" if dry else ""))
+
+
 def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboard_final.txt"):
     rows = read_json(wpath(work, "shots.json"))
     if not rows:
@@ -662,27 +710,21 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
                       "（未达标镜头：%s）" % ",".join("第%d场" % s["index"] for s in bad) if bad else ""))
     out.append("")
     out.append("## 人物表")
+    refcfg = read_json(wpath(work, "ref.json"), {}) or {}
     chars_txt = read_text(wpath(work, "characters.md")).strip()
     if chars_txt:
+        chars_txt = _apply_replace(chars_txt, _replace_names(work, role_name))
         out.extend(chars_txt.splitlines())
     else:
-        out.append("- @图片1：%s（由参考图 %s 替换）" % (role_name, ref))
+        _names = _replace_names(work, role_name)
+        out.append("- @图片1（参考图 %s）：替换原片的 %s，发型、脸型、服饰以参考图为准"
+                   % (refcfg.get("refName") or ref, "、".join(_names) or role_name))
     out.append("")
 
     for r in rows:
         body = texts[r["index"]]
-        # 角色统一替换为 @图片1：候选名含原片角色名、参考图角色名及其「小朋友/女子」变体
-        names = []
-        for n in (role_name, ref):
-            if not n:
-                continue
-            names += [n, n + "小朋友", n + "女子", n + "小朋友人物"]
-        for n in sorted(set(names), key=len, reverse=True):
-            if n and n != "@图片1":
-                body = body.replace(n, "@图片1")
-        for token in ["@图片1@图片1", "@图片1 @图片1", "@图片1  @图片1"]:
-            while token in body:
-                body = body.replace(token, "@图片1")
+        # v1.3：按 ref.json 的 replace 列表做人物替换（支持多角色写多个），兼容旧的 role_name
+        body = _apply_replace(body, _replace_names(work, role_name))
         body = body.replace("{{", "").replace("}}", "").replace("{", "").replace("}", "")
         out.append("### 第%d场｜%s｜原片 %.1f-%.1f 秒｜推荐时长 %d 秒"
                    % (r["index"], r["title"], r["t_start"], r["t_end"], r["dur"]))
@@ -702,7 +744,7 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
                 chars = [role_name]
             head_line = "- " + "、".join(chars or [role_name]) + "：沿用原片造型，不做人物替换"
             for i, ln in enumerate(out):
-                if ln.startswith("- @图片1："):
+                if ln.startswith("- @图片1"):
                     out[i] = head_line
                     break
         out = [ln.replace("@图片1", role_name) for ln in out]
@@ -734,6 +776,180 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
     return text
 
 
+# ---------------------------------------------------------------- S0.5 素材上传（源片 / 参考图）
+
+def upload_material(work, path, name=None, timeout=600):
+    """易创分片上传：init -> part -> complete。返回 materialId（int）。"""
+    import uuid
+    if not os.path.exists(path):
+        die("文件不存在: %s" % path)
+    name = name or os.path.basename(path)
+    size = os.path.getsize(path)
+    token = "Bearer " + jwt(work)
+
+    r = api("POST", "/material/upload/init", work, {"name": name, "size": size}, timeout=120)
+    if r.get("code") != 200:
+        die("上传 init 失败: %s" % json.dumps(r, ensure_ascii=False)[:600])
+    mid = (r.get("data") or {}).get("materialId")
+    print("[init] materialId=%s name=%s size=%.2fMB" % (mid, name, size / 1048576.0))
+
+    boundary = "----rc" + uuid.uuid4().hex
+    head = (
+        '--%s\r\nContent-Disposition: form-data; name="materialId"\r\n\r\n%s\r\n'
+        '--%s\r\nContent-Disposition: form-data; name="partNumber"\r\n\r\n1\r\n'
+        '--%s\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\n'
+        'Content-Type: application/octet-stream\r\n\r\n'
+        % (boundary, mid, boundary, boundary, name)
+    ).encode("utf-8")
+    tail = ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+    with open(path, "rb") as f:
+        content = f.read()
+    req = urllib.request.Request(
+        BASE + "/material/upload/part", data=head + content + tail, method="POST",
+        headers={"Authorization": token,
+                 "Content-Type": "multipart/form-data; boundary=%s" % boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as rp:
+            part = json.loads(rp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        die("上传 part 失败: HTTP %s\n%s" % (e.code, e.read().decode("utf-8", "replace")[:800]))
+    if part.get("code") != 200:
+        die("上传 part 失败: %s" % json.dumps(part, ensure_ascii=False)[:600])
+    print("[part] ok etag=%s" % ((part.get("data") or {}).get("etag")))
+
+    done = api("POST", "/material/upload/complete", work, {"materialId": mid}, timeout=300)
+    if done.get("code") != 200:
+        die("上传 complete 失败: %s" % json.dumps(done, ensure_ascii=False)[:600])
+    print("[complete] ok url=%s" % ((done.get("data") or {}).get("url", "")))
+    return int(mid)
+
+
+def cmd_upload(work, path, kind="video", name=None):
+    """上传本地文件到易创素材库：kind=video 记到 source_meta，kind=ref 记到 ref.json"""
+    mid = upload_material(work, path, name)
+    if str(kind).lower() in ("ref", "image", "img", "参考图"):
+        ref = read_json(wpath(work, "ref.json"), {}) or {}
+        ref.update({"referenceImageId": mid,
+                    "refName": os.path.basename(path),
+                    "refPath": os.path.abspath(path)})
+        write_json(wpath(work, "ref.json"), ref)
+        print("参考图已登记 → ref.json（referenceImageId=%s）" % mid)
+    else:
+        meta = read_json(wpath(work, "source_meta.json"), {}) or {}
+        meta["videoId"] = mid
+        meta["materialName"] = os.path.basename(path)
+        write_json(wpath(work, "source_meta.json"), meta)
+        print("源片已登记 → source_meta.json（videoId=%s）" % mid)
+    return mid
+
+
+# ---------------------------------------------------------------- S0.6 人物替换登记
+
+_FEMALE = ["女孩", "女子", "女人", "女生", "姑娘"]
+_MALE = ["男孩", "男子", "男人", "男生"]
+_COLOR_ALIAS = {
+    "粉": ["粉", "粉色", "粉红"], "粉色": ["粉色", "粉", "粉红"], "粉红": ["粉红", "粉", "粉色"],
+    "红": ["红", "红色"], "红色": ["红色", "红"],
+    "白": ["白", "白色"], "白色": ["白色", "白"],
+    "黑": ["黑", "黑色"], "黑色": ["黑色", "黑"],
+    "蓝": ["蓝", "蓝色"], "蓝色": ["蓝色", "蓝"],
+    "黄": ["黄", "黄色"], "黄色": ["黄色", "黄"],
+    "绿": ["绿", "绿色"], "绿色": ["绿色", "绿"],
+    "玫红": ["玫红", "玫"], "玫": ["玫", "玫红"],
+}
+_NAME_RE = re.compile(
+    r"^(?P<wear>穿)?"
+    r"(?P<color>粉色|粉红|玫红|红色|白色|黑色|蓝色|黄色|绿色|粉|红|白|黑|蓝|黄|绿)?"
+    r"(?P<cloth>衣服|衣裳|上衣|外套|裙子|衣)?(?P<de>的)?"
+    r"(?P<gender>小女孩|女孩|女子|女人|女生|姑娘|小男孩|男孩|男子|男人|男生|小伙子)?$")
+
+
+def _name_variants(n):
+    """按结构拆分后做受限组合，覆盖原片可能出现的写法。
+    「粉色衣服的女孩」→ 粉衣女孩 / 粉色衣服女子 / 穿粉衣的女生 …（约 40 种，不含畸形叠加）"""
+    n = (n or "").strip()
+    if not n:
+        return []
+    m = _NAME_RE.match(n)
+    if not m or not m.group("gender"):
+        # 自由命名（摩西、阿香…）只做最小变体
+        return sorted({n, n.replace("的", "")}, key=len, reverse=True)
+    g = m.groupdict()
+    color, cloth, gender = g["color"], g["cloth"], g["gender"]
+
+    colors = list(_COLOR_ALIAS.get(color, [color])) if color else []
+    cloths = []
+    if cloth:
+        cloths = [cloth, "衣" if cloth == "衣服" else "衣服"]
+
+    pool = _FEMALE if gender in _FEMALE else (_MALE if gender in _MALE else [gender])
+    genders = list(dict.fromkeys([gender] + [x for x in pool if x != gender][:4]))
+
+    out = set()
+    for c in (colors or [""]):
+        for cl in (cloths or [""]):
+            for de in ("", "的"):
+                for ge in genders:
+                    for we in ("", "穿"):
+                        s = we + c + cl + de + ge
+                        if len(s) >= 3:
+                            out.add(s)
+    out.add(n)
+    return sorted(out, key=len, reverse=True)
+
+
+def _replace_names(work, role_name=""):
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    names = [str(x) for x in (ref.get("replace") or [])]
+    if role_name:
+        names.append(role_name)
+    return [x for x in dict.fromkeys(names) if x]
+
+
+def _apply_replace(text, names, token="@图片1"):
+    """把角色名及其变体统一替换成 @图片N，并清掉重复占位符"""
+    cand = []
+    for n in names:
+        cand += _name_variants(n)
+    for v in sorted(set(cand), key=len, reverse=True):
+        if v and v != token:
+            text = text.replace(v, token)
+    for dup in ("%s%s" % (token, token), "%s %s" % (token, token), "%s  %s" % (token, token)):
+        while dup in text:
+            text = text.replace(dup, token)
+    return text
+
+
+def cmd_ref(work, image=None, replace=None, role_name=None):
+    """登记人物替换：上传参考图（可选）+ 写入「原片角色 → @图片1」映射"""
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    if image:
+        mid = upload_material(work, image)
+        ref.update({"referenceImageId": mid,
+                    "refName": os.path.basename(image),
+                    "refPath": os.path.abspath(image)})
+    if not ref.get("referenceImageId"):
+        die("没有参考图：先传 --image，或先跑 upload --kind ref")
+    mapping = dict(ref.get("characterRefMapping") or {})
+    added = []
+    for n in ([x.strip() for x in str(replace).split(",")] if replace else []):
+        if n:
+            mapping[n] = 1
+            added.append(n)
+    if role_name:
+        mapping.setdefault(role_name, 1)
+        added.append(role_name)
+    if not mapping:
+        die('没有要替换的角色名：传 --replace "粉色衣服的女孩"')
+    ref["characterRefMapping"] = mapping
+    ref["replace"] = list(mapping.keys())
+    write_json(wpath(work, "ref.json"), ref)
+    print("人物替换已登记：%s → @图片1（参考图 %s / id=%s）"
+          % ("、".join(mapping.keys()), ref.get("refName"), ref.get("referenceImageId")))
+    print("提示：final_script 里出现这些名字（含 穿…的 / …女子 / 粉衣… 等变体）都会在 build 时并成 @图片1")
+    return ref
+
+
 # ---------------------------------------------------------------- S6 提交分镜与生成
 
 def extract_task_id(resp):
@@ -742,11 +958,17 @@ def extract_task_id(resp):
             or (data.get("videoReplica") or {}).get("taskId") or resp.get("taskId"))
 
 
-def cmd_create(work, video_mid, ref_mid, name, model=DEFAULT_GEN_MODEL, ratio="720x1280"):
-    """建复刻任务。video_mid 是输入视频的素材 id（整数，字段名 videoId）。
+def cmd_create(work, video_mid=None, ref_mid=None, name="小剧场复刻",
+               model=DEFAULT_GEN_MODEL, ratio="720x1280"):
+    """建复刻任务。video_mid 是输入视频的素材 id（字段名 videoId）；
+    不传则用 `upload --kind video` 记在 source_meta.json 里的 videoId。
     参考图在建任务期不收，改由 submit 阶段通过 referenceImageIds + characterRefMapping 传入。"""
     if not video_mid:
-        die("必须提供 --video 的素材 id（先跑上传拿 materialId）")
+        video_mid = (read_json(wpath(work, "source_meta.json"), {}) or {}).get("videoId")
+    if not video_mid:
+        die("缺少源片素材 id：先跑 `upload <work> <源片> --kind video`，或传 --video")
+    if not ref_mid:
+        ref_mid = (read_json(wpath(work, "ref.json"), {}) or {}).get("referenceImageId")
     body = {
         "taskName": name,
         "mode": "replica",
@@ -805,14 +1027,14 @@ def cmd_submit(work, role_name="围裙女子"):
         die("缺少 shots.json")
     ref = read_json(wpath(work, "ref.json"), {})
     ref_ids = [ref["referenceImageId"]] if ref.get("referenceImageId") else []
-    mapping = (read_json(wpath(work, "ref.json"), {}).get("characterRefMapping")
-               or ({role_name: 1} if ref_ids else {}))
+    mapping = (ref.get("characterRefMapping")
+               or ({n: 1 for n in _replace_names(work, role_name)} if ref_ids else {}))
     shots = []
     for r in rows:
         body = read_text(wpath(work, "judge", "shot%d" % r["index"], "final_script.txt")).strip()
         if not body:
             die("镜头 %d 缺少定稿脚本" % r["index"])
-        body = body.replace(role_name, "@图片1")
+        body = _apply_replace(body, _replace_names(work, role_name))
         shots.append({
             "shotIndex": r["index"],
             "durationSec": int(r["dur"]),
@@ -854,7 +1076,9 @@ def cmd_storyboard(work, role_name="围裙女子", model=None):
     }
     if ref_ids:
         body["referenceImageIds"] = ref_ids
-        body["characterRefMapping"] = ref.get("characterRefMapping") or {role_name: 1}
+        body["characterRefMapping"] = (ref.get("characterRefMapping")
+                                       or {n: 1 for n in _replace_names(work, role_name)}
+                                       or {role_name: 1})
     resp = api("POST", "/tool/video-replica/%s/storyboard" % tid, work, body, timeout=300)
     write_json(wpath(work, "storyboard_resp.json"), resp)
     print("已派发分镜: code=%s msg=%s" % (resp.get("code"), resp.get("msg")))
@@ -1088,7 +1312,12 @@ def cmd_status(work):
     if os.path.isdir(work):
         finals = [f for f in os.listdir(work) if f.lower().endswith(".mp4")]
         finals.sort(key=lambda f: os.path.getmtime(os.path.join(work, f)), reverse=True)
+    refcfg = read_json(wpath(work, "ref.json"), {}) or {}
     steps = [
+        ("S0 人物替换", True if refcfg.get("referenceImageId") else True,
+         ("%s → @图片1（参考图 %s）" % ("、".join(refcfg.get("replace") or []) or "未指定角色",
+                                     refcfg.get("refName") or refcfg.get("referenceImageId")))
+         if refcfg.get("referenceImageId") else "未启用（沿用原片人物）"),
         ("S1 抽帧", os.path.isdir(wpath(work, "frames", "small")) and
          len(os.listdir(wpath(work, "frames", "small"))) > 0, ""),
         ("S2 逐帧分析", os.path.exists(wpath(work, "frame_descriptions.json")), ""),
@@ -1138,6 +1367,16 @@ def cmd_check(work):
         if bad:
             problems.append("去 AI 味未达标镜头: %s（跑 `deai --force` 改写）"
                             % ",".join("镜%d(%d分)" % (s["index"], s["score"]) for s in bad))
+    refcfg = read_json(wpath(work, "ref.json"), {}) or {}
+    if refcfg.get("referenceImageId"):
+        sb = read_text(wpath(work, "storyboard_final.txt"))
+        if "@图片1" not in sb:
+            problems.append("已登记参考图，但剧本里没有 @图片1（人物不会被替换；查 ref.json 的 replace 名单是否匹配原片角色名）")
+        if not refcfg.get("characterRefMapping"):
+            problems.append("参考图缺 characterRefMapping（平台不知道该替换谁）")
+    elif refcfg.get("replace"):
+        problems.append("登记了替换角色 %s 但没有参考图 id（跑 `ref --image <图>` 上传）"
+                        % "、".join(refcfg["replace"]))
     if problems:
         print("自检未通过:")
         for p in problems:
@@ -1159,6 +1398,13 @@ def main():
         return p, fn
 
     p = sub.add_parser("init"); p.add_argument("work")
+    p = sub.add_parser("upload"); p.add_argument("work"); p.add_argument("file")
+    p.add_argument("--kind", default="video", help="video=源片（写进 source_meta.json）/ ref=参考图（写进 ref.json）")
+    p.add_argument("--name")
+    p = sub.add_parser("ref"); p.add_argument("work")
+    p.add_argument("--image", help="参考图本地路径；给了就顺带上传")
+    p.add_argument("--replace", help='要替换的原片角色名，多个用逗号：--replace "粉色衣服的女孩"')
+    p.add_argument("--role-name", default=None)
     p = sub.add_parser("probe"); p.add_argument("work"); p.add_argument("video")
     p.add_argument("--fps", type=float, default=5)
     p = sub.add_parser("frames"); p.add_argument("work"); p.add_argument("video")
@@ -1177,6 +1423,8 @@ def main():
     p.add_argument("--only"); p.add_argument("--force", action="store_true")
     p.add_argument("--model"); p.add_argument("--max-rounds", type=int, default=2)
     p.add_argument("--below", type=float, default=80, help="改写阈值，默认 80；配合 --force 可打磨 80-95 分的镜头")
+    p = sub.add_parser("norm"); p.add_argument("work")
+    p.add_argument("--only"); p.add_argument("--dry", action="store_true")
     p = sub.add_parser("build"); p.add_argument("work")
     p.add_argument("--role-name", default="围裙女子"); p.add_argument("--ref", default="摩西1")
     p.add_argument("--out-name", default="storyboard_final.txt")
@@ -1206,6 +1454,8 @@ def main():
     a = ap.parse_args()
     c = a.cmd
     if c == "init": cmd_init(a.work)
+    elif c == "upload": cmd_upload(a.work, a.file, a.kind, a.name)
+    elif c == "ref": cmd_ref(a.work, a.image, a.replace, a.role_name)
     elif c == "probe": cmd_probe(a.work, a.video, a.fps)
     elif c == "frames": cmd_frames(a.work, a.video, a.fps, a.width)
     elif c == "analyze": cmd_analyze(a.work, a.full, a.synth, a.batch, a.fps)
@@ -1213,6 +1463,7 @@ def main():
     elif c == "playbook": cmd_playbook(a.work, a.ref_image, a.desc, a.fps)
     elif c == "playbook-run": cmd_playbook_run(a.work, a.models, a.only)
     elif c == "deai": cmd_deai(a.work, a.only, a.force, a.model, a.max_rounds, a.below)
+    elif c == "norm": cmd_norm(a.work, a.only, a.dry)
     elif c == "build": cmd_build(a.work, a.role_name, a.ref, a.out_name)
     elif c == "create": cmd_create(a.work, a.video, a.ref_image, a.name, a.model, a.ratio)
     elif c == "poll": cmd_poll(a.work, a.targets, a.interval, a.timeout)
