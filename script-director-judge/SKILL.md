@@ -20,9 +20,10 @@ version: 1.1
    - `还原-场景道具`（环境、材质、道具、光线色温）
    - `还原-机位构图`（景别、机位、构图、镜头运动）
 4. 三版必须由**三家不同厂商**的视觉模型生成；默认 `qwen4-max` / `doubao-seed-2-0-pro` / `qwen3.8-max`，降级池按顺序替换，**已占用模型绝不复用**。
-5. 导演终审四步固定：① 不看候选稿，自己逐帧列画面事实 → ② 用事实清单比对候选稿，标出漏写/编造 → ③ 只按"谁更接近原片"选底稿（不看文采、不看感染力）→ ④ 在底稿上修正事实错误出定稿。
-6. `optimization_point` 强制格式：**原片可见事实（帧号 + 看到什么）→ 原稿错在哪 → 改成什么**；无事实错误留空，禁止写"加强情绪""优化运镜"这类创作性建议。
-7. 裁决产出 `final_script.txt` 后，才进入下一步画面生成（如易创 Seedance 复刻）。
+5. 导演终审四步固定：① 不看候选稿，自己逐帧列画面事实 → ② 用事实清单比对候选稿，标出漏写/编造 → ③ 只按"谁更接近原片"选底稿（不看文采、不看感染力）→ ④ 在底稿上修正事实错误出定稿，**每处事实错误必须改完，不许只改一处**。
+6. **V1.1 动作证据带**：导演除稀疏关键帧外，额外收到该镜连续帧序列（每秒 2 帧、上限 16 帧、每帧带原片秒数），必须先写 `motion_track`（动作主体起始姿态→中间→结束姿态 + 明确方向），特别警惕抬起/落下、靠近/分开、进入/离开三类动作反转，再据此比对候选稿。连续帧不足 4 帧时退回关键帧模式，方向不确定处必须写"不确定"，不得猜测。
+7. **V1.1 优化点逐条可校验**：导演输出 `optimization_items` 数组，每条事实错误含 `frame`/`fact`/`draft_error`/`fix` 四字段；`optimization_point` 为同批优化点用分号连接的展示文本，条数须一致。代码用二元组覆盖率逐条核验 `fix` 是否落进 `final_script`，不合格自动带问题清单退回重做，最多 3 轮，3 轮不合格即中止该镜。禁止写"加强情绪""优化运镜"这类创作性建议；无事实错误则数组为 `[]`、文本为空。
+8. 裁决产出 `final_script.txt` 后，才进入下一步画面生成（如易创 Seedance 复刻）。
 
 ## 视觉模型通道（实测 2026-12-07）
 
@@ -39,6 +40,7 @@ version: 1.1
 1. 确认抽帧目录存在：`frames/f_001.jpg` 等（5fps 抽帧，优先 `frames/small/` 缩略图；可用环境变量 `RC_FRAME_DIR` 覆盖目录名）。
 2. 准备场景描述文件：纯文本，写清该镜头原始时间码、角色约定、目标时长。
 3. 确定抽帧帧号列表：选取能覆盖该镜头起、中、末的若干帧（如 `1,6,11`）。
+4. V1.1 连续帧序列由 `build_seq_indexes()` 自动生成（以关键帧为锚、每秒 2 帧、上限 16 帧）；如需手工指定，在 `judge`/`run` 后加 `--seq 帧号列表`。
 
 ### 运行流水线
 
@@ -51,7 +53,7 @@ python scripts/judge_pipeline.py run <工作目录> <场景描述文件> <帧号
 
 ```bash
 python scripts/judge_pipeline.py candidates <工作目录> <场景描述文件> <帧号列表>
-python scripts/judge_pipeline.py judge       <工作目录> <帧号列表>
+python scripts/judge_pipeline.py judge       <工作目录> <帧号列表> [--seq 帧号列表]
 python scripts/judge_pipeline.py review      <工作目录>
 ```
 
@@ -62,7 +64,7 @@ python scripts/judge_pipeline.py review      <工作目录>
 | 文件 | 内容 |
 |---|---|
 | `candidates.json` | 三版候选脚本（来源模型、写作视角、脚本正文） |
-| `judge_result.json` | 判定类型、选定版本、导演理由、优化点、定稿脚本 |
+| `judge_result.json` | 判定类型、选定版本、导演理由、`motion_track`、`seq_frames`、`optimization_items`、`optimization_point`、`checks`（自检轮次）、定稿脚本 |
 | `final_script.txt` | 定稿脚本，供下一步生成直接读取 |
 
 ### 与复刻流程衔接
@@ -72,7 +74,8 @@ python scripts/judge_pipeline.py review      <工作目录>
 ## 关键实现说明
 
 - 相似度判定：字符级 Jaccard，阈值 0.82；≥0.82 仅作风险提示，**不再触发任何跳过导演的分支**（`director_used` 恒为 `true`）。
-- 导演裁决返回严格 JSON（`best`/`reason`/`optimization_point`/`final_script`），解析失败会直接报错，不静默降级。
+- 导演裁决返回严格 JSON（`motion_track`/`best`/`reason`/`optimization_items`/`optimization_point`/`final_script`），解析失败带提示重试，不静默降级。
 - 三版候选共用「复刻铁律」：只写抽帧中肉眼可见的事实，不得强化情绪、改色调、加运镜设计；差异只来自观察维度（人物动作 / 场景道具 / 机位构图）。
-- 导演 prompt 固定四步终审流程，并要求 `optimization_point` 写成「原片可见事实（帧号 + 看到什么）→ 原稿错在哪 → 改成什么」。
+- 导演 prompt 固定四步终审流程 + 前置 `motion_track` 动作证据；`optimization_items` 每条四字段，`optimization_point` 用分号连接、条数一致。
+- `validate_items()` 用二元组覆盖率（阈值 0.34）逐条核验 `fix` 是否进入定稿；不合格在最多 3 轮内带问题清单退回，`checks` 留痕每轮结果。
 - 降级逻辑：`cmd_candidates` 按降级池顺序换模型，已占用模型跳过，避免同源模型"同错"；`call_chat` 对 `reasoning_content` 做兜底提取。

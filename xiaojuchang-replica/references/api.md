@@ -87,6 +87,8 @@ created → parsing → awaiting_storyboard → awaiting_generate → generating
 
 三版候选取三家不同厂商：`qwen4-max` / `doubao-seed-2-0-pro` / `qwen3.8-max`，同一模型不得占两个槽位；失败按 `FALLBACK_POOL` 换，已占用的模型不复用。三版视角统一为还原原片（人物动作 / 场景道具 / 机位构图），差异只来自观察维度。
 
+导演终审通道：`doubao-seed-2-0-pro` → `qwen4-max` → `qwen3.8-max`，`temperature=0.3`、`max_tokens=4000`；输出解析失败或自检不合格会带问题清单重试，最多 3 轮，均在该通道内切换。V1.1 新增连续帧序列输入（`SEQ_MAX_FRAMES=16` / `SEQ_MIN_FRAMES=4` / `SEQ_RANGE_FPS=5`）与逐条优化点校验（覆盖率阈值 0.34）。
+
 ### 图片输入限制
 
 - 单帧 ≤ 2MiB，单次 ≤ 50 张。

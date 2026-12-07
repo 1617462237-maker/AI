@@ -1,20 +1,29 @@
 # -*- coding: utf-8 -*-
-"""脚本导演裁决流水线：生成三版候选 → 对照抽帧图裁决 → 输出定稿脚本。
+"""脚本导演裁决流水线：生成三版候选 → 对照帧序列裁决 → 输出定稿脚本。
+
+v1.1 两条硬改造：
+  ① 优化点逐条可校验——导演必须输出 optimization_items 数组，每项含
+     frame / fact / draft_error / fix 四个字段 + 分号分隔的 optimization_point。
+     逐条与原稿比对，条目被丢弃或 fix 不在定稿中则判不合格并重试。
+  ② 动作证据带——导演除稀疏关键帧外，额外收到该镜的连续帧序列（密集帧），
+     并须先写 motion_track 动作证据，再据动作方向比对候选稿；
+     用于修正「相拥写成分开」「剑举起写成落下」这类动作反转。
 
 用法:
-  python judge_pipeline.py candidates  <工作目录> <场景描述文件> <抽帧帧号列表,如 1,6,11> [--models qwen4-max,doubao-seed-2-0-pro,qwen3.8-max]
-  python judge_pipeline.py judge        <工作目录> <抽帧帧号列表,如 1,6,11>
-  python judge_pipeline.py review       <工作目录>              # 打印裁决结果与定稿脚本
-  python judge_pipeline.py run          <工作目录> <场景描述文件> <抽帧帧号列表> [--models ...]   # candidates+judge 一次跑完
+  python judge_pipeline.py candidates  <工作目录> <场景描述文件> <抽帧帧号列表> [--models a,b,c]
+  python judge_pipeline.py judge        <工作目录> <抽帧帧号列表> [--seq 帧号列表]
+  python judge_pipeline.py review       <工作目录>
+  python judge_pipeline.py run          <工作目录> <场景描述文件> <抽帧帧号列表> [--models ...]
 
 产物（存于工作目录）:
-  candidates.json     三版候选脚本（每版含来源模型/提示视角/脚本正文）
-  judge_result.json   裁决结果（判定类型/best索引/导演理由/优化点/定稿脚本）
+  candidates.json     三版候选脚本（来源模型/观察视角/脚本正文）
+  judge_result.json   裁决结果（判定类型/best索引/导演理由/优化点/动作证据/定稿脚本/自检）
   final_script.txt    定稿脚本（供下一步生成使用）
 """
 import base64
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -52,6 +61,88 @@ RESTORE_RULES = (
     "3. 不得强化情绪、不得改色调、不得加运镜设计、不得改节奏——原片是什么样，就写什么样。\n"
     "4. 画面看不清楚的地方，写「画面不清晰，按原片保留」，不要用想象填补。\n"
 )
+
+# ---------------- v1.1 动作证据带 ----------------
+# 导演只看稀疏关键帧时，帧间运动信息会丢失（举起/落下、靠近/推开无法区分）。
+# 因此把该镜的连续帧序列一并送入，并强制导演先写 motion_track 再裁决。
+SEQ_MAX_FRAMES = 16      # 连续帧上限，避免多模态请求过大
+SEQ_MIN_FRAMES = 4       # 少于 4 帧无法判断动作方向，退回关键帧模式
+SEQ_RANGE_FPS = 5        # 抽帧帧率，用于把帧号换算成原片秒数
+
+
+def _sniff(s):
+    """判断字符串是否含可核验的实质内容（中文/英文/数字）。"""
+    return bool(re.search(r"[0-9A-Za-z\u4e00-\u9fff]", s or ""))
+
+
+def _bigrams(s):
+    """去标点后取相邻双字组，用于宽松判断「该写法是否已进入定稿」。"""
+    t = re.sub(r"[\s，。、；：！？“”\"'‘’（）()\[\]｜|—…·,.;:!?]", "", s or "")
+    return {t[i:i + 2] for i in range(len(t) - 1)} if len(t) > 1 else ({t} if t else set())
+
+
+def _overlap(a, b):
+    """a 的二元组有多大比例出现在 b 里（0~1）。"""
+    ga = _bigrams(a)
+    if not ga:
+        return 0.0
+    return len(ga & _bigrams(b)) / float(len(ga))
+
+
+def validate_items(items, final_script, min_overlap=0.34):
+    """逐条校验导演的 optimization_items 是否真的落到了定稿里。
+
+    返回 (ok, problems)。不合格的两类：
+      - 空壳条目：frame/fact/draft_error/fix 任一为空或只有标点；
+      - 被丢弃：该条的 fix 在定稿中的双字组覆盖率 < min_overlap，
+        说明导演提了优化点却没有照改（上一版「只改一处就交付」的漏洞）。
+    """
+    problems = []
+    empty_idx = []
+    for i, it in enumerate(items or [], 1):
+        fields = [str(it.get(k, "")).strip() for k in ("frame", "fact", "draft_error", "fix")]
+        if not all(_sniff(f) for f in fields):
+            empty_idx.append(i)
+            continue
+        cov = _overlap(fields[3], final_script)
+        if cov < min_overlap:
+            problems.append("第%d条优化点未落地到定稿（覆盖率 %.0f%%）：fix=「%s」"
+                            % (i, cov * 100, fields[3][:40]))
+    if empty_idx:
+        problems.append("第%s条优化点字段缺失（frame/fact/draft_error/fix 须全部填写）"
+                        % "、".join(str(x) for x in empty_idx))
+    return (not problems), problems
+
+
+def build_seq_indexes(work, key_indexes):
+    """构造连续帧序列：以关键帧为锚，每秒取 2 帧（抽帧维度隔点），上限 SEQ_MAX_FRAMES。
+
+    key_indexes 外的回退：若帧号不足 4 帧，返回空列表，调用方退回关键帧模式。
+    """
+    lo, hi = min(key_indexes), max(key_indexes)
+    span = list(range(lo, hi + 1, 2))
+    if len(span) < SEQ_MIN_FRAMES:
+        span = list(range(lo, hi + 1))
+    if len(span) > SEQ_MAX_FRAMES:
+        step = (len(span) - 1) / float(SEQ_MAX_FRAMES - 1)
+        span = sorted({span[int(round(i * step))] for i in range(SEQ_MAX_FRAMES)})
+    # 剔除磁盘上不存在的帧，避免整条流水线因缺帧中断
+    exist = []
+    for n in span:
+        p1 = os.path.join(work, FRAME_DIR, "small", "f_%03d.jpg" % n)
+        p2 = os.path.join(work, FRAME_DIR, "f_%03d.jpg" % n)
+        if os.path.exists(p1) or os.path.exists(p2):
+            exist.append(n)
+    return exist if len(exist) >= SEQ_MIN_FRAMES else []
+
+
+def frames_to_datauri_marked(work, indexes):
+    """编码帧并在每帧前标注时间码（秒），供导演判断动作方向。"""
+    out = []
+    for idx, uri in frames_to_datauri(work, indexes):
+        sec = (idx - 1) / float(SEQ_RANGE_FPS)
+        out.append((idx, sec, uri))
+    return out
 
 
 def _init_frame_dir():
@@ -149,8 +240,13 @@ def frames_to_datauri(work, indexes):
     return out
 
 
-def image_content(work, indexes, text):
+def image_content(work, indexes, text, with_timecode=False):
     content = [{"type": "text", "text": text}]
+    if with_timecode:
+        for idx, sec, uri in frames_to_datauri_marked(work, indexes):
+            content.append({"type": "text", "text": "[帧 %d｜%.1f秒]" % (idx, sec)})
+            content.append({"type": "image_url", "image_url": {"url": uri}})
+        return [{"role": "user", "content": content}]
     for idx, uri in frames_to_datauri(work, indexes):
         content.append({"type": "text", "text": "[帧 %d]" % idx})
         content.append({"type": "image_url", "image_url": {"url": uri}})
@@ -225,7 +321,7 @@ def similarity(a, b):
     return len(sa & sb) / float(len(sa | sb))
 
 
-def cmd_judge(work, indexes):
+def cmd_judge(work, indexes, seq_indexes=None):
     models_cfg = load_models()
     cands = json.load(open(os.path.join(work, "candidates.json"), encoding="utf-8"))
     if len(cands) < 2:
@@ -264,56 +360,130 @@ def cmd_judge(work, indexes):
         "=== 候选%d（%s / %s）===\n%s" % (c["index"], c["model"], c["angle"], c["script"])
         for c in cands
     )
+    # ---- 动作证据带：连续帧序列 + 强制 motion_track ----
+    seq_indexes = seq_indexes or build_seq_indexes(work, indexes)
+    seq_on = len(seq_indexes) >= SEQ_MIN_FRAMES
+    if seq_on:
+        frames_summary = ("关键帧 %d 张（用于画面事实）+ 连续帧序列 %d 张（用于动作方向，每帧带原片秒数）"
+                          % (len(indexes), len(seq_indexes)))
+        motion_directive = (
+            "【第0步：动作证据（在写事实清单之前必须先做）】\n"
+            "只依据带秒数的连续帧序列，按时间顺序写出 motion_track：每个动作主体的起始姿态→中间姿态→结束姿态，"
+            "并明确方向（例如「左手由下向上抬起」「身体由分开转向贴合」「由远景推向近景」）。\n"
+            "特别警惕三类动作反转：抬起/落下、靠近/分开、进入/离开。这三个方向一旦写反，画面意思就完全变了。\n"
+            "比对候选稿时，动作方向必须与 motion_track 一致，不一致即为事实错误。\n\n"
+        )
+    else:
+        frames_summary = "关键帧 %d 张（连续帧序列不可用，动作方向只能依据相邻关键帧推断，不确定处标注「不确定」）" % len(indexes)
+        motion_directive = (
+            "【第0步：动作证据】连续帧序列不可用。请依据现有关键帧写出 motion_track，"
+            "凡两帧之间无法确定动作方向的，必须写「不确定」，不得猜测。\n\n"
+        )
+
     directive = (
         "你是本片导演，必须亲自介入终审，不存在跳过你的情况。\n"
         "【一致性提示】%s\n\n"
+        "%s"
         "【终审四步，必须全部走完】\n"
-        "1. 先不看候选稿，自己对着抽帧画面逐帧列出画面事实：人物数量与服装、动作起止、场景、道具、光线、景别机位。\n"
+        "1. 先不看候选稿，自己对着画面逐帧列出画面事实：人物数量与服装、动作起止、场景、道具、光线、景别机位。\n"
         "2. 拿这份事实清单逐条比对各候选稿，标出「画面有但某版漏了」「画面没有但某版编了」的项目。\n"
         "3. 选出一版作为底稿——判据只有一个：谁更接近原片，不是谁写得更漂亮、更有感染力。\n"
-        "4. 在底稿上修正事实错误，输出定稿。\n\n"
-        "【优化点写法强制格式】\n"
-        "optimization_point 必须写成：先陈述原片可见事实（帧号 + 看到什么），再写原稿怎么错、改成什么。\n"
-        "例：「帧3 女子右手握着发光短剑，剑尖朝下；候选2 写成『长矛』，改为『发光短剑』」。\n"
-        "若无事实错误、可原样复刻，写空字符串。禁止写「建议加强情绪」「可以优化运镜」这类创作性建议。"
-        % sim_note
+        "4. 在底稿上修正事实错误，输出定稿。**每一处事实错误都必须改完，不许只改一处就交付。**\n\n"
+        "【优化点强制格式：逐条可核验】\n"
+        "optimization_items 是数组，每一条事实错误对应一个对象，四个字段缺一不可：\n"
+        '  {"frame":"帧号","fact":"该帧原片可见的事实","draft_error":"原稿错在哪（写明哪一版、原文怎么写的）","fix":"修正后应写成什么"}'
+        "\n"
+        "例：{\"frame\":\"帧3\",\"fact\":\"女子右手竖握发光短剑，剑尖朝下贴脸\","
+        "\"draft_error\":\"候选2 写成『斜持长矛』\",\"fix\":\"发光短剑竖握贴脸、剑尖朝下\"}\n"
+        "不要写成「一开场就举起剑」——开场姿态与结束姿态必须分开写清。\n"
+        "optimization_point 是同一批优化点的展示文本，用分号「；」连接，条数与 optimization_items 必须一致。\n"
+        "若画面事实无误、可原样复刻，两处都留空（optimization_items 为 []，optimization_point 为空字符串）。\n"
+        "禁止写「建议加强情绪」「可以优化运镜」这类创作性建议。\n"
+        "**你写的每一条 fix，必须真的出现在 final_script 里，否则视为不合格。**"
+        % (sim_note, motion_directive)
     )
     prompt = (
-        "你是资深影视导演，负责视频复刻的脚本终审。下面是%d张该场景的连续抽帧画面，以及三个候选脚本。\n\n"
-        "【抽帧画面】共%d帧，按时间顺序排列。\n"
+        "你是资深影视导演，负责视频复刻的脚本终审。以下是该场景的画面与三个候选脚本。\n\n"
+        "【画面】%s，按时间顺序排列。\n"
         "【候选脚本】\n%s\n\n"
         "【你的任务】\n%s\n\n"
         "输出严格 JSON（不要代码块标记、不要其他文字）：\n"
-        '{"best":候选序号整数,"reason":"裁决理由（含画面依据）",'
-        '"optimization_point":"优化点（无则空字符串）","final_script":"最终脚本全文"}'
-        % (len(indexes), len(indexes), listing, directive)
+        '{"motion_track":"动作证据（按秒数写方向）","best":候选序号整数,"reason":"裁决理由（含画面依据）",'
+        '"optimization_items":[{"frame":"","fact":"","draft_error":"","fix":""}],'
+        '"optimization_point":"分号连接的优化点","final_script":"最终脚本全文"}'
+        % (frames_summary, listing, directive)
     )
-    messages = image_content(work, indexes, prompt)
-    text = None
+    send_indexes = sorted(set(indexes) | set(seq_indexes)) if seq_on else indexes
+    messages = image_content(work, send_indexes, prompt, with_timecode=seq_on)
+
+    # 最多 3 轮：不合格就带着问题清单让导演重做，绝不静默放行
+    data = None
+    checks = []
     last_err = None
-    for mid in ["doubao-seed-2-0-pro", "qwen4-max", "qwen3.8-max"]:
-        try:
-            text = call_chat(mid, models_cfg, messages, max_tokens=3500, temperature=0.3)
+    for round_no in range(3):
+        text = None
+        for mid in ["doubao-seed-2-0-pro", "qwen4-max", "qwen3.8-max"]:
+            try:
+                text = call_chat(mid, models_cfg, messages, max_tokens=4000, temperature=0.3)
+                break
+            except Exception as e:
+                last_err = str(e)[:150]
+        if text is None:
+            print("导演裁决调用失败: %s" % last_err)
+            sys.exit(1)
+        d = _parse_json(text)
+        if not d or "best" not in d:
+            print("导演输出解析失败（第%d轮），原始返回: %s" % (round_no + 1, text[:400]))
+            messages = messages + [
+                {"role": "assistant", "content": text[:1500]},
+                {"role": "user", "content": "上面不是合法 JSON。只输出 JSON，不要任何解释或代码块标记。"},
+            ]
+            continue
+        items = d.get("optimization_items") or []
+        final_script = d.get("final_script") or ""
+        ok, problems = validate_items(items, final_script)
+        if items and not final_script.strip():
+            ok, problems = False, ["输出为空 final_script"]
+        checks.append({"round": round_no + 1, "items": len(items), "ok": ok, "problems": problems})
+        if ok:
+            data = d
+            if round_no > 0:
+                print("第%d轮校验通过（前 %d 轮被退回）" % (round_no + 1, round_no))
             break
-        except Exception as e:
-            last_err = str(e)[:150]
-    if text is None:
-        print("导演裁决调用失败: %s" % last_err)
+        print("第%d轮校验不合格：%s" % (round_no + 1, " | ".join(problems)[:300]))
+        messages = messages + [
+            {"role": "assistant", "content": text[:2000]},
+            {"role": "user", "content":
+                "你的输出有硬伤，必须重做：\n- " + "\n- ".join(problems) +
+                "\n\n要求：每条 optimization_items 的 fix 必须完整出现在 final_script 正文中；"
+                "所有事实错误一次改完；optimization_point 用分号连接、条数与数组一致。"
+                "重新输出完整 JSON。"},
+        ]
+    if data is None:
+        print("导演三轮仍不合格，中止该镜裁决。校验记录：%s" % json.dumps(checks, ensure_ascii=False))
         sys.exit(1)
-    data = _parse_json(text)
-    if not data or "best" not in data:
-        print("导演输出解析失败，原始返回: %s" % text[:500])
-        sys.exit(1)
+
+    best = int(data.get("best", 1))
+    if best < 1 or best > len(cands):
+        best = 1
+    if not data.get("final_script"):
+        data["final_script"] = cands[best - 1]["script"]
     result = {
         "verdict": verdict,
-        "best_index": int(data.get("best", 1)),
+        "best_index": best,
         "director_used": True,
         "same_pairs": [[i + 1, j + 1] for i, j in same_pairs],
         "reason": data.get("reason", ""),
+        "motion_track": data.get("motion_track", ""),
+        "seq_frames": seq_indexes if seq_on else [],
+        "optimization_items": data.get("optimization_items") or [],
         "optimization_point": data.get("optimization_point", ""),
-        "final_script": data.get("final_script") or cands[int(data.get("best", 1)) - 1]["script"],
+        "final_script": data["final_script"],
+        "checks": checks,
     }
     print("判定：%s → 导演选定第%d版（导演必经）" % (verdict, result["best_index"]))
+    print("动作证据：%s" % (result["motion_track"][:120] or "（无）"))
+    print("优化点 %d 条，逐条校验通过" % len(result["optimization_items"]))
 
     json.dump(result, open(os.path.join(work, "judge_result.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
@@ -342,8 +512,23 @@ def cmd_review(work):
     print("选定版本:", d["best_index"])
     print("导演参与:", d["director_used"])
     print("理由:", d["reason"])
-    if d.get("optimization_point"):
-        print("优化点:", d["optimization_point"])
+    if d.get("motion_track"):
+        print("动作证据:", d["motion_track"])
+    if d.get("seq_frames"):
+        print("连续帧:", ",".join(str(x) for x in d["seq_frames"]))
+    items = d.get("optimization_items") or []
+    if items:
+        print("优化点 %d 条（逐条已核验落地）:" % len(items))
+        for i, it in enumerate(items, 1):
+            print("  %d) [%s] 事实：%s ｜ 原稿错在：%s ｜ 改为：%s"
+                  % (i, it.get("frame", ""), it.get("fact", ""),
+                     it.get("draft_error", ""), it.get("fix", "")))
+    else:
+        print("优化点: 无（导演判定画面事实无误，原样复刻）")
+    ck = d.get("checks") or []
+    if ck:
+        print("自检轮次:", " / ".join("第%d轮 %s" % (c["round"], "通过" if c["ok"] else "退回")
+                                    for c in ck))
     print("-" * 40)
     print(d["final_script"])
 
@@ -359,9 +544,12 @@ if __name__ == "__main__":
         cmd_review(work)
         sys.exit(0)
     if cmd == "judge":
-        # judge <工作目录> <帧号列表>
+        # judge <工作目录> <帧号列表> [--seq 帧号列表]
         indexes = [int(x) for x in sys.argv[3].split(",")]
-        cmd_judge(work, indexes)
+        seq = None
+        if "--seq" in sys.argv:
+            seq = [int(x) for x in sys.argv[sys.argv.index("--seq") + 1].split(",")]
+        cmd_judge(work, indexes, seq)
         sys.exit(0)
     if cmd not in ("candidates", "run"):
         print(__doc__)
@@ -376,5 +564,8 @@ if __name__ == "__main__":
         cmd_candidates(work, desc_file, indexes, models)
     else:
         cmd_candidates(work, desc_file, indexes, models)
-        cmd_judge(work, indexes)
+        seq = None
+        if "--seq" in sys.argv:
+            seq = [int(x) for x in sys.argv[sys.argv.index("--seq") + 1].split(",")]
+        cmd_judge(work, indexes, seq)
         cmd_review(work)
