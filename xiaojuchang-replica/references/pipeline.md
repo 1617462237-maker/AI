@@ -154,6 +154,7 @@ python scripts/rc.py build <work> --role-name "<角色名>" --ref "<参考名>"
 - 剧本头打印「去 AI 味：总分 X / 100」。
 - 自检：残留 `{}` 为 0、无 `@图片1@图片1`、总时长与源片一致。
 - `look=ref` 时自动在人物表后追加「造型以参考图为准」与「画面零文字」两条全局禁令。
+- **v2.2 台词入镜**：`dialogue.json` 每条台词要带 `shot`，且台词原文必须已写进该镜 `judge/shotN/final_script.txt`。`build` 会在该镜末尾追加「【本镜对白｜原生发声】」，并自检"缺 shot / 该镜没有台词原文 / 词数超镜长"。缺台词原文时模型会自己编一句中文（work_18 实测"目标锁定，准备执行。"）。
 
 **然后停手。** 把剧本给用户，说明"共 N 镜 / 总时长 X 秒 / 对齐源片 Y 秒 / 去 AI 味 X 分"，等明确同意。
 
@@ -176,6 +177,7 @@ python scripts/rc.py retry    <work> 6   # 单镜重试
 
 - 顺序不能反：`create → poll → storyboard → poll → submit/force → generate`。`planVersion=0` 时直接 `PUT /shots` 不生效。
 - 平台会把正文改写成自己的一版，必须 `submit` 写回 `final_script.txt`。
+- `submit` 会把台词注入行一起写进平台分镜。提交后拉一次快照核对：该镜 `script` 里应含「【本镜对白」与台词原文；不含就说明 `dialogue.json` 的 `shot` 没对上。
 - 平台会按自己节奏重切（7 镜被切出 36 秒），必须 `force` 改回。
 - `characterRefMapping` 键 = 平台 `characters[].name` 去掉大括号的原文。
 - 正文首次出现该角色处必须带 `@图片1`，否则参考图不生效。
@@ -200,40 +202,53 @@ python scripts/rc.py stable   <work> --out "<work>/cut.mp4"
 - `verify --speed`：把提速版折算回原速再比时长，否则 1.20x 必然报超出 0.5 秒。
 - **`audit`**：逐镜 mid 帧判定 ①同一角色 ②同一地点 ③服装是参考图那套。`shots.json` 里 `space` 不同的相邻镜视为计划内换景，不计失败。
   - v2.0.1 三条免误判：无人物镜（`plan.role=false` 或服装描述含"无人物/手部/无服装"）不判人物一致性；剧本明写的血迹/污渍类元素与 `final_script.txt` 做意图对齐，命中降为警告；文字按 `text_kind` 分档——`subtitle/mark/ui` 失败，`prop`（报纸书页包装）只警告。
+  - v2.2.1 读数分档：文字再按 `text_readable` 判一次——`ui` 且读不出具体字形（模糊刻度、短竖条、点阵、光斑）记警告；能读出字/词/数字才判失败。字幕与水印不豁免。验收表新增"画面文字"列，直接显示 `类型/可读|不可读`。
   - 模型返回的 JSON 常带裸引号/尾逗号，`_loads_loose` 逐级修复，修不好会收紧提示重问一次。
 - **`stable`** 六项：整数帧率 / 无 ≥0.4 秒冻帧 / 音画差 ≤1 帧 / 切点突变 ≤1 次 / -14 LUFS±1 且真峰 ≤-1.0 / 时长差 ≤0.5 秒。
 - **电平**：生成片环境声常只有 -26 LUFS，源片约 -12。`level` 统一拉到 -14 LUFS；别用 `loudnorm` 单遍。
 
-## S10 海外音频链：英语口播 + 英文字幕（不烧画面）
+## S10 海外音频链：原生英语发声 + 英文字幕（不烧画面）
 
 用户口径：**口播说英语、字幕也是英语，但字幕只给 .srt，画面里一个字都不许出现。**
 
+v2.2 起口播走**原生音画同出**：台词在 S7 写进分镜，模型生成视频时同步用英语说，口型与语音同源。后期 TTS 只在抽检判定失败时兜底。
+
 ```bash
-python scripts/rc.py sync   <work> --video "<work>/cut.mp4"   # 口型对位闸门
-python scripts/rc.py dub    <work> --video "<work>/cut.mp4" --out "<work>/final.mp4" --lang en
+python scripts/rc.py sync   <work> --video "<work>/cut.mp4"                          # 画面里有人说话吗（视觉）
+python scripts/rc.py voice  <work> --video "<work>/cut.mp4" --write                   # 说的是不是这句英语（ASR，可选）
+python scripts/rc.py dub    <work> --video "<work>/cut.mp4" --out "<work>/final.mp4"  # 默认 native 直通
 python scripts/rc.py subs   <work> --out "<work>/subs_en.srt" --lang en
 python scripts/rc.py stable <work> --out "<work>/final.mp4"
 ```
 
-**`sync` 判定口径（v2.1）**：先用 `select='gt(scene,0.35)'` 找出成片所有切点，再抽帧问视觉模型"这句台词期间画面里有没有人张嘴说话"。两条硬失败：
-① 台词右端越过切点（声音还在说、画面已切走）；② 台词期间画面没人说话（脸闭着嘴 / 只有手 / 只有界面）。
-`--fix` 把台词吸附到所在画面段开头；`--allow-vo` 只给整条确实是旁白的片子用。
-
-`dialogue.json` 是唯一台词源，时间码一律写成片时间轴（源片时间码 ÷ 倍率）：
+**`dialogue.json` 必须带 `shot`**，时间码写成成片时间轴（源片时间码 ÷ 倍率）：
 
 ```json
-[{"start": 2.5, "end": 4.2, "role": "woman", "text": "Stay behind me."}]
+[{"shot": 7, "start": 21.8, "end": 24.95, "role": "woman", "text": "Target down. Now it's my turn."}]
 ```
 
+- `shot` 指向哪一镜说这句。`build` 与 `submit` 会在该镜末尾自动追加"【本镜对白｜原生发声】"（用英语逐字说出这句、口型同步、不切镜、画面不出字幕），不用手写。
+- `check` 拦三种错：缺 `shot`、该镜 `final_script.txt` 里没有台词原文、词数超过镜长（英语 2.8 词/秒）。
+- 说话镜只写一条时间码；台词跨到第二段，模型就会切子镜，口型必错。
+
+**`voice`（可选闸门）**：本地 ASR 抽检原生音轨，判定语言与台词内容。本机 faster-whisper 在 Python 3.13 下会段错误，跑不了时跳过并提示人工听，**不会误杀**。`--write` 把实测发声时间写回 `dialogue.json`，字幕按真实语音走。
+
+**`dub --mode`**：
+
+| 模式 | 行为 | 何时用 |
+|---|---|---|
+| `native`（默认） | 原生音轨直通，只做 -14 LUFS 归一 | 正常路径，口型与语音同源 |
+| `auto` | `voice.json` 判定失败才回落 TTS | 不确定模型有没有按台词说 |
+| `tts` | 强制 TTS 重配 | 模型怎么都不肯说英语时兜底，口型会对不上 |
+
+- 只有 TTS 兜底才需要 `--bed`：`duck`（默认，口播窗口 `start-0.35 ~ end+0.15` 内硬静音原声）/ `none`（丢弃原声）/ `ambient`（原样压低，仅原声零人声时用）。
 - 声线：`girl`/`boy` → en-US-AnaNeural，`woman` → AriaNeural，`man`/`narrator` → GuyNeural。
-- 多语言：对象里加键（`{"text":"中文","en":"English"}`），`--lang en` 取对应字段；不写 `--lang` 取 `ref.json.lang`，默认 `en`。
-- TTS 超槽位自动 `atempo`（上限 1.35），打印每条时长与倍速；加速太多说明台词要写短。
-- **原声处理 `--bed`（v2.0.2）**：模型生成的分镜音轨自带中文对白（实测"指令确认，目标已锁定"），直接压低混入会和英语口播叠音。
-  `duck`（默认）在口播窗口 `start-0.35 ~ end+0.15` 内硬静音原声；`none` 丢弃原声只留口播；`ambient` 是旧行为，仅原声零人声时用。
-- 混音后按实测响度补一次 `normalize_lufs`（偏差 ≤0.5dB 跳过），底噪档位换了也不用再手调固定增益；**不加任何 BGM**。
-- 交付前对成片音轨做 ASR 抽检，确认没有源语残留。
+- 多语言：对象里加键（`{"text":"中文","en":"English"}`），`--lang en` 取对应字段。
+- 混音后按实测响度补 `normalize_lufs`（偏差 ≤0.5dB 跳过），**不加任何 BGM**。
 - 字幕断行：每行 ≤42 字符、最多 2 行，超了均分，宁短不断句。
 - `dub` 只重做音轨（`-c:v copy`），画面不重编码、不叠加任何文字。
+
+**`sync` 与 `voice` 分工**：`sync` 看画面有没有人张嘴（视觉），`voice` 听音轨说得对不对（听觉）；两个都过才算音画同步。
 
 ---
 
@@ -257,6 +272,10 @@ python scripts/rc.py stable <work> --out "<work>/final.mp4"
 | 裁决某镜失败 | `playbook-run --only N` 补跑 |
 | **成片衣服跟参考图不一样** | 查 `ref.json.refPath` 是否用户原图；再查正文有无残留服装文字（`norm` 漏删） |
 | **场景串场** | 单镜塞了多个空间。回 S3 按空间重切，补空间卡与过渡物件，用 `audit` 卡 |
+| **模型说了中文/自造对白** | `dialogue.json` 缺 `shot`，或台词原文没写进该镜 `final_script.txt`。补上后 `build`/`submit` 会注入「本镜对白｜原生发声」，重出该镜；别用 TTS 去盖，口型对不上 |
+| **口型对不上声音** | 先确认走的是原生音轨（`dub --mode native`）。若之前用 TTS 配过，画面里根本没有说这句的嘴型，只能按台词入镜重出；`sync` 可定位是哪一句 |
+| **界面/全息屏出现小字** | 屏内别写"显示图表/数据/刻度"，改成"只发均匀蓝光的磨砂光板，板面无图像无字符"；或把屏内内容挪到前一镜 |
+| **`voice` 跳过不判** | 本机 ASR 后端不可用（faster-whisper 在 Python 3.13 下段错误、torch 缺 DLL）。人工听一遍即可，`dub` 默认仍保留原生音轨 |
 | **动作不利索、像慢放** | 先看 A 类命中（慢速词/首段等动作/运镜填时），再调 `--speed`（≤1.20） |
 | **`stable` 帧率非整数** | 检查是否走提速分支（只 `speed>1` 才锁 30fps） |
 | **`stable` 冻帧** | 用 `--max-trim 0.12`，或单镜重生成 |

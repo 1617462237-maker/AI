@@ -105,7 +105,9 @@ RULES: list[Rule] = [
          4, "mid", "动作起势要干脆：直接写第一下，不要'逐渐'"),
 
     # P · 物理与真人动作（v2.1）—— 动作假的两个直接来源：无重量的位移、没有受力与收势
-    Rule("P1", "无重量位移", r"漂浮|悬浮|滑行|匀速|平滑地|无声地(移动|滑)|整体(平移|移动|滑动)|像被?托着|飘过去|飘进来",
+    Rule("P1", "无重量位移",
+         r"(人物|身影|身体|整个人|他|她|@图片\d)(自己)?(漂浮|悬浮|滑行|飘过去|飘进来|整体(平移|移动|滑动))"
+         r"|漂浮感|悬浮感|像被?托着|匀速(平移|移动)|平滑地(移动|滑行)|无声地(移动|滑动)",
          6, "high", "位移必须有来源与去处：脚蹬地、手撑台面、身体前倾；写明支撑点与摩擦，不能整体平移"),
     Rule("P2", "慢动作升格", r"慢动作|慢镜头|升格|子弹时间|时间(仿佛|好像)?(静止|凝固)|定格(一般|般)",
          8, "high", "真人实拍不升格。用正常速度的两拍动作（起势→落点），节奏靠剪辑不靠放慢"),
@@ -307,6 +309,9 @@ def scan_shot(index: int, title: str, script: str) -> ShotReport:
 
     # 3) v1.4 动作力度：等动作、运镜填时、时间预算
     timed = [s for s in segs if s["start"] is not None and s["end"] is not None]
+    # v2.2：说话镜必须单镜连续一条时间码（台词要在同一画面里说完），
+    # 所以 A3 的时间预算对它豁免，否则两条规则互相打架。
+    is_speech = bool(re.search(r"“[^”]*[A-Za-z][^”]*”", script))
     if timed:
         # A2 动作滞后：第一条时间码（观众第一眼）里没人动，等于先等再动
         first = timed[0]
@@ -316,16 +321,16 @@ def scan_shot(index: int, title: str, script: str) -> ShotReport:
                 SegIssue("A2", "首段等动作",
                          "%.1f-%.1f秒 没有主体动作：%s" % (first["start"], first["end"], first["text"][:36]),
                          "动作峰值必须落在镜头前 1/3；开场先给第一下，不要先站定再动", 6))
-        # A3 时间预算：一件事 1.2–2.0 秒，超过就是在用慢动作填时长
+        # A3 时间预算：一件事 1.2–2.0 秒，超过就是在用慢动作填时长（说话镜豁免）
         spans = [s["end"] - s["start"] for s in timed]
         avg = sum(spans) / len(spans)
         long_segs = [s for s in timed if (s["end"] - s["start"]) > 3.2]
-        if avg > 2.2:
+        if avg > 2.2 and not is_speech:
             rep.structure.append(
                 SegIssue("A3", "时间预算超支",
                          "%d 条时间码平均 %.1f 秒/条（预算 1.2–2.0 秒）" % (len(timed), avg),
                          "一件事给 1.2–2.0 秒；多余的秒数要么加事件，要么交还给切镜，不许留给慢动作", 5))
-        elif long_segs:
+        elif long_segs and not is_speech:
             rep.structure.append(
                 SegIssue("A3", "单段过长",
                          "%d 条时间码超过 3.2 秒" % len(long_segs),

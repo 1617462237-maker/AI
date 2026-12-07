@@ -40,6 +40,14 @@
 
 `generateShotIndexes` 省略 = 全部镜头；单镜重试就传单元素数组。
 
+### 生成默认就是音画同出（v2.2 实测）
+
+`generate` 不需要任何音频开关：返回的每段 mp4 都自带 `aac` 音轨（实测 4 秒片段 = 4.064 秒音轨，32 kHz 双声道）。
+
+当分镜只写"嘴唇微动念出台词"、没给台词原文时，**模型会自己编一句对白**——work_18 镜 7 生成的是中文"目标锁定，准备执行。"，口型也按这句中文做。后期再叠英语 TTS，口型必然对不上。
+
+所以：**台词原文 + 语言必须写进 `shots[].script`**（`build`/`submit` 会自动追加"【本镜对白｜原生发声】"），让模型原生用目标语言发声。`voice` 抽检原生音轨，`dub --mode native` 直接保留它。
+
 ### 保存响应取 mapping
 
 `POST /outputs/save` 的响应里，`data.updated` 是 `outputId → materialId` 列表：

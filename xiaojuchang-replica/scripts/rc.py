@@ -11,6 +11,7 @@ import io
 import json
 import time
 import re
+import difflib
 import shutil
 import argparse
 import subprocess
@@ -44,6 +45,16 @@ MAX_SPEED = 1.20
 SPEED_STEPS = (1.00, 1.05, 1.10, 1.15, 1.20)
 OUT_FPS = 30              # 提速后统一输出帧率，比 24fps 掉帧观感稳
 LANG_DEFAULT = "en"       # 海外线：台词/字幕/元数据默认英语
+_LANG_LABEL = {
+    "en": "英语（English，美式口音）",
+    "zh": "中文（普通话）",
+    "ja": "日语",
+    "ko": "韩语",
+    "th": "泰语",
+    "id": "印尼语",
+    "es": "西班牙语",
+    "pt": "葡萄牙语",
+}
 
 DERIVED_DIRS = ("_diag", "frames", "segments", "_audit", "_chk")
 
@@ -877,6 +888,31 @@ def cmd_norm(work, only=None, dry=False, look=None):
     print("完成：%d 镜被清洗%s" % (changed_total, "（dry-run，未写盘）" if dry else ""))
 
 
+def _dialogue_block(work, index, role_name="", lang=None):
+    """v2.2：把 dialogue.json 里属于该镜的台词，生成「原生发声」注入行。
+    build（给用户过目）与 submit（真正写平台分镜）共用，保证两处口径一致。"""
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    lang = lang or ref.get("lang") or LANG_DEFAULT
+    dlg = read_json(wpath(work, "dialogue.json"), []) or []
+    token = "@图片1" if ref.get("referenceImageId") else (role_name or "@图片1")
+    out = []
+    for _i, _d in enumerate(dlg, 1):
+        try:
+            if int(_d.get("shot") or 0) != int(index):
+                continue
+        except Exception:
+            continue
+        _line = (_d.get(lang) or _d.get("text") or "").strip()
+        if not _line:
+            continue
+        out.append("【本镜对白｜原生发声】%s在本镜内开口说话，用%s逐字说出这句台词：“%s”；"
+                   "嘴唇开合与发音严格同步，说话时面部朝向镜头、口型完整可辨，整句在本镜内说完，"
+                   "本镜不切镜、不打断；这句话只作为声音存在，画面内不得出现任何字幕、文字、"
+                   "对白气泡或音波图形，也不得改写成其他语言或其他句子。"
+                   % (token, _LANG_LABEL.get(lang, lang), _line))
+    return out
+
+
 def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboard_final.txt"):
     rows = read_json(wpath(work, "shots.json"))
     if not rows:
@@ -931,7 +967,14 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
                "禁止整体平移、漂浮感、慢动作升格、关节反折。")
     out.append("- 说话镜：有人物念台词的那一镜**单镜连续、不切镜**（不切屏幕、不切手部），"
                "时长 ≥ 台词时长 + 0.3 秒，台词在本镜内说完。")
+    # v2.2：口型不再靠后期配音去贴——台词原文写进分镜，让模型生成视频时同步发声，口型与语音同源
+    out.append("- 发声口径：有人物台词的镜头由模型**原生发声**（视频与语音同一次生成），"
+               "说话时正脸可见、嘴唇开合与发音同步；台词只存在于音轨，画面内不得出现字幕或文字。")
     out.append("")
+
+    # v2.2：dialogue.json 按 shot 归组，注入对应镜正文末尾
+    dlg = read_json(wpath(work, "dialogue.json"), []) or []
+    lang = (refcfg.get("lang") or LANG_DEFAULT)
 
     for r in rows:
         body = texts[r["index"]]
@@ -941,6 +984,8 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
         out.append("### 第%d场｜%s｜原片 %.1f-%.1f 秒｜推荐时长 %d 秒"
                    % (r["index"], r["title"], r["t_start"], r["t_end"], r["dur"]))
         out.append(body)
+        if r.get("role", True):
+            out.extend(_dialogue_block(work, r["index"], role_name, lang))
         out.append("")
 
     # 不提交参考图时：人物表写中文名，正文不出现 @图片1（否则平台报「引用了不存在的参考图片」）
@@ -978,6 +1023,31 @@ def cmd_build(work, role_name="围裙女子", ref="摩西1", out_name="storyboar
     elif abs(total - src_dur) > 0.5:
         print("注：源片 %.3f 秒短于 %d 镜 × %d 秒下限，按 %.1f 秒成片（符合平台规则）"
               % (src_dur, len(rows), MIN_SHOT_DUR, total))
+    # v2.2：台词必须写进定稿脚本，否则模型会自己编一句（实测生成了中文对白，口型对不上英语）
+    for _i, _d in enumerate(dlg, 1):
+        _line = (_d.get(lang) or _d.get("text") or "").strip()
+        if not _line:
+            continue
+        _si = _d.get("shot")
+        if not _si:
+            problems.append("第%d条台词缺 shot 字段（不知道写进哪一镜）" % _i)
+            continue
+        try:
+            _si = int(_si)
+        except Exception:
+            problems.append("第%d条台词 shot=%r 不是数字" % (_i, _d.get("shot")))
+            continue
+        if _si not in texts:
+            problems.append("第%d条台词 shot=%d 不存在" % (_i, _si))
+            continue
+        if _line not in texts[_si]:
+            problems.append("镜%d 定稿脚本里没有第%d条台词原文「%s」，模型会自己编对白"
+                            % (_si, _i, _line[:42]))
+        _words = len(re.findall(r"[A-Za-z']+", _line))
+        _dur = int(next((r["dur"] for r in rows if int(r["index"]) == _si), 4))
+        if lang == "en" and _words > _dur * 2.8:
+            problems.append("镜%d 台词 %d 词，超过 %d 秒可容纳量（约 %d 词）"
+                            % (_si, _words, _dur, int(_dur * 2.8)))
     print(text)
     print("\n" + "=" * 56)
     print("共 %d 镜 / 总时长 %d 秒 / 源片 %.3f 秒" % (len(rows), total, meta.get("duration") or 0))
@@ -1265,6 +1335,11 @@ def cmd_submit(work, role_name="围裙女子"):
         body = read_text(wpath(work, "judge", "shot%d" % r["index"], "final_script.txt")).strip()
         if not body:
             die("镜头 %d 缺少定稿脚本" % r["index"])
+        # v2.2：台词必须随分镜一起提交，模型才会原生按台词发声（否则自己编一句中文）
+        if "【本镜对白" not in body:
+            blk = _dialogue_block(work, r["index"], role_name)
+            if blk:
+                body = body + "\n" + "\n".join(blk)
         body = _apply_replace(body, _replace_names(work, role_name))
         shots.append({
             "shotIndex": r["index"],
@@ -1511,7 +1586,15 @@ def cmd_concat(work, out, segments=None, speed=1.0, trim_static=True,
     target = float(target) if target else None
     use = segs
     if trim_static:
-        use = _trim_static_edges(segs, max_trim=max_trim)
+        # v2.2：有台词的镜不能削首尾——话音可能正好起在 0.1 秒，削帧会把首字切掉
+        speech = set()
+        for d in (read_json(wpath(work, "dialogue.json"), []) or []):
+            try:
+                if d.get("shot"):
+                    speech.add(int(d["shot"]))
+            except Exception:
+                pass
+        use = _trim_static_edges(segs, max_trim=max_trim, protect=speech)
     raw_total = sum(float(s.get("duration") or 0) for s in use)
 
     want = float(speed or 1.0)
@@ -1557,11 +1640,16 @@ def cmd_concat(work, out, segments=None, speed=1.0, trim_static=True,
     return m
 
 
-def _trim_static_edges(segs, max_trim=0.40, diff_th=0.010):
+def _trim_static_edges(segs, max_trim=0.40, diff_th=0.010, protect=()):
     """按帧差削掉每段首尾的静止帧：AI 生成片常在动作前留 0.2–0.5 秒微动。
-    只在 ffmpeg 能读出帧差时生效，失败就原样返回，不阻塞拼接。"""
+    只在 ffmpeg 能读出帧差时生效，失败就原样返回，不阻塞拼接。
+    protect 里的镜号整段不削（有台词的镜削了会切掉话音首尾）。"""
     out = []
     for s in segs:
+        if int(s.get("index") or 0) in protect:
+            print("镜%s 有台词，跳过削帧（避免切掉话音首尾）" % s.get("index"))
+            out.append(s)
+            continue
         src = s["file"]
         try:
             p = subprocess.run(["ffmpeg", "-i", src, "-vf",
@@ -1625,14 +1713,16 @@ def cmd_audit(work, video=None, ref_image=None, model=None):
 
     ask = """这是同一条竖屏短剧按时间顺序的 %d 个镜头截图%s。只描述你看到的画面，不推测。
 请严格输出一个 JSON，不要任何解释文字，格式：
-{"shots":[{"index":1,"scene":"一句话写清空间：室内/室外、地面材质、背后有什么","wardrobe":"上衣/下装/鞋袜的颜色款式","char_same":true,"onscreen_text":false,"text_kind":"none"}],
+{"shots":[{"index":1,"scene":"一句话写清空间：室内/室外、地面材质、背后有什么","wardrobe":"上衣/下装/鞋袜的颜色款式","char_same":true,"onscreen_text":false,"text_kind":"none","text_readable":null}],
  "scene_chain":[{"from":1,"to":2,"same_place":true,"why":"依据什么判断"}],
  "wardrobe_match_ref":true,
  "problems":["只用一句话写最严重的问题"]}
 规则：char_same = 这一镜的人与上一镜是否同一个角色（长相）；same_place = 相邻两镜是否同一地点；
+如果画面主体是屏幕/全息屏/监视器/照片里的内容，只描述屏幕外的真实空间与真人，屏内画面不算场景、屏内的人不算本镜人物；
 wardrobe_match_ref 只在给了参考图时判断（成片里的人穿的是否就是参考图里那套），没给就写 null。
 onscreen_text = 画面里是否有任何可读文字（字幕、招牌、标签、水印、界面字、报纸/书页印刷字），有就 true。
 text_kind 只在 onscreen_text=true 时填，取其一：subtitle（字幕/台词字）| mark（水印台标logo）| ui（屏幕界面字）| prop（报纸、书页、包装等实物道具上的印刷字）| other。
+text_readable 也只在 onscreen_text=true 时填：能不能读出具体内容——能辨认出具体的字/词/数字/图标文字就是 true；只是模糊的刻度线、短竖条、点阵、光斑、噪点、看不出字形就是 false。屏幕上只有抽象刻度或看不出字形的短竖条时，onscreen_text 写 true、text_kind 写 ui、text_readable 写 false。
 场景一旦从室外变成室内、或从草地变成走廊/河边/办公室，same_place 必须为 false。""" % (len(pairs), "（第 1 张是参考图）" if has_ref else "")
 
     txt = vision_chat(work, imgs, ask, model=model or "qwen4-max", max_tokens=2000)
@@ -1652,10 +1742,16 @@ text_kind 只在 onscreen_text=true 时填，取其一：subtitle（字幕/台�
                           "不要解释文字。", model=model or "qwen4-max", max_tokens=2000)
     write_json(wpath(work, "audit.json"), data)
 
-    print("\n镜 | 场景 | 服装 | 同一角色")
+    print("\n镜 | 场景 | 服装 | 同一角色 | 画面文字")
     for s in data.get("shots", []):
-        print("%2s | %s | %s | %s" % (s.get("index"), s.get("scene", "")[:26],
-                                      s.get("wardrobe", "")[:20], s.get("char_same")))
+        if s.get("onscreen_text") is True:
+            tinfo = "%s/%s" % (s.get("text_kind") or "未分类",
+                               "可读" if s.get("text_readable") is True else
+                               ("不可读" if s.get("text_readable") is False else "未判"))
+        else:
+            tinfo = "无"
+        print("%2s | %s | %s | %s | %s" % (s.get("index"), s.get("scene", "")[:26],
+                                           s.get("wardrobe", "")[:20], s.get("char_same"), tinfo))
     bad, warns = [], []
     # v1.4.1：shots.json 里声明了 space 时，换景是剧本设计（如 墓地→铁门→楼梯→走廊），
     # 只为「声明同一空间却被拍成两个地方」判失败；没声明就维持原来的严格判定。
@@ -1668,6 +1764,12 @@ text_kind 只在 onscreen_text=true 时填，取其一：subtitle（字幕/台�
             if sa and sb and sa != sb:
                 print("  · 镜%d→镜%d 换景（%s → %s），剧本声明内，不计失败" % (a, b, sa, sb))
                 continue
+            scenes = {int(x.get("index") or 0): str(x.get("scene") or "") for x in data.get("shots", [])}
+            blob = scenes.get(a, "") + scenes.get(b, "") + str(c.get("why") or "")
+            if sa and sa == sb and any(k in blob for k in ("屏", "界面", "全息", "监视器", "投影", "显示")):
+                warns.append("镜%d→镜%d 视觉判换景，但剧本声明同为「%s」且画面含屏幕/全息，按警告记"
+                             % (a, b, sa))
+                continue
             bad.append("镜%s→镜%s 场景不连贯：%s" % (a, b, c.get("why", "")))
     for s in data.get("shots", []):
         # 无人物镜头（剧本 role=false 或自分镜描述即"无人物/仅手部"）不判人物一致性
@@ -1677,19 +1779,29 @@ text_kind 只在 onscreen_text=true 时填，取其一：subtitle（字幕/台�
         no_person = (not has_role) or any(
             k in wd for k in ("无人物", "无人", "手部", "无服装", "无正脸", "看不清"))
         if s.get("char_same") is False and not no_person:
-            bad.append("镜%s 人物不一致" % s.get("index"))
+            sc = str(s.get("scene") or "")
+            if any(k in sc for k in ("屏", "界面", "全息", "监视器", "投影")):
+                warns.append("镜%s 视觉判人物不一致，但画面主体含屏幕/全息，按警告记" % s.get("index"))
+            else:
+                bad.append("镜%s 人物不一致" % s.get("index"))
         # v1.5 海外线：画面里不许出现字幕/水印/界面字（字幕另出 SRT，平台也不吃烧字画面）
         # 报纸、书页、包装这类实物道具上的印刷字按"警告"记，不判失败：
         # 客户要的是"画面不许有字幕"，道具字属场景真实感，删干净反而假。
         if s.get("onscreen_text") is True:
             kind = str(s.get("text_kind") or "").strip().lower()
+            readable = s.get("text_readable")
             if kind in ("prop", "other", ""):
                 warns.append("镜%s 道具/其他印刷字（%s），非字幕水印，按警告记"
                              % (s.get("index"), kind or "未分类"))
+            elif kind == "ui" and readable is False:
+                # v2.2.1：屏内只有模糊刻度/短竖条、读不出字形，不构成"界面字字幕"，
+                # 按警告记（海外线要的是没有可读文字，不是把屏擦成白板）
+                warns.append("镜%s 仅屏内模糊刻度/竖条，读不出文字，按警告记" % s.get("index"))
             else:
-                bad.append("镜%s 画面内出现%s，海外线要求零字幕零水印"
+                extra = "（可读出内容）" if readable is True else ""
+                bad.append("镜%s 画面内出现%s%s，海外线要求零字幕零水印"
                            % (s.get("index"), {"subtitle": "字幕字", "mark": "水印/台标",
-                                               "ui": "屏幕界面字"}.get(kind, kind)))
+                                               "ui": "屏幕界面字"}.get(kind, kind), extra))
     if has_ref and data.get("wardrobe_match_ref") is False:
         bad.append("成片服装与参考图不一致")
     # problems 与剧本意图对齐：剧本明文写了的剧情元素（血迹、脏污、水渍等）不算缺陷
@@ -2053,18 +2165,21 @@ def cmd_sync(work, video=None, lang=None, fix=False, allow_vo=False, model=None)
         k = next((j for j, (a, b) in enumerate(segs) if a <= start < b), len(segs) - 1)
         a, b = segs[k]
 
+        # v2.2：抽帧必须落在「台词窗口」内，而不是整段画面的 30%/75%。
+        # 旧口径会抽到台词开口前 1 秒（嘴还闭着），把正常的原生发声误判成"没人说话"。
         frames = []
-        for n, frac in enumerate((0.3, 0.75)):
-            t = a + (b - a) * frac
+        for n, frac in enumerate((0.2, 0.5, 0.8)):
+            t = max(a + 0.04, min(b - 0.04, start + (end - start) * frac))
             fp = os.path.join(tmpdir, "line%02d_%d.jpg" % (i, n))
             sh(["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.3f" % t, "-i", video,
                 "-frames:v", "1", "-q:v", "3", fp])
             frames.append(("%.2fs" % t, fp))
-        ask = ("这两张是同一镜头的截图（时间点 %s、%s）。只输出 JSON，不要解释：\n"
+        ask = ("这三张是同一句台词播放期间的截图（时间点 %s、%s、%s），按顺序。只输出 JSON，不要解释：\n"
                '{"frames":[{"subject":"人物近景|人物中景|人物全景|无人|只有手/物",'
-               '"mouth":"张开说话|闭合|看不到嘴|没有脸","speaking":true/false}]}\n'
-               "speaking 只在「画面里有人且嘴明显张开/正在说话」时为 true。"
-               % (frames[0][0], frames[1][0]))
+               '"mouth":"张开说话|微张发音|闭合|看不到嘴|没有脸","speaking":true/false}]}\n'
+               "只要任意一帧里人物的嘴是张开的、或嘴唇明显在发音（含微张发音），该帧 speaking 就是 true；"
+               "三帧都闭合才整体算 false。"
+               % (frames[0][0], frames[1][0], frames[2][0]))
         speaking, subjects = False, []
         try:
             txt = vision_chat(work, frames, ask, model=model or "qwen4-max", max_tokens=500)
@@ -2119,24 +2234,205 @@ def cmd_sync(work, video=None, lang=None, fix=False, allow_vo=False, model=None)
     return rows
 
 
-def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=1.35,
-            voice=None, bed="duck"):
-    """英语口播：逐条 TTS → 按源片时间码贴回 → 原环境声压到 Ambient 作底噪。
-    音画基线不变（-c:v copy），只重做音轨。"""
-    import asyncio
+# ---------------------------------------------------------------- S10 原生台词抽检（v2.2）
+
+def _norm_words(s):
+    s = (s or "").lower().replace("’", "'").replace("‘", "'")
+    s = re.sub(r"[^a-z0-9' ]+", " ", s)
+    return [w for w in s.split() if w]
+
+
+_ASR_PY = r'''
+import sys, json
+from faster_whisper import WhisperModel
+video, lang, size = sys.argv[1], (sys.argv[2] or None), sys.argv[3]
+m = WhisperModel(size, device="cpu", compute_type="int8", local_files_only=True)
+segs, info = m.transcribe(video, language=lang, vad_filter=True, beam_size=5,
+                          condition_on_previous_text=False)
+out = [{"start": round(float(s.start), 3), "end": round(float(s.end), 3),
+        "text": (s.text or "").strip()} for s in segs if (s.text or "").strip()]
+print("@@JSON@@" + json.dumps({"segments": out,
+      "language": getattr(info, "language", None),
+      "probability": float(getattr(info, "language_probability", 0) or 0)}, ensure_ascii=False))
+'''
+
+
+def _asr_segments(video, lang=None, size=None):
+    """语音转写（可选闸门）。返回 (segments, info)；没有可用后端时返回 (None, {"error": ...})。
+    lang=None 让它自动判定语言，用来抓「模型说了中文」。
+    本机实测：faster-whisper 在 Python 3.13 下加载模型会段错误、torch 缺 DLL，
+    所以这里不 die——ASR 不可用只跳过抽检，`dub` 仍默认保留原生音轨。"""
+    size = size or os.environ.get("RC_ASR_MODEL") or "base"
     try:
-        import edge_tts
-    except Exception:
-        die("未安装 edge-tts（pip install edge-tts）")
+        from faster_whisper import WhisperModel
+    except Exception as e:
+        return None, {"error": "没有 faster-whisper 模块（%s）" % str(e)[:120]}
+    try:
+        m = WhisperModel(size, device="cpu", compute_type="int8", local_files_only=True)
+        segs, info = m.transcribe(video, language=lang, vad_filter=True,
+                                  beam_size=5, condition_on_previous_text=False)
+        out = [{"start": round(float(s.start), 3), "end": round(float(s.end), 3),
+                "text": (s.text or "").strip()}
+               for s in segs if (s.text or "").strip()]
+        return out, {"language": getattr(info, "language", None),
+                     "probability": round(float(getattr(info, "language_probability", 0) or 0), 3)}
+    except Exception as e:
+        return None, {"error": "%s: %s" % (type(e).__name__, str(e)[:180])}
+
+
+def _match_line(target, segs):
+    """在整片 ASR 段里滑窗找最像这句台词的一段（1-3 段合并）。
+    用 ratio 与词覆盖率取高者：模型念得含糊时 ratio 低，但关键词覆盖仍在。"""
+    tw = _norm_words(target)
+    if not tw or not segs:
+        return None
+    tgt = " ".join(tw)
+    best = None
+    for i in range(len(segs)):
+        for span in (1, 2, 3):
+            if i + span > len(segs):
+                break
+            win = segs[i:i + span]
+            heard = " ".join(s["text"] for s in win)
+            hw = _norm_words(heard)
+            if not hw:
+                continue
+            ratio = difflib.SequenceMatcher(None, tgt, " ".join(hw)).ratio()
+            cover = len(set(tw) & set(hw)) / float(len(set(tw)))
+            score = max(ratio, cover)
+            if best is None or score > best["score"]:
+                best = {"start": win[0]["start"], "end": win[-1]["end"],
+                        "heard": heard, "score": round(score, 3),
+                        "ratio": round(ratio, 3), "cover": round(cover, 3)}
+    return best
+
+
+def cmd_voice(work, video=None, lang=None, min_score=0.55, write=False, model=None):
+    """原生台词抽检（v2.2）：确认生成时模型真的按台词发声、说的是目标语言。
+    通过 → 原生音轨直通（口型与语音同源）；不通过 → 才回落到 TTS 配音。"""
+    ref = read_json(wpath(work, "ref.json"), {}) or {}
+    lang = lang or ref.get("lang") or LANG_DEFAULT
+    dlg = read_json(wpath(work, "dialogue.json"), [])
+    if not dlg:
+        die("缺少 dialogue.json")
+    video = video or wpath(work, "raw_concat.mp4")
+    if not os.path.exists(video):
+        die("找不到待检视频: %s" % video)
+
+    segs, info = _asr_segments(video, None, model)
+    if segs is None:
+        report = {"video": os.path.abspath(video), "mtime": os.path.getmtime(video),
+                  "lang": lang, "ok": None, "skipped": True,
+                  "reason": "本机没有可用 ASR：%s" % info.get("error")}
+        write_json(wpath(work, "voice.json"), report)
+        print("原生语音抽检跳过：本机没有可用 ASR 后端")
+        print("  原因：%s" % info.get("error"))
+        print("  处理：人工听一遍该镜音轨；`dub` 默认仍保留原生音轨，不会退回 TTS。")
+        return report
+    heard_lang = info.get("language")
+    joined = " ".join(s["text"] for s in segs)
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", joined))
+    latin = len(re.findall(r"[A-Za-z]", joined))
+
+    lines, bad, warns = [], [], []
+    for i, d in enumerate(dlg, 1):
+        target = (d.get(lang) or d.get("text") or "").strip()
+        if not target:
+            continue
+        hit = _match_line(target, segs)
+        row = {"index": i, "shot": d.get("shot"), "target": target,
+               "start": None, "end": None, "heard": "", "score": 0.0, "ok": False}
+        if hit:
+            row.update(hit)
+            row["ok"] = hit["score"] >= min_score
+        lines.append(row)
+        if not row["ok"]:
+            bad.append("第%d条「%s」——识别到「%s」（相似度 %.2f）"
+                       % (i, target[:44], (row.get("heard") or "无")[:44], row["score"]))
+
+    reason = None
+    if not segs:
+        reason = "音轨里没有识别到人声：模型没说话（台词没写进分镜，或该镜没让角色开口）"
+    elif lang == "en" and (heard_lang not in (None, "en") or cjk > latin * 0.2):
+        reason = "音轨语言不是英语（ASR 判定 %s；中文 %d 字 / 英文 %d 字母）" % (heard_lang, cjk, latin)
+    elif bad:
+        reason = "%d 条台词没说对" % len(bad)
+
+    ok = reason is None
+    report = {"video": os.path.abspath(video), "mtime": os.path.getmtime(video),
+              "lang": lang, "asr_lang": heard_lang, "asr_prob": info.get("probability"),
+              "model": model or os.environ.get("RC_ASR_MODEL") or "base",
+              "segments": segs, "lines": lines, "ok": ok, "reason": reason,
+              "min_score": min_score}
+    write_json(wpath(work, "voice.json"), report)
+
+    print("原生语音抽检：%s" % ("通过" if ok else "不通过"))
+    print("  ASR 语言=%s(%.2f) / 识别 %d 段 / 中文 %d 字、英文 %d 字母"
+          % (heard_lang, info.get("probability") or 0, len(segs), cjk, latin))
+    for r in lines:
+        print("  %s 第%d条 score=%.2f  %s  %s"
+              % ("✓" if r["ok"] else "✗", r["index"], r["score"],
+                 "%.2f-%.2f" % (r["start"], r["end"]) if r["start"] is not None else "--",
+                 (r["heard"] or "（无）")[:60]))
+    if not ok:
+        print("  原因：%s" % reason)
+        print("  处理：把台词原文写进该镜脚本（dialogue.json 补 shot 字段）重出该镜；"
+              "实在不行才用 `dub --mode tts` 后期配音，但口型对不上要接受。")
+
+    if write and ok:
+        for r in lines:
+            d = dlg[r["index"] - 1]
+            d["start"], d["end"] = r["start"], r["end"]
+            d["heard"] = r["heard"]
+        write_json(wpath(work, "dialogue.json"), dlg)
+        print("  已把实测发声时间写回 dialogue.json（字幕/对位按真实语音走）")
+    return report
+
+
+def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=1.35,
+            voice=None, bed="duck", mode="native"):
+    """英语口播。mode=native（默认）：直接用模型原生音轨——生成时已按台词发声，口型与语音同源；
+    mode=auto：voice 抽检判定没说对才回落 TTS；mode=tts：强制重配（口型会对不上，仅兜底）。
+    音画基线不变（-c:v copy），只重做音轨。"""
     ref = read_json(wpath(work, "ref.json"), {}) or {}
     lang = lang or ref.get("lang") or LANG_DEFAULT
     dlg = read_json(wpath(work, "dialogue.json"), [])
     if not dlg:
         die("缺少 dialogue.json（[{start,end,role,text}]）")
-    segs = read_json(wpath(work, "segments.json"), []) or []
     video = video or wpath(work, "dub_src.mp4")
     if not os.path.exists(video):
         die("找不到待配音的视频: %s" % video)
+    out = out or wpath(work, "dub_%s.mp4" % lang)
+
+    # v2.2：原生音画同出优先。模型生成时已按台词发声，后期再 TTS 只会错位。
+    if mode in ("auto", "native"):
+        v = read_json(wpath(work, "voice.json"), {}) or {}
+        same = (v.get("video")
+                and os.path.abspath(v["video"]) == os.path.abspath(video)
+                and abs(float(v.get("mtime") or 0) - os.path.getmtime(video)) < 1.0)
+        failed = bool(same and v.get("ok") is False)
+        if mode == "auto" and failed:
+            print("voice 判定台词没说对，回落 TTS：%s" % (v.get("reason") or "未通过"))
+        else:
+            if failed:
+                print("注意：voice 判定未通过（%s），按 --mode native 仍保留原生音轨"
+                      % (v.get("reason") or "未通过"))
+            elif not same:
+                print("没有这条视频的 voice 结论，按原生音轨直通（口型与语音同源）")
+            tmp = out + ".tmp.mp4"
+            sh(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp])
+            os.replace(tmp, out)
+            print("原生音轨直通：%s" % os.path.abspath(out))
+            normalize_lufs(out, target=-14.0)
+            return out
+
+    import asyncio
+    try:
+        import edge_tts
+    except Exception:
+        die("未安装 edge-tts（pip install edge-tts）")
+    segs = read_json(wpath(work, "segments.json"), []) or []
     tmp = wpath(work, "_diag", "tts")
     os.makedirs(tmp, exist_ok=True)
 
@@ -2203,7 +2499,6 @@ def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=
     # apad + -shortest：混音链会比视频短几十毫秒，用静音补齐尾部，保证音画同长
     mix += (";[mix0]volume=16dB,alimiter=level=disabled:limit=0.7:attack=3:release=80,"
             "apad[mix]")
-    out = out or wpath(work, "dub_%s.mp4" % lang)
     cmd += ["-filter_complex", mix, "-map", "0:v", "-map", "[mix]",
             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", "-shortest", out]
@@ -2334,6 +2629,33 @@ def cmd_check(work):
         if badl:
             problems.append("音画对位未过（sync）: %s — 台词要挪进有人说话的画面"
                             % ",".join("第%d条" % l["index"] for l in badl))
+    # v2.2：台词必须落在具体镜头的定稿脚本里，模型才会原生按台词发声
+    dlg = read_json(wpath(work, "dialogue.json"), []) or []
+    shotmap = {int(r["index"]): r for r in rows}
+    for i, d in enumerate(dlg, 1):
+        line = (d.get("text") or "").strip()
+        if not line:
+            continue
+        si = d.get("shot")
+        if not si:
+            problems.append("第%d条台词没有 shot 字段（不知道写进哪一镜，模型会自己编对白）" % i)
+            continue
+        try:
+            si = int(si)
+        except Exception:
+            problems.append("第%d条台词 shot=%r 不是数字" % (i, d.get("shot")))
+            continue
+        if si not in shotmap:
+            problems.append("第%d条台词 shot=%d 不存在" % (i, si))
+            continue
+        body = read_text(wpath(work, "judge", "shot%d" % si, "final_script.txt"))
+        if line not in body:
+            problems.append("镜%d 定稿脚本里没有第%d条台词原文「%s」——模型会自造对白（实测出过中文）"
+                            % (si, i, line[:40]))
+        words = len(re.findall(r"[A-Za-z']+", line))
+        dur = int(shotmap[si].get("dur") or 4)
+        if words > dur * 2.8:
+            problems.append("镜%d 台词 %d 词，超过 %d 秒可容纳量" % (si, words, dur))
     refcfg = read_json(wpath(work, "ref.json"), {}) or {}
     if refcfg.get("referenceImageId"):
         sb = read_text(wpath(work, "storyboard_final.txt"))
@@ -2356,7 +2678,7 @@ def cmd_check(work):
 # ---------------------------------------------------------------- 入口
 
 def main():
-    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v2.1 流水线（S0-S10：含 sync 对位闸门）")
+    ap = argparse.ArgumentParser(prog="rc.py", description="小剧场复刻 v2.2 流水线（S0-S10：原生音画同出 + sync 对位闸门）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, **kw):
@@ -2439,6 +2761,15 @@ def main():
     p.add_argument("--ambient-db", type=float, default=-11.0, help="原环境声压低多少 dB")
     p.add_argument("--bed", default="duck", choices=["duck", "none", "ambient"],
                    help="原声处理：duck=口播窗口内静音原声（默认）；none=丢弃原声；ambient=原样压低")
+    p.add_argument("--mode", default="native", choices=["native", "auto", "tts"],
+                   help="native=原生音轨直通（默认，口型同步）；auto=voice 判定失败才 TTS；tts=强制重配")
+    p = sub.add_parser("voice"); p.add_argument("work")
+    p.add_argument("--video", help="待检视频，默认 <work>/raw_concat.mp4")
+    p.add_argument("--lang", default=None, help="目标语言，默认取 ref.json.lang（en）")
+    p.add_argument("--min", type=float, default=0.55, dest="min_score",
+                   help="台词相似度阈值，默认 0.55")
+    p.add_argument("--write", action="store_true", help="把实测发声时间写回 dialogue.json")
+    p.add_argument("--model", help="faster-whisper 模型，默认 base（可用 RC_ASR_MODEL 覆盖）")
     p = sub.add_parser("level"); p.add_argument("work"); p.add_argument("--video", required=True)
     p.add_argument("--out", help="默认原地覆盖")
     p.add_argument("--target", type=float, default=-14.0, help="目标整片响度 LUFS，默认 -14")
@@ -2487,7 +2818,8 @@ def main():
     elif c == "subs": cmd_subs(a.work, a.out, a.lang)
     elif c == "sync": cmd_sync(a.work, a.video, a.lang, a.fix, a.allow_vo, a.model)
     elif c == "dub": cmd_dub(a.work, a.video, a.out, a.lang, a.ambient_db, voice=a.voice,
-                             bed=a.bed)
+                             bed=a.bed, mode=a.mode)
+    elif c == "voice": cmd_voice(a.work, a.video, a.lang, a.min_score, a.write, a.model)
     elif c == "level": cmd_level(a.work, a.video, a.out, a.target)
     elif c == "audit": cmd_audit(a.work, a.video, a.ref_image, a.model)
     elif c == "cost": cmd_cost(a.work, a.model, a.compare, a.runs, a.in_sec,
