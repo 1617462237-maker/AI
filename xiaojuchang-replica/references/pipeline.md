@@ -53,6 +53,7 @@ python scripts/rc.py ref    <work> --image "<ref>" --replace "<口语角色名>"
 
 - `look=ref`（默认）：连服装鞋袜一起按参考图；`--look src` 是旧的"只换脸、服装沿用原片"。
 - `refPath` 必须是用户原始图；`ref` 会拒绝 `_diag/ frames/ segments/ _audit/` 下的路径。
+- **参考图长宽比必须 ≤1:3（v2.0.1 硬约束）**：`430×1600`（1:3.72）会被模型服务直接拒单，症状是"只有带 `@图片N` 的镜失败、报模型服务不接受本次请求"，换 2.5 也一样。从多格拼版里裁人物时**按整格裁**（同片实测整格 `712×1600`＝1:2.25 即正常出片），别贴人像紧裁。上传前先 `ffprobe -show_entries stream=width,height` 量一眼。
 - 多角色按 `--replace A,B` 的上传顺序对应 `@图片1`、`@图片2`，顺序错会串脸。
 - `--model` 写进 `ref.json.genModel`，`submit` 会沿用它。先用 mini，闸门不过的镜再换 2.5。
 
@@ -198,6 +199,8 @@ python scripts/rc.py stable   <work> --out "<work>/cut.mp4"
 - **削静止帧**：默认每段首尾最多 0.40 秒（阈值 0.010）；`--max-trim 0.12` 轻削保节奏；`--no-trim` 关闭。
 - `verify --speed`：把提速版折算回原速再比时长，否则 1.20x 必然报超出 0.5 秒。
 - **`audit`**：逐镜 mid 帧判定 ①同一角色 ②同一地点 ③服装是参考图那套。`shots.json` 里 `space` 不同的相邻镜视为计划内换景，不计失败。
+  - v2.0.1 三条免误判：无人物镜（`plan.role=false` 或服装描述含"无人物/手部/无服装"）不判人物一致性；剧本明写的血迹/污渍类元素与 `final_script.txt` 做意图对齐，命中降为警告；文字按 `text_kind` 分档——`subtitle/mark/ui` 失败，`prop`（报纸书页包装）只警告。
+  - 模型返回的 JSON 常带裸引号/尾逗号，`_loads_loose` 逐级修复，修不好会收紧提示重问一次。
 - **`stable`** 六项：整数帧率 / 无 ≥0.4 秒冻帧 / 音画差 ≤1 帧 / 切点突变 ≤1 次 / -14 LUFS±1 且真峰 ≤-1.0 / 时长差 ≤0.5 秒。
 - **电平**：生成片环境声常只有 -26 LUFS，源片约 -12。`level` 统一拉到 -14 LUFS；别用 `loudnorm` 单遍。
 

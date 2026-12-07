@@ -103,7 +103,14 @@ def assert_user_ref(path):
 # 造型短语：只改「主体 + 穿/身着 + 衣物串」这一种结构，不动背景人群的服装描写
 CLOTH_RX = re.compile(
     r"上衣|衬衫|T恤|卫衣|毛衣|开衫|外套|西装|背带裙|连衣裙|半身裙|短裙|长裤|短裤|裤子|"
-    r"短袜|袜子|皮鞋|短靴|靴子|球鞋|运动鞋|布鞋|围巾|鸭舌帽|帽子|裙|鞋|靴|袜|裤"
+    r"短袜|袜子|皮鞋|短靴|靴子|球鞋|运动鞋|布鞋|围巾|鸭舌帽|帽子|裙|鞋|靴|袜|裤|"
+    # v2.0 补：浴巾/泳装/礼服这类非"衣裤"造型，漏了会把浴巾镜头原样留住
+    r"浴巾|毛巾|浴袍|睡衣|内衣|泳装|泳衣|比基尼|礼服|旗袍|风衣|大衣|夹克|马甲|背心|"
+    r"短袖|长袖|领带|腰带|手套|披肩|斗篷"
+)
+HAIR_RX = re.compile(
+    r"金发|银发|黑发|红发|棕发|白发|灰发|长发|短发|卷发|直发|马尾|刘海|发色|挑染|发梢|盘发|辫子|"
+    r"金色长|棕色长|深棕|浅棕|亚麻色"
 )
 WEAR_RX = re.compile(r"穿|身着|身穿|套着|服装|造型|搭配")
 CLAUSE_SPLIT = re.compile(r"([，,；;。])")
@@ -146,16 +153,20 @@ def strip_wardrobe(text, token="@图片1"):
         clause = parts[i]
         if not clause.strip():
             continue
-        # 背景人群、被绑女子、路人：一律不动
-        if re.search(r"女子|哀悼者|男性|女性|人群|众人|路人|保镖|司机|店员", clause):
+        # 背景人群、被绑女子、路人：一律不动。
+        # v2.0：不能只凭"女子"就跳过——主角常被写成"女子"，一刀切会让浴巾/服装描写全部漏网。
+        if re.search(r"哀悼者|人群|众人|路人|保镖|司机|店员|宾客|围观|乘客|船员", clause):
+            continue
+        if re.search(r"女子|女性|男性|女人|男子", clause) and \
+           re.search(r"被绑|背景|远处|身旁|旁边|周围|其他|另一|群|众|路人|对面|地上|角落|身后|两侧", clause):
             continue
         has_cloth = bool(CLOTH_RX.search(clause))
         multi_cloth = len(CLOTH_RX.findall(clause)) >= 2
-        wear_verb = bool(re.search(r"穿|身着|可见|露出|搭配|裙摆|衣摆|袖口|裙身", clause))
+        wear_verb = bool(re.search(r"穿|身着|身穿|套着|裹|披|围|系|戴|搭配|裙摆|衣摆|袖口|裙身|露出", clause))
         color_wear = bool(re.search(r"穿[^，。；]{0,12}色", clause))
         pronoun = bool(re.search(r"她|他|小女孩|孩子|幼儿|@图片1", clause))
         negated = bool(re.match(r"^\s*(不穿|不系|没有穿|未穿|从不穿)", clause))
-        if negated or multi_cloth or ((has_cloth or color_wear) and (wear_verb or pronoun and color_wear)):
+        if negated or multi_cloth or (has_cloth and (wear_verb or pronoun)) or (color_wear and (wear_verb or pronoun)):
             parts[i] = ""
             hit += 1
     text = "".join(parts)
@@ -255,6 +266,11 @@ def cmd_init(work):
 
 def cmd_probe(work, video, fps=5):
     meta = probe_media(video)
+    # v2.0 修复：probe 不能整份覆盖 source_meta.json——upload 写进去的 videoId
+    # 会被冲掉，create 时又报"缺少源片素材 id"。
+    old = read_json(wpath(work, "source_meta.json"), {}) or {}
+    old.update(meta)
+    meta = old
     meta["sample_fps"] = fps
     meta["total_frames"] = int(round(meta["duration"] * fps))
     write_json(wpath(work, "source_meta.json"), meta)
@@ -321,6 +337,59 @@ def model_chat(mid, content, max_tokens=1500, timeout=240):
                  "Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _escape_inner_quotes(s):
+    """把字符串值里裸奔的英文双引号转义：靠"后一个非空字符是否为 , } ] :"判断这是
+    真闭引号还是正文里的引号（模型写中文时常常不转义）。"""
+    out, i, in_str, n = [], 0, False, len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and in_str and i + 1 < n:
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if ch == '"':
+            if not in_str:
+                in_str = True
+                out.append(ch)
+            else:
+                j = i + 1
+                while j < n and s[j] in " \t\r\n":
+                    j += 1
+                nxt = s[j] if j < n else ""
+                if nxt in (",", "}", "]", ":"):
+                    in_str = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _loads_loose(txt):
+    """模型偶尔会在 JSON 字符串里塞未转义的英文双引号或尾逗号，逐级修复后再解析。
+    返回 dict；修不好返回 None，由调用方决定是否重问。"""
+    if not txt:
+        return None
+    cands = [txt]
+    fixed = re.sub(r",\s*([}\]])", r"\1", txt)                 # 尾逗号
+    cands.append(fixed)
+    cands.append(fixed.replace("“", "「").replace("”", "」"))   # 中文引号误用
+    cands.append(_escape_inner_quotes(fixed))                  # 值里裸奔的英文双引号
+    cands.append(_escape_inner_quotes(
+        fixed.replace("“", "「").replace("”", "」")))
+    for c in cands:
+        try:
+            v = json.loads(c)
+            if isinstance(v, dict):
+                return v
+        except Exception:
+            continue
+    return None
 
 
 def vision_chat(work, images, prompt, model=None, max_tokens=1500, retries=2):
@@ -472,12 +541,20 @@ def cmd_split(work, total=None, shots=None, plan=None, fps=5):
         print("镜%d %5.1f-%5.1fs 目标%2ds 帧%s %s%s"
               % (r["index"], r["t_start"], r["t_end"], r["dur"], r["frames"],
                  r["title"], "" if r.get("role", True) else "（无替换角色）"))
-    print("\n总时长校验: %d 秒  vs 源片 %.3f 秒  %s"
-          % (s, src_dur, "OK" if abs(s - src_dur) <= 0.5 else "★不一致，必须调整"))
+    # v2.0：生成总时长可以比源片长，只要提速倍率不超过上限即可压回。
+    # 短源片（如 25 秒）按平台 4 秒下限切镜，必然超长，不能再判失败。
+    ratio = (s / src_dur) if src_dur else 0.0
+    if abs(s - src_dur) <= 0.5:
+        verdict = "OK"
+    elif s > src_dur and ratio <= MAX_SPEED + 1e-9:
+        verdict = "OK（成片需提速 %.2fx 压回源片）" % ratio
+    else:
+        verdict = "★不一致，必须调整"
+    print("\n总时长校验: %d 秒  vs 源片 %.3f 秒  %s" % (s, src_dur, verdict))
     bad = [r["index"] for r in rows if not (MIN_SHOT_DUR <= int(r["dur"]) <= MAX_SHOT_DUR)]
     if bad:
         print("★ 超出 4-15 秒硬限制的镜头: %s（不会落库）" % bad)
-    if abs(s - src_dur) > 0.5:
+    if bad or (abs(s - src_dur) > 0.5 and not (s > src_dur and ratio <= MAX_SPEED + 1e-9)):
         sys.exit(2)
 
 
@@ -1380,17 +1457,28 @@ def cmd_material(work, out_dir="segments"):
         got.append({"index": si, "materialId": mid, "file": fp,
                     "duration": m["duration"], "size": os.path.getsize(fp)})
         print("  → %s  %.2f 秒  %.1fMB" % (fp, m["duration"], os.path.getsize(fp) / 1048576))
-    write_json(wpath(work, "segments.json"), got)
+    # 增量下载时按分镜下标合并（重出单镜只下载 1 段，不能把整张表覆盖成 1 段）
+    seg_path = wpath(work, "segments.json")
+    merged = {int(s.get("index") or 0): s
+              for s in (read_json(seg_path, []) or []) if isinstance(s, dict)}
+    for g in got:
+        merged[int(g["index"])] = g
+    segs_out = [merged[k] for k in sorted(merged)]
+    write_json(seg_path, segs_out)
     total = sum(g["duration"] for g in got)
-    print("\n共下载 %d 段，合计 %.3f 秒" % (len(got), total))
+    print("\n共下载 %d 段，合计 %.3f 秒（表内 %d 段 / %.3f 秒）"
+          % (len(got), total, len(segs_out), sum(s["duration"] for s in segs_out)))
     return got
 
 
 def _snap_speed(speed):
-    """把任意倍率吸附到 SPEED_STEPS 上（向下取，保证不会比用户要的更快）"""
+    """把任意倍率吸附到 SPEED_STEPS 上：落在某档 ±0.01 内直接归该档（吃掉
+    "27.61/25.101=1.0999996" 这类浮点误差），其余向下取，保证不比所需更快。"""
     speed = float(speed)
-    ok = [s for s in SPEED_STEPS if s <= speed + 1e-9]
-    return max(ok) if ok else SPEED_STEPS[0]
+    for s in reversed(SPEED_STEPS):
+        if speed >= s - 0.01:
+            return s
+    return SPEED_STEPS[0]
 
 
 def cmd_concat(work, out, segments=None, speed=1.0, trim_static=True,
@@ -1428,9 +1516,11 @@ def cmd_concat(work, out, segments=None, speed=1.0, trim_static=True,
     base = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst]
     if abs(speed - 1.0) > 1e-6:
         if has_a:
-            fc = ("[0:v]setpts=PTS/%.6f,fps=%d[v];[0:a]atempo=%.6f[a]"
+            # apad + -shortest：CFR 取整会让视频比音频长几十毫秒，用静音补齐尾部，
+            # 避免音画时长差超过 1 帧（stable 闸门③）
+            fc = ("[0:v]setpts=PTS/%.6f,fps=%d[v];[0:a]atempo=%.6f,apad[a]"
                   % (speed, fps_out, speed))
-            base += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]"]
+            base += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-shortest"]
         else:
             base += ["-vf", "setpts=PTS/%.6f,fps=%d" % (speed, fps_out)]
         base += ["-r", str(fps_out), "-fps_mode", "cfr"]
@@ -1517,31 +1607,42 @@ def cmd_audit(work, video=None, ref_image=None, model=None):
 
     ask = """这是同一条竖屏短剧按时间顺序的 %d 个镜头截图%s。只描述你看到的画面，不推测。
 请严格输出一个 JSON，不要任何解释文字，格式：
-{"shots":[{"index":1,"scene":"一句话写清空间：室内/室外、地面材质、背后有什么","wardrobe":"上衣/下装/鞋袜的颜色款式","char_same":true,"onscreen_text":false}],
+{"shots":[{"index":1,"scene":"一句话写清空间：室内/室外、地面材质、背后有什么","wardrobe":"上衣/下装/鞋袜的颜色款式","char_same":true,"onscreen_text":false,"text_kind":"none"}],
  "scene_chain":[{"from":1,"to":2,"same_place":true,"why":"依据什么判断"}],
  "wardrobe_match_ref":true,
  "problems":["只用一句话写最严重的问题"]}
 规则：char_same = 这一镜的人与上一镜是否同一个角色（长相）；same_place = 相邻两镜是否同一地点；
 wardrobe_match_ref 只在给了参考图时判断（成片里的人穿的是否就是参考图里那套），没给就写 null。
-onscreen_text = 画面里是否有任何可读文字（字幕、招牌、标签、水印、界面字），有就 true。
+onscreen_text = 画面里是否有任何可读文字（字幕、招牌、标签、水印、界面字、报纸/书页印刷字），有就 true。
+text_kind 只在 onscreen_text=true 时填，取其一：subtitle（字幕/台词字）| mark（水印台标logo）| ui（屏幕界面字）| prop（报纸、书页、包装等实物道具上的印刷字）| other。
 场景一旦从室外变成室内、或从草地变成走廊/河边/办公室，same_place 必须为 false。""" % (len(pairs), "（第 1 张是参考图）" if has_ref else "")
 
     txt = vision_chat(work, imgs, ask, model=model or "qwen4-max", max_tokens=2000)
-    m = re.search(r"\{[\s\S]*\}", txt)
-    if not m:
-        print("★ 验收模型没有返回 JSON，原文：\n%s" % txt[:800])
-        sys.exit(2)
-    data = json.loads(m.group(0))
+    data = None
+    for attempt in (1, 2):
+        m = re.search(r"\{[\s\S]*\}", txt or "")
+        if m:
+            data = _loads_loose(m.group(0))
+            if isinstance(data, dict):
+                break
+        if attempt == 2:
+            print("★ 验收模型没有返回可解析的 JSON，原文：\n%s" % (txt or "")[:800])
+            sys.exit(2)
+        # 第二次收紧输出要求：字符串内不许用英文双引号、不许尾逗号
+        txt = vision_chat(work, imgs, ask + "\n\n再次强调：只输出一个 JSON 对象，"
+                          "字符串内不要出现英文双引号（要引用就用「」），不要尾逗号，"
+                          "不要解释文字。", model=model or "qwen4-max", max_tokens=2000)
     write_json(wpath(work, "audit.json"), data)
 
     print("\n镜 | 场景 | 服装 | 同一角色")
     for s in data.get("shots", []):
         print("%2s | %s | %s | %s" % (s.get("index"), s.get("scene", "")[:26],
                                       s.get("wardrobe", "")[:20], s.get("char_same")))
-    bad = []
+    bad, warns = [], []
     # v1.4.1：shots.json 里声明了 space 时，换景是剧本设计（如 墓地→铁门→楼梯→走廊），
     # 只为「声明同一空间却被拍成两个地方」判失败；没声明就维持原来的严格判定。
     space = {int(r.get("index") or 0): (r.get("space") or "").strip() for r in rows}
+    by_idx = {int(r.get("index") or 0): r for r in rows}
     for c in data.get("scene_chain", []):
         if c.get("same_place") is False:
             a, b = int(c.get("from") or 0), int(c.get("to") or 0)
@@ -1551,18 +1652,45 @@ onscreen_text = 画面里是否有任何可读文字（字幕、招牌、标签�
                 continue
             bad.append("镜%s→镜%s 场景不连贯：%s" % (a, b, c.get("why", "")))
     for s in data.get("shots", []):
-        if s.get("char_same") is False:
+        # 无人物镜头（剧本 role=false 或自分镜描述即"无人物/仅手部"）不判人物一致性
+        idx = int(s.get("index") or 0)
+        has_role = bool((by_idx.get(idx) or {}).get("role", True))
+        wd = str(s.get("wardrobe") or "")
+        no_person = (not has_role) or any(
+            k in wd for k in ("无人物", "无人", "手部", "无服装", "无正脸", "看不清"))
+        if s.get("char_same") is False and not no_person:
             bad.append("镜%s 人物不一致" % s.get("index"))
-        # v1.5 海外线：画面里不许出现任何文字（字幕会另出 SRT，平台也不吃烧字画面）
+        # v1.5 海外线：画面里不许出现字幕/水印/界面字（字幕另出 SRT，平台也不吃烧字画面）
+        # 报纸、书页、包装这类实物道具上的印刷字按"警告"记，不判失败：
+        # 客户要的是"画面不许有字幕"，道具字属场景真实感，删干净反而假。
         if s.get("onscreen_text") is True:
-            bad.append("镜%s 画面内出现文字，海外线要求零文字" % s.get("index"))
+            kind = str(s.get("text_kind") or "").strip().lower()
+            if kind in ("prop", "other", ""):
+                warns.append("镜%s 道具/其他印刷字（%s），非字幕水印，按警告记"
+                             % (s.get("index"), kind or "未分类"))
+            else:
+                bad.append("镜%s 画面内出现%s，海外线要求零字幕零水印"
+                           % (s.get("index"), {"subtitle": "字幕字", "mark": "水印/台标",
+                                               "ui": "屏幕界面字"}.get(kind, kind)))
     if has_ref and data.get("wardrobe_match_ref") is False:
         bad.append("成片服装与参考图不一致")
+    # problems 与剧本意图对齐：剧本明文写了的剧情元素（血迹、脏污、水渍等）不算缺陷
+    script_all = ""
+    for r in rows:
+        sp = wpath(work, "judge", "shot%d" % int(r.get("index") or 0), "final_script.txt")
+        if os.path.exists(sp):
+            script_all += read_text(sp)
+    INTENT_RX = ("血", "血点", "血痕", "血迹", "伤口", "污渍", "脏污", "泥", "汗", "水渍")
     for p in data.get("problems", []):
-        bad.append("模型提示：%s" % p)
+        if any(k in p for k in INTENT_RX) and any(k in script_all for k in INTENT_RX):
+            warns.append("模型提示（剧本已声明，按警告记）：%s" % p)
+        else:
+            bad.append("模型提示：%s" % p)
     print("\n验收：%s" % ("通过" if not bad else "★ 不通过 %d 条" % len(bad)))
     for b in bad:
         print("  ✗ " + b)
+    for w in warns:
+        print("  ! " + w)
     print("明细已写入 audit.json")
     if bad:
         sys.exit(2)
@@ -1903,11 +2031,13 @@ def cmd_dub(work, video=None, out=None, lang=None, ambient_db=-11.0, max_atempo=
     mix += ";%s[amb]amix=inputs=%d:duration=first:dropout_transition=0:normalize=0[mix0]"
     mix = mix % ("".join(labels), len(labels) + 1)
     # 压混后再统一提电平到 -14 LUFS 量级（与 S9 同一套参数，避免两条链路响度不一致）
-    mix += ";[mix0]volume=16dB,alimiter=level=disabled:limit=0.7:attack=3:release=80[mix]"
+    # apad + -shortest：混音链会比视频短几十毫秒，用静音补齐尾部，保证音画同长
+    mix += (";[mix0]volume=16dB,alimiter=level=disabled:limit=0.7:attack=3:release=80,"
+            "apad[mix]")
     out = out or wpath(work, "dub_%s.mp4" % lang)
     cmd += ["-filter_complex", mix, "-map", "0:v", "-map", "[mix]",
             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart", out]
+            "-movflags", "+faststart", "-shortest", out]
     sh(cmd)
     m = probe_media(out)
     print("配音成片: %s（%.3f 秒 / %d 条%s口播）"
