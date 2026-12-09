@@ -49,6 +49,21 @@ python <skill目录>/scripts/video_fission.py <源视频或目录> -o <输出目
 - `--jobs N`：并行处理的源视频数（默认 2）
 - `--crf N`：画质，越小越清晰（默认 23）
 - `--dry-run`：只打印 ffmpeg 命令不执行，用于先给用户预览
+- `--name-mode drama`：按每条素材自身剧名命名（推荐用于多剧混合目录）
+  - `--date-tag 261209`：命名中的日期段
+  - `--variant-tag "视频裂变衍生-SYY"`：命名中的衍生标识段
+  - 输出格式：`{剧名}-{日期}-{标识}-{两位序号}.mp4`
+  - 剧名从文件名第 3 段提取（上传人-语种-剧名-国外-...）；同一剧名下多条素材编号连续累加，不重名
+- `--name-mode custom --drama-name X`：所有素材统一用剧名 X
+- 默认 `--name-mode stem`：用源文件名做基名，各自从 -01 开始
+
+多剧混合目录的命名实例：
+```bash
+python video_fission.py <素材目录> -o <导出目录> -n 5 \
+  --name-mode drama --date-tag 261209 --variant-tag "视频裂变衍生-SYY" --jobs 4
+```
+生成如 `Gorda_y_Traicionada_Volvi_a_Ganar-261209-视频裂变衍生-SYY-01.mp4`；
+同剧第二条素材自动接 -06..-10。
 
 建议流程：先用 `--dry-run` 展示将生成的命令让用户确认，再正式执行。
 用户已明确要直接出片时可直接执行，不必预览。

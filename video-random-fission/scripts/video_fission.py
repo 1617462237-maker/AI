@@ -11,6 +11,11 @@ video_fission.py -- 视频随机裂变引擎
   python video_fission.py in.mp4 -o out/ -n 5
   python video_fission.py ./clips -o out/ -n 3 --seed 42 --recursive
   python video_fission.py in.mp4 -o out/ -n 2 --effects color,zoom,speed --dry-run
+  python video_fission.py ./clips -o out/ -n 5 --drama-name "Gorda_y_Traicionada" --date-tag 261209 --variant-tag "视频裂变-SYY"
+
+命名模板:
+  默认 {stem}_fission_{i:02d}{ext}
+  提供 --drama-name 时改用 {drama}[(n)]-{date}-{tag}-{i}{ext}，n 为同剧名下素材序号(仅重名时出现)
 """
 
 from __future__ import annotations
@@ -225,13 +230,14 @@ def collect_inputs(raw: list[str], recursive: bool) -> list[Path]:
 
 def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 effects: list[str], max_effects: int, strength: str,
-                crf: int, preset: str, dry_run: bool) -> list[dict[str, Any]]:
+                crf: int, preset: str, dry_run: bool, name: str,
+                offset: int = 0) -> list[dict[str, Any]]:
     info = probe(src)
     records: list[dict[str, Any]] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
     for i in range(1, count + 1):
         plan = make_plan(rng, effects, max_effects, strength, info)
-        dst = dst_dir / f"{src.stem}_fission_{i:02d}{src.suffix.lower()}"
+        dst = dst_dir / f"{name}-{offset + i:02d}{src.suffix.lower()}"
         cmd = build_command(src, dst, plan, info, crf, preset)
         if dry_run:
             print(" ".join(cmd))
@@ -247,6 +253,62 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
         })
         print(f"[OK] {dst.name}  <-  {', '.join(EFFECT_CN[e] for e in plan['effects'])}")
     return records
+
+
+def extract_drama(filename: str) -> str:
+    """从素材文件名提取剧名。
+
+    命名习惯: 上传人-语种-剧名-国外-... 或 上传人-英语-剧名-...  (取第 3 段)
+    个别带日期: 上传人-US-剧名-261127-...                (仍取第 3 段)
+    文件名含剧名本身带的连字符(如 On My Divorce Night, the Mafia Don
+    Recognized Me 无连字符)时可正确处理; 若第 3 段是语种Repeat则回退。
+    小剧场 (1).mp4 这类无分段名返回 '小剧场'。
+    """
+    stem = Path(filename).stem
+    parts = [p.strip() for p in stem.split("-") if p.strip()]
+    if len(parts) >= 3:
+        drama = parts[2]
+        # 第 3 段若是日期/语种等元数据, 继续往后找第一个像剧名的段
+        if drama.isdigit() or drama in {"US", "英语", "国外", "国内"}:
+            for p in parts[3:]:
+                if not p.isdigit() and p not in {"US", "英语", "国外", "国内"}:
+                    drama = p
+                    break
+        return drama
+    if stem.lower().startswith("小剧场"):
+        return "小剧场"
+    return stem
+
+
+def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
+                 date_tag: str, variant_tag: str, count: int) -> dict[str, tuple[str, int]]:
+    """为每个源文件生成 (输出基名, 起始编号偏移)。
+
+    返回 {源文件绝对路径: (基名, offset)}。offset 让同一剧名的多条素材
+    裂变编号连续累加: 第 1 条素材 -01..-05, 第 2 条 -06..-10, 依此类推。
+    """
+    names: dict[str, tuple[str, int]] = {}
+    drama_offsets: dict[str, int] = {}
+
+    if name_mode == "drama":
+        for src in inputs:
+            drama = drama_name if drama_name is not None else extract_drama(src.name)
+            base = f"{drama}-{date_tag}-{variant_tag}"
+            offset = drama_offsets.get(drama, 0)
+            names[str(src)] = (base, offset)
+            drama_offsets[drama] = offset + count
+        return names
+
+    if name_mode == "custom":
+        # 单一剧名给所有素材(用户显式指定 --drama-name 且未用 per-file)
+        for i, src in enumerate(inputs):
+            names[str(src)] = (f"{drama_name}-{date_tag}-{variant_tag}", i * count)
+        return names
+
+    # 默认模式: 用源文件名做基名, 各自从 1 开始
+    for src in inputs:
+        names[str(src)] = (src.stem, 0)
+    return names
 
 
 def main() -> int:
@@ -265,6 +327,11 @@ def main() -> int:
     ap.add_argument("--recursive", action="store_true", help="递归扫描输入目录")
     ap.add_argument("--jobs", type=int, default=2, help="并行源视频数 (默认 2)")
     ap.add_argument("--dry-run", action="store_true", help="只打印命令, 不执行")
+    ap.add_argument("--name-mode", choices=["stem", "drama", "custom"], default="stem",
+                    help="命名模式: stem=源文件名(默认) / drama=每条素材按自身剧名 / custom=统一用 --drama-name")
+    ap.add_argument("--drama-name", default=None, help="自定义剧名(用于 custom, 或覆盖 drama 模式的提取结果)")
+    ap.add_argument("--date-tag", default="", help="命名中的日期段, 如 261209")
+    ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
     args = ap.parse_args()
 
     for exe in ("ffmpeg", "ffprobe"):
@@ -289,20 +356,27 @@ def main() -> int:
     rng = random.Random(args.seed)
     out_dir = Path(args.output_dir)
     all_records: dict[str, list[dict[str, Any]]] = {}
+    # 命名按顺序预先分配, 保证同剧名素材编号连续且不重复(与并行无关)
+    name_map = assign_names(inputs, args.name_mode, args.drama_name,
+                            args.date_tag, args.variant_tag, args.count)
+    if args.name_mode != "stem":
+        for src in inputs:
+            base, offset = name_map[str(src)]
+            print(f"[命名] {src.name} -> {base}-{offset + 1:02d}..{offset + args.count:02d}")
+
+    def task(src: Path, r: random.Random) -> list[dict[str, Any]]:
+        base, offset = name_map[str(src)]
+        return fission_one(src, out_dir, args.count, r, effects, args.max_effects,
+                           args.strength, args.crf, args.preset, args.dry_run, base, offset)
 
     if args.jobs <= 1 or len(inputs) == 1:
         for src in inputs:
-            all_records[str(src)] = fission_one(
-                src, out_dir, args.count, rng, effects, args.max_effects,
-                args.strength, args.crf, args.preset, args.dry_run,
-            )
+            all_records[str(src)] = task(src, rng)
     else:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {
-                pool.submit(fission_one, src, out_dir, args.count, random.Random(args.seed),
-                            effects, args.max_effects, args.strength, args.crf, args.preset,
-                            args.dry_run): src
-                for src in inputs
+                pool.submit(task, src, random.Random(args.seed if args.seed is not None else i)): src
+                for i, src in enumerate(inputs)
             }
             for fut in as_completed(futures):
                 src = futures[fut]
