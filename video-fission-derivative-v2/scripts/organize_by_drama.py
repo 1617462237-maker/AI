@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""
+organize_by_drama.py -- 按剧名把裂变成品整理进子文件夹
+
+从文件名提取剧名（格式: 剧名-<6位日期>-<标识>-<序号>.mp4），
+在根目录建同名子文件夹，分批移动并逐批核验。
+不备份（按用户要求）：源文件直接移动，移动后立即核验目标存在且大小一致。
+
+用法:
+  python organize_by_drama.py <目录> [--dry-run] [--batch-size 10]
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+# 剧名-<6位日期>-<标识>-<序号>.mp4  例: Gorda_y_Traicionada-261209-视频裂变衍生-SYY-01.mp4
+DEFAULT_PATTERN = r"^(.+?)-\d{6}-.+-(\d+)\.mp4$"
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
+
+
+def parse_drama(name: str, pattern: str) -> str | None:
+    m = re.match(pattern, name, re.IGNORECASE)
+    return m.group(1).strip() if m else None
+
+
+def organize(root: Path, pattern: str, batch_size: int, dry_run: bool) -> int:
+    files = sorted(f for f in os.listdir(root)
+                   if (root / f).is_file() and Path(f).suffix.lower() in VIDEO_EXTS)
+    groups: dict[str, list[str]] = {}
+    skipped: list[str] = []
+    for f in files:
+        drama = parse_drama(f, pattern)
+        if not drama:
+            skipped.append(f)
+            continue
+        groups.setdefault(drama, []).append(f)
+
+    print(f"共 {len(files)} 个视频, 分 {len(groups)} 部剧:")
+    for drama, fs in groups.items():
+        print(f"  {drama}: {len(fs)} 条")
+    if skipped:
+        print(f"[跳过] {len(skipped)} 个文件名不匹配: {', '.join(skipped[:5])}"
+              + (" ..." if len(skipped) > 5 else ""), file=sys.stderr)
+
+    if dry_run:
+        print("\n[dry-run] 以下移动不会执行:")
+        for drama, fs in groups.items():
+            for f in fs:
+                print(f"  {f} -> {drama}/")
+        return 0
+
+    # 建子文件夹（已存在则复用，幂等）
+    for drama in groups:
+        (root / drama).mkdir(parents=True, exist_ok=True)
+
+    # 分批移动，每批 <= batch_size，移完立刻核验
+    pending: list[tuple[Path, Path, int]] = []
+    moved = 0
+
+    def flush() -> None:
+        nonlocal moved
+        for src, dst, size in pending:
+            shutil.move(str(src), str(dst))
+            if src.exists() or not dst.exists() or dst.stat().st_size != size:
+                print(f"[失败] {dst.name} 移动核验未通过", file=sys.stderr)
+                sys.exit(1)
+        moved += len(pending)
+        print(f"  已移动并核验 {moved}/{len(files)}")
+        pending.clear()
+
+    for drama, fs in groups.items():
+        for f in fs:
+            src = root / f
+            dst = root / drama / f
+            pending.append((src, dst, src.stat().st_size))
+            if len(pending) >= batch_size:
+                flush()
+    if pending:
+        flush()
+
+    # 最终核验：根目录不再有散落视频，每个子文件夹数量正确
+    left = [f for f in os.listdir(root)
+            if (root / f).is_file() and Path(f).suffix.lower() in VIDEO_EXTS]
+    print(f"\n最终核验: 根目录剩余视频={len(left)}, 子文件夹={len(groups)}")
+    bad = 0
+    for drama, fs in groups.items():
+        actual = [f for f in os.listdir(root / drama)
+                  if (root / drama / f).is_file() and Path(f).suffix.lower() in VIDEO_EXTS]
+        ok = len(actual) == len(fs)
+        bad += 0 if ok else 1
+        print(f"  [{'OK' if ok else '异常'}] {drama}: 期望{len(fs)} 实际{len(actual)}")
+    if left or bad:
+        print("[错误] 核验未通过", file=sys.stderr)
+        return 1
+    print(f"\n整理完成: {moved} 条 -> {root}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="按剧名把裂变视频整理进子文件夹（不备份）")
+    ap.add_argument("root", help="要整理的目录")
+    ap.add_argument("--pattern", default=DEFAULT_PATTERN,
+                    help=f"剧名提取正则, 第1捕获组为剧名 (默认: {DEFAULT_PATTERN})")
+    ap.add_argument("--batch-size", type=int, default=10, help="每批移动数量(默认10)")
+    ap.add_argument("--dry-run", action="store_true", help="只预览不执行")
+    args = ap.parse_args()
+    return organize(Path(args.root), args.pattern, args.batch_size, args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
