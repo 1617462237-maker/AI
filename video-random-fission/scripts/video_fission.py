@@ -45,11 +45,13 @@ EFFECT_CN = {
 }
 
 # 各手法参数范围: (mild, normal, strong) 三档; 每档为 (min, max)
+# 调色严格限制: 相对原片变化不超过 10% (用户 2026-12-09 要求)
+#   brightness 为加减量, ±0.10 以内; contrast/saturation/gamma 为乘数, 0.90~1.10
 RANGES = {
     "brightness": [(-0.03, 0.03), (-0.05, 0.05), (-0.08, 0.08)],
-    "contrast": [(0.96, 1.04), (0.92, 1.10), (0.88, 1.14)],
-    "saturation": [(0.94, 1.08), (0.88, 1.15), (0.82, 1.22)],
-    "gamma": [(0.96, 1.04), (0.92, 1.08), (0.88, 1.12)],
+    "contrast": [(0.97, 1.03), (0.95, 1.05), (0.92, 1.08)],
+    "saturation": [(0.97, 1.03), (0.95, 1.05), (0.92, 1.08)],
+    "gamma": [(0.97, 1.03), (0.95, 1.05), (0.92, 1.08)],
     "sharpen_luma": [(0.3, 0.6), (0.5, 1.0), (0.8, 1.4)],
     "sharpen_chroma": [(0.1, 0.25), (0.15, 0.4), (0.25, 0.6)],
     "zoom": [(1.015, 1.04), (1.03, 1.08), (1.06, 1.14)],
@@ -100,8 +102,10 @@ def pick(rng: random.Random, key: str, strength: str) -> float:
 
 def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength: str,
               info: dict[str, Any]) -> dict[str, Any]:
-    """为单个变体生成手法子集 + 随机参数。"""
-    n_effects = rng.randint(1, min(max_effects, len(effects)))
+    """为单个变体生成手法子集 + 随机参数。每条至少 2 种手法(用户 2026-12-09 要求)。"""
+    upper = min(max_effects, len(effects))
+    lower = min(2, upper)  # 至少 2 种; 若用户只启用 1 种则按 1 种处理
+    n_effects = rng.randint(lower, upper)
     chosen = rng.sample(effects, n_effects)
     plan: dict[str, Any] = {"effects": chosen, "params": {}}
     p = plan["params"]
@@ -347,6 +351,16 @@ def main() -> int:
     if not effects:
         print("[错误] 未启用任何手法", file=sys.stderr)
         return 2
+    # 每条视频必须至少 2 种手法: 不足则自动补齐, max-effects 下限为 2
+    if len(effects) < 2:
+        for e in ALL_EFFECTS:
+            if e not in effects:
+                effects.append(e)
+                break
+        print(f"[提示] 手法不足 2 种, 已自动补为: {effects}")
+    if args.max_effects < 2:
+        args.max_effects = 2
+        print("[提示] --max-effects 下限为 2, 已自动调整为 2")
 
     inputs = collect_inputs(args.inputs, args.recursive)
     if not inputs:

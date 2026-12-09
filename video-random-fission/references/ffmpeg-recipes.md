@@ -11,11 +11,12 @@
 ffmpeg -i in.mp4 -vf "eq=brightness=0.02:contrast=1.05:saturation=1.08:gamma=0.98" out.mp4
 ```
 
-参数边界（超出会明显失真）：
-- brightness: -0.08 ~ 0.08
-- contrast: 0.88 ~ 1.14
-- saturation: 0.82 ~ 1.22
-- gamma: 0.88 ~ 1.12
+参数边界（用户 2026-12-09 要求：对比原片变化不超过 10%）：
+- brightness（加减量）: -0.08 ~ 0.08（±8%）
+- contrast（乘数）: 0.92 ~ 1.08（±8%，mild ±3% / normal ±5% / strong ±8%）
+- saturation（乘数）: 0.92 ~ 1.08（同上）
+- gamma（乘数）: 0.92 ~ 1.08（同上）
+严禁原来的大幅区间（如 saturation 0.82/1.22、contrast 0.88/1.14 已废弃）。
 
 进阶：需要更"智能"的自动配色时用 `colorbalance`（阴影/中间调/高光分别调）或 `curves`。
 但裂变场景 `eq` 足够，且计算快。
@@ -120,4 +121,5 @@ ffmpeg -i in.mp4 \
   （先动时序，再动画面；sweep 因需第二输入放最后用 filter_complex 单独接）
 - 音频链：atrim（对应 trim）→ atempo（对应 speed）；frame_drop/zoom/color/sharpen/sweep 不动音频
 - 输出统一：`libx264 -crf 23 -preset veryfast -movflags +faststart -pix_fmt yuv420p`
-- 每个变体随机选 1~max_effects 种手法，避免全叠加导致失真或处理过慢
+- 每个变体**必须至少 2 种手法**（用户 2026-12-09 要求），最多 max_effects 种（默认 3）；
+  只启用 1 种手法或 `--max-effects 1` 时脚本自动补齐并提示
