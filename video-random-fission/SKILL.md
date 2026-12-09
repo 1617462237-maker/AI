@@ -55,7 +55,7 @@ python <skill目录>/scripts/video_fission.py <源视频或目录> -o <输出目
 - 音画同步是硬要求：加速配 atempo，抽帧配 atempo=K/(K-1)，掐头去尾音视频同步裁剪
 - 输出分辨率与原片一致；宽高取偶数（H.264 yuv420p）
 - **每条视频必须至少 2 种手法**（用户 2026-12-09 要求），最多 3 种（默认）；指定 1 种或 `--max-effects 1` 时脚本自动补齐并提示
-- **智能调色幅度 ≤10%**（用户 2026-12-09 要求）：brightness ±0.08 内，contrast/saturation/gamma 在 0.92~1.08（mild ±3% / normal ±5% / strong ±8%）
+- **智能调色幅度 ≤3%**（用户 2026-12-09 最终要求）：brightness ±0.03 内，contrast/saturation/gamma 在 0.97~1.03（mild ±1% / normal ±2% / strong ±3%）
 - 每份副本手法组合与参数都随机，seed 相同则结果可复现
 
 ## 资源
