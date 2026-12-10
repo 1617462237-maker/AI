@@ -59,15 +59,16 @@ RANGES = {
     "trim_tail": [(0.08, 0.3), (0.15, 0.6), (0.3, 1.0)],
     # 调色: 亮度按原片平均亮度的相对百分比给(避免加法亮度把暗片提亮过头),
     # 其余为乘数, 整体控制在原片 ±10% 内
-    "color_brightness_rel": [(0.03, 0.05), (0.05, 0.07), (0.07, 0.10)],
+    "color_brightness_rel": [(0.03, 0.04), (0.04, 0.06), (0.05, 0.07)],
     "color_contrast": [(0.97, 1.03), (0.95, 1.05), (0.93, 1.07)],
     "color_saturation": [(0.96, 1.04), (0.93, 1.07), (0.90, 1.10)],
     "color_gamma": [(0.97, 1.03), (0.96, 1.04), (0.95, 1.05)],
 }
 STRENGTH_IDX = {"mild": 0, "normal": 1, "strong": 2}
 
-# 调色最终亮度变化上限: 用户红线是相对原片 ±10%, 预算收到 9% 以吸收全片 vs 抽样的测量误差
-COLOR_LUMA_BUDGET = 0.09
+# 调色亮度预算: 用户红线是成品相对原片 ±10%。缩放/裁剪/掐头去尾本身会带来 ±2.3% 的
+# 内容亮度变化(实测), 再留测量误差, 调色自身只给 7%, 合计稳在 10% 内。
+COLOR_LUMA_BUDGET = 0.07
 
 
 def run(cmd: list[str], *, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess:
@@ -97,11 +98,13 @@ def probe(video: Path) -> dict[str, Any]:
         "-show_entries", "stream=index", "-of", "json", str(video),
     ], capture=True)
     has_audio = bool(json.loads(audio_cp.stdout or "{}").get("streams"))
-    # 取前 30 帧的平均亮度(0~255), 供调色按"相对原片百分比"计算亮度偏移
+    # 全片逐帧平均亮度(0~255), 供调色按"相对原片百分比"计算亮度偏移
+    # 必须覆盖全片: 前 N 帧或每秒抽样都会因片头黑/白场与亮度波动产生 5%~30% 的估算偏差,
+    # 预算按错基准算会导致成品实际亮度变化破线
     luma_cp = run([
         "ffmpeg", "-hide_banner", "-loglevel", "info", "-i", str(video),
         "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
-        "-frames:v", "30", "-f", "null", "-",
+        "-f", "null", "-",
     ], capture=True, check=False)
     luma_vals = [float(v) for v in re.findall(r"YAVG=([0-9.]+)", luma_cp.stdout or "")]
     luma = sum(luma_vals) / len(luma_vals) if luma_vals else 128.0
