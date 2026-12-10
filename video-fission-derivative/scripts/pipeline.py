@@ -40,6 +40,8 @@ def main() -> int:
     ap.add_argument("--crf", type=int, default=23, help="画质(默认23)")
     ap.add_argument("--no-organize", action="store_true", help="只裂变, 不按剧名整理")
     ap.add_argument("--dry-run", action="store_true", help="只打印命令, 不执行")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="断点续跑: 目标已存在且有效则跳过(大批量必用)")
     args = ap.parse_args()
 
     out = Path(args.output_dir)
@@ -57,6 +59,8 @@ def main() -> int:
         cmd += ["--effects", args.effects]
     if args.dry_run:
         cmd += ["--dry-run"]
+    if args.skip_existing:
+        cmd += ["--skip-existing"]
     print("[步骤1/2] 裂变中...")
     cp = subprocess.run(cmd)
     if cp.returncode != 0:
