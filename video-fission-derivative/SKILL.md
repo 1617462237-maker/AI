@@ -72,6 +72,16 @@ pipeline 依次做两件事：
 1. 核对输出总数 = 源视频数 × 裂变条数
 2. 按剧名分组核对数量，根目录无散落视频
 3. 抽查 1~2 条：ffprobe 核对时长/分辨率/音轨
+含调色的批次跑完后必须做亮度体检，超限的自动闭环修正：
+
+```bash
+python <skill目录>/scripts/fix_color_luma.py <导出目录>            # 体检+修正，默认阈值 9%
+python <skill目录>/scripts/fix_color_luma.py <导出目录> --dry-run  # 只体检
+```
+
+脚本对每条含调色的成品：全片逐帧测原片与成品的 YAVG 均值，|变化| > 阈值就把 eq brightness
+按实际偏差反向补偿后重编码，最多 3 轮。实测一轮可收敛到 ±1%。
+
 4. 确认手法符合本批要求（清单里不应出现"动感扫光"）；含调色的批次必须复核成品亮度：对源片和成品**全片**跑 `signalstats` 求 YAVG 均值，变化须 ≤10%（只测前几十帧会因掐头去尾/加速采样错位而误判）
 5. 纯文字汇报（不用 Markdown 表格，不单独建清单 md 文件）
 
@@ -92,4 +102,5 @@ pipeline 依次做两件事：
 - `scripts/pipeline.py`：一条龙入口（裂变 + 整理）
 - `scripts/video_fission.py`：裂变引擎（6 手法含调色，探测、随机方案、ffmpeg 命令、并行、清单）
 - `scripts/organize_by_drama.py`：按剧名整理（无备份，分批核验）
+- `scripts/fix_color_luma.py`：调色亮度体检 + 闭环修正（含调色批次必跑）
 - `references/ffmpeg-recipes.md`：各手法的命令、参数边界、音画同步原则与坑
