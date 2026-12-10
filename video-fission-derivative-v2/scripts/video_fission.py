@@ -217,16 +217,33 @@ def collect_inputs(raw: list[str], recursive: bool) -> list[Path]:
     return sorted(set(out))
 
 
+def is_valid_video(p: Path) -> bool:
+    """文件存在且 ffprobe 能读出时长, 才算有效成品(用于断点续跑跳过)。"""
+    if not p.exists() or p.stat().st_size == 0:
+        return False
+    try:
+        cp = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                  "-of", "csv=p=0", str(p)], capture=True, check=False)
+        return cp.returncode == 0 and bool((cp.stdout or "").strip())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 effects: list[str], max_effects: int, strength: str,
                 crf: int, preset: str, dry_run: bool, name: str,
-                offset: int = 0) -> list[dict[str, Any]]:
+                offset: int = 0, skip_existing: bool = False) -> list[dict[str, Any]]:
     info = probe(src)
     records: list[dict[str, Any]] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
     for i in range(1, count + 1):
         plan = make_plan(rng, effects, max_effects, strength, info)
         dst = dst_dir / f"{name}-{offset + i:02d}{src.suffix.lower()}"
+        # 断点续跑: 已存在且有效则跳过, 不重新生成(清单里标记为复用)
+        if skip_existing and not dry_run and is_valid_video(dst):
+            records.append({"output": str(dst), "status": "reused"})
+            print(f"[跳过] {dst.name} 已存在")
+            continue
         cmd = build_command(src, dst, plan, info, crf, preset)
         if dry_run:
             print(" ".join(cmd))
@@ -316,6 +333,8 @@ def main() -> int:
     ap.add_argument("--recursive", action="store_true", help="递归扫描输入目录")
     ap.add_argument("--jobs", type=int, default=2, help="并行源视频数 (默认 2)")
     ap.add_argument("--dry-run", action="store_true", help="只打印命令, 不执行")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="断点续跑: 目标文件已存在且有效则跳过, 不重新生成")
     ap.add_argument("--name-mode", choices=["stem", "drama", "custom"], default="stem",
                     help="命名模式: stem=源文件名(默认) / drama=每条素材按自身剧名 / custom=统一用 --drama-name")
     ap.add_argument("--drama-name", default=None, help="自定义剧名(用于 custom, 或覆盖 drama 模式的提取结果)")
@@ -366,7 +385,8 @@ def main() -> int:
     def task(src: Path, r: random.Random) -> list[dict[str, Any]]:
         base, offset = name_map[str(src)]
         return fission_one(src, out_dir, args.count, r, effects, args.max_effects,
-                           args.strength, args.crf, args.preset, args.dry_run, base, offset)
+                           args.strength, args.crf, args.preset, args.dry_run, base, offset,
+                           args.skip_existing)
 
     if args.jobs <= 1 or len(inputs) == 1:
         for src in inputs:
