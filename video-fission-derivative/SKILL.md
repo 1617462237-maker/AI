@@ -1,6 +1,6 @@
 ---
 name: video-fission-derivative
-description: 视频裂变衍生（唯一正式版）一条龙。当用户要把一条或多条视频批量裂变成多个差异化副本，并按剧名自动归入文件夹时使用。6 种手法随机组合（画面锐化、缩放画面、视频加速、随机抽帧、掐头去尾、动感扫光），不做智能调色、不设颜色幅度参数；命名格式为「剧名-日期-标识-序号」，裂变后按剧名建文件夹整理。整理环节不备份，支持断点续跑。触发词：视频裂变衍生、裂变N条、批量生成不同版本、按剧名整理视频、去重伪原创视频、一鱼多吃。
+description: 视频裂变衍生（唯一正式版）一条龙。当用户要把一条或多条视频批量裂变成多个差异化副本，并按剧名自动归入文件夹时使用。默认 6 种手法随机组合（画面锐化、缩放画面、视频加速、随机抽帧、掐头去尾、动感扫光），另有可选的智能调色（需 --effects 显式点名，幅度 ±10%）；命名格式为「剧名-日期-标识-序号」，裂变后按剧名建文件夹整理。整理环节不备份，支持断点续跑。触发词：视频裂变衍生、裂变N条、批量生成不同版本、按剧名整理视频、去重伪原创视频、一鱼多吃。
 agent_created: true
 ---
 
@@ -12,9 +12,10 @@ agent_created: true
 ## 本版定位
 
 这是唯一正式版。旧版（v1 七手法含调色、前身 video-random-fission）已删除，不要再找它们。
-- 6 种手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 动感扫光。
-  不做智能调色，没有 brightness / contrast / saturation / gamma 参数。
-- 用户传 `--effects color` 会被拒绝（未知手法）。
+- 默认 6 种手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 动感扫光。
+- 另有可选手法 `color`（智能调色），默认不参与，只有 `--effects` 里显式点名才启用。
+  调色幅度固定按原片 ±10%（brightness ±0.08、contrast/saturation 0.90~1.10、gamma 0.93~1.07），不受 `--strength` 影响。
+- 用户 2026-12-10 的用法：把动感扫光换成调色 → `--effects sharpen,zoom,speed,frame_drop,trim,color`。
 
 ## 何时使用
 
@@ -25,7 +26,7 @@ agent_created: true
 ## 前置检查
 
 1. 确认 `ffmpeg` 和 `ffprobe` 可用（`ffmpeg -version`）。不可用则提示用户安装，不要自行安装系统软件。
-2. 6 种手法所需滤镜：`unsharp scale crop setpts atempo select trim atrim gradients blend`。
+2. 手法所需滤镜：`unsharp scale crop setpts atempo select trim atrim gradients blend eq`。
    若缺 `gradients`，用 `--effects` 排除 `sweep`。
 
 ## 标准工作流
@@ -53,7 +54,7 @@ pipeline 依次做两件事：
 
 选项：
 - `--seed N`：固定随机种子，可复现
-- `--effects sharpen,zoom,speed,frame_drop,trim,sweep`：指定手法（无 color）
+- `--effects sharpen,zoom,speed,frame_drop,trim,sweep[,color]`：指定手法，`color` 为可选调色
 - `--max-effects N`：单条最多叠加手法数（默认 3，下限 2）
 - `--strength mild|normal|strong`：手法幅度（默认 normal）
 - `--no-organize`：只裂变不整理
@@ -72,12 +73,12 @@ pipeline 依次做两件事：
 1. 核对输出总数 = 源视频数 × 裂变条数
 2. 按剧名分组核对数量，根目录无散落视频
 3. 抽查 1~2 条：ffprobe 核对时长/分辨率/音轨
-4. 确认无调色手法混入（清单里不出现"智能调色"）
+4. 确认手法符合本批要求（未点名 color 时清单里不应出现"智能调色"，未启用 sweep 时不应出现"动感扫光"）
 5. 纯文字汇报（不用 Markdown 表格，不单独建清单 md 文件）
 
 ## 关键约束
 
-- **不做智能调色**：不做任何颜色调整，不设调色幅度参数；每条视频仍必须至少 2 种手法
+- **调色默认关闭**：不点名 `color` 就不做任何颜色调整；点名后幅度硬限 ±10%，不得超出；每条视频仍必须至少 2 种手法
 - **整理不备份**：按用户要求，整理环节直接移动源文件，不做备份副本。
   移动采用每批 ≤10 个、逐批核验（源文件消失 + 目标存在 + 大小一致），出错即停。
 - 不覆盖源文件：裂变输出写入独立新目录；整理只在新目录内移动
@@ -89,6 +90,6 @@ pipeline 依次做两件事：
 ## 资源
 
 - `scripts/pipeline.py`：一条龙入口（裂变 + 整理）
-- `scripts/video_fission.py`：裂变引擎（6 手法，探测、随机方案、ffmpeg 命令、并行、清单）
+- `scripts/video_fission.py`：裂变引擎（6 默认手法 + 可选调色，探测、随机方案、ffmpeg 命令、并行、清单）
 - `scripts/organize_by_drama.py`：按剧名整理（无备份，分批核验）
 - `references/ffmpeg-recipes.md`：各手法的命令、参数边界、音画同步原则与坑

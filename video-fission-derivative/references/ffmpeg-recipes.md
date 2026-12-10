@@ -1,10 +1,10 @@
-# 视频裂变 6 种手法的 FFmpeg 实现参考
+# 视频裂变手法的 FFmpeg 实现参考（默认 6 种 + 可选调色）
 
 本文件供 SKILL.md 按需加载。记录每种手法的原理、命令、参数边界和坑。
 所有手法目标一致：改变视频的像素/时序指纹，但保持观感正常、音画同步。
 
-**本版不做智能调色**：不做任何颜色调整，
-不再有 brightness/contrast/saturation/gamma 参数与幅度约束。手法从 7 种减为 6 种。
+**默认 6 种手法**，另有可选的第 7 种「智能调色 (color)」：默认不启用，
+只有 `--effects` 显式点名才参与；幅度硬限原片 ±10%（见最后一节）。
 
 ## 1. 画面锐化 (sharpen)
 
@@ -99,6 +99,25 @@ ffmpeg -i in.mp4 \
 
 备选更"硬"的扫光：用 geq 写移动光带（`geq=lum='lum(X,Y)+A*...'`），
 但逐像素表达式非常慢，且易出错；批量裂变不建议。
+
+## 7. 智能调色 (color，可选，默认不启用)
+
+原理：整体微调亮度/对比度/饱和度/gamma，改变颜色指纹。
+
+```bash
+ffmpeg -i in.mp4 -vf "eq=brightness=0.05:contrast=1.06:saturation=0.94:gamma=0.95" out.mp4
+```
+
+参数边界（用户 2026-12-10 定：以原片为基准 ±10% 封顶，脚本固定取强档、不受 --strength 影响）：
+- brightness（加减量）: -0.08 ~ 0.08
+- contrast（乘数）: 0.90 ~ 1.10
+- saturation（乘数）: 0.90 ~ 1.10
+- gamma（乘数）: 0.93 ~ 1.07（gamma 视觉影响比线性百分比更强，收窄）
+
+坑：
+- eq 的 brightness 是加法（0~1 全范围），不是百分比；±0.08 约等于亮度均值变化 8%
+- 四个参数同时随机时可能叠加出比单项更大的观感差异，实测亮度均值变化仍在 10% 内即可
+- 验证方法：`ffmpeg -i out.mp4 -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 3 -f null -` 对比原片
 
 ## 组合与音画同步总原则
 

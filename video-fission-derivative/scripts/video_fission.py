@@ -34,6 +34,9 @@ from typing import Any
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
 ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "sweep"]
+# 调色默认不启用, 需在 --effects 里显式点名才会用到 (用户 2026-12-10: 按需把扫光换成调色)
+OPTIONAL_EFFECTS = ["color"]
+VALID_EFFECTS = ALL_EFFECTS + OPTIONAL_EFFECTS
 
 EFFECT_CN = {
     "sharpen": "画面锐化",
@@ -42,10 +45,11 @@ EFFECT_CN = {
     "frame_drop": "随机抽帧",
     "trim": "掐头去尾",
     "sweep": "动感扫光",
+    "color": "智能调色",
 }
 
 # 各手法参数范围: (mild, normal, strong) 三档; 每档为 (min, max)
-# 已剔除智能调色, 无 brightness/contrast/saturation/gamma 参数
+# 调色(color)固定按 ±10% 取强档: brightness ±0.08, contrast/saturation 0.90~1.10, gamma 0.93~1.07
 RANGES = {
     "sharpen_luma": [(0.3, 0.6), (0.5, 1.0), (0.8, 1.4)],
     "sharpen_chroma": [(0.1, 0.25), (0.15, 0.4), (0.25, 0.6)],
@@ -56,6 +60,11 @@ RANGES = {
     "trim_tail": [(0.08, 0.3), (0.15, 0.6), (0.3, 1.0)],
     "sweep_opacity": [(0.06, 0.12), (0.08, 0.18), (0.12, 0.25)],
     "sweep_speed": [(0.01, 0.03), (0.02, 0.05), (0.03, 0.08)],
+    # 调色: 三档都压在 ±10% 内, 实际固定用强档(相对原片最多 10%)
+    "color_brightness": [(-0.04, 0.04), (-0.06, 0.06), (-0.08, 0.08)],
+    "color_contrast": [(0.96, 1.04), (0.93, 1.07), (0.90, 1.10)],
+    "color_saturation": [(0.96, 1.04), (0.93, 1.07), (0.90, 1.10)],
+    "color_gamma": [(0.97, 1.03), (0.95, 1.05), (0.93, 1.07)],
 }
 STRENGTH_IDX = {"mild": 0, "normal": 1, "strong": 2}
 
@@ -130,6 +139,12 @@ def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength
         p["sweep_opacity"] = round(pick(rng, "sweep_opacity", strength), 3)
         p["sweep_speed"] = round(pick(rng, "sweep_speed", strength), 4)
         p["sweep_seed"] = rng.randint(0, 2**31 - 1)
+    if "color" in chosen:
+        # 调色固定用强档(±10%), 不受 --strength 影响
+        p["brightness"] = round(pick(rng, "color_brightness", "strong"), 3)
+        p["contrast"] = round(pick(rng, "color_contrast", "strong"), 3)
+        p["saturation"] = round(pick(rng, "color_saturation", "strong"), 3)
+        p["gamma"] = round(pick(rng, "color_gamma", "strong"), 3)
     return plan
 
 
@@ -155,6 +170,11 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
         vfs.append(f"setpts={1.0 / speed_ratio:.6f}*PTS")
     if "zoom" in chosen:
         vfs.append(f"scale={p['zoom_scale']},crop={p['zoom_crop']}")
+    if "color" in chosen:
+        vfs.append(
+            f"eq=brightness={p['brightness']}:contrast={p['contrast']}:"
+            f"saturation={p['saturation']}:gamma={p['gamma']}"
+        )
     if "sharpen" in chosen:
         vfs.append(f"unsharp=5:5:{p['sharpen_luma']}:5:5:{p['sharpen_chroma']}")
 
@@ -348,9 +368,9 @@ def main() -> int:
             return 2
 
     effects = [e.strip() for e in args.effects.split(",") if e.strip()]
-    bad = [e for e in effects if e not in ALL_EFFECTS]
+    bad = [e for e in effects if e not in VALID_EFFECTS]
     if bad:
-        print(f"[错误] 未知手法: {bad}; 可选: {ALL_EFFECTS}", file=sys.stderr)
+        print(f"[错误] 未知手法: {bad}; 可选: {VALID_EFFECTS}", file=sys.stderr)
         return 2
     if not effects:
         print("[错误] 未启用任何手法", file=sys.stderr)
