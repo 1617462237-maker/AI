@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -60,11 +61,12 @@ RANGES = {
     "trim_tail": [(0.08, 0.3), (0.15, 0.6), (0.3, 1.0)],
     "sweep_opacity": [(0.06, 0.12), (0.08, 0.18), (0.12, 0.25)],
     "sweep_speed": [(0.01, 0.03), (0.02, 0.05), (0.03, 0.08)],
-    # 调色: 三档都压在 ±10% 内, 实际固定用强档(相对原片最多 10%)
-    "color_brightness": [(-0.04, 0.04), (-0.06, 0.06), (-0.08, 0.08)],
-    "color_contrast": [(0.96, 1.04), (0.93, 1.07), (0.90, 1.10)],
+    # 调色: 亮度按原片平均亮度的相对百分比给(避免加法亮度把暗片提亮过头),
+    # 其余为乘数, 整体控制在原片 ±10% 内
+    "color_brightness_rel": [(0.03, 0.05), (0.05, 0.07), (0.07, 0.10)],
+    "color_contrast": [(0.97, 1.03), (0.95, 1.05), (0.93, 1.07)],
     "color_saturation": [(0.96, 1.04), (0.93, 1.07), (0.90, 1.10)],
-    "color_gamma": [(0.97, 1.03), (0.95, 1.05), (0.93, 1.07)],
+    "color_gamma": [(0.97, 1.03), (0.96, 1.04), (0.95, 1.05)],
 }
 STRENGTH_IDX = {"mild": 0, "normal": 1, "strong": 2}
 
@@ -96,7 +98,16 @@ def probe(video: Path) -> dict[str, Any]:
         "-show_entries", "stream=index", "-of", "json", str(video),
     ], capture=True)
     has_audio = bool(json.loads(audio_cp.stdout or "{}").get("streams"))
-    return {"w": w, "h": h, "fps": fps, "duration": duration, "has_audio": has_audio}
+    # 取前 30 帧的平均亮度(0~255), 供调色按"相对原片百分比"计算亮度偏移
+    luma_cp = run([
+        "ffmpeg", "-hide_banner", "-loglevel", "info", "-i", str(video),
+        "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+        "-frames:v", "30", "-f", "null", "-",
+    ], capture=True, check=False)
+    luma_vals = [float(v) for v in re.findall(r"YAVG=([0-9.]+)", luma_cp.stdout or "")]
+    luma = sum(luma_vals) / len(luma_vals) if luma_vals else 128.0
+    return {"w": w, "h": h, "fps": fps, "duration": duration, "has_audio": has_audio,
+            "luma": luma}
 
 
 def pick(rng: random.Random, key: str, strength: str) -> float:
@@ -141,7 +152,12 @@ def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength
         p["sweep_seed"] = rng.randint(0, 2**31 - 1)
     if "color" in chosen:
         # 调色固定用强档(±10%), 不受 --strength 影响
-        p["brightness"] = round(pick(rng, "color_brightness", "strong"), 3)
+        # 亮度按原片平均亮度的相对百分比换算成 eq 的加法量, 避免暗片被提亮过头
+        rel = pick(rng, "color_brightness_rel", "strong")
+        if rng.random() < 0.5:
+            rel = -rel
+        p["brightness_rel"] = round(rel, 3)
+        p["brightness"] = round(rel * info["luma"] / 255.0, 4)
         p["contrast"] = round(pick(rng, "color_contrast", "strong"), 3)
         p["saturation"] = round(pick(rng, "color_saturation", "strong"), 3)
         p["gamma"] = round(pick(rng, "color_gamma", "strong"), 3)

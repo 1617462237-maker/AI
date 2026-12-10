@@ -109,13 +109,13 @@ ffmpeg -i in.mp4 -vf "eq=brightness=0.05:contrast=1.06:saturation=0.94:gamma=0.9
 ```
 
 参数边界（用户 2026-12-10 定：以原片为基准 ±10% 封顶，脚本固定取强档、不受 --strength 影响）：
-- brightness（加减量）: -0.08 ~ 0.08
-- contrast（乘数）: 0.90 ~ 1.10
+- brightness（加减量）: 按原片平均亮度换算，目标相对亮度 ±7%~10%（实测加法量约 ±0.02~0.04）
+- contrast（乘数）: 0.93 ~ 1.07
 - saturation（乘数）: 0.90 ~ 1.10
-- gamma（乘数）: 0.93 ~ 1.07（gamma 视觉影响比线性百分比更强，收窄）
+- gamma（乘数）: 0.95 ~ 1.05
 
 坑：
-- eq 的 brightness 是加法（0~1 全范围），不是百分比；±0.08 约等于亮度均值变化 8%
+- eq 的 brightness 是加法（0~1 全范围），不是百分比。**不要直接写 ±0.08**：对暗片（均值 80）等于 +25% 亮度，会明显发灰。必须先测原片平均亮度 YAVG，再按 `brightness = 相对比例 * YAVG/255` 换算
 - 四个参数同时随机时可能叠加出比单项更大的观感差异，实测亮度均值变化仍在 10% 内即可
 - 验证方法：`ffmpeg -i out.mp4 -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 3 -f null -` 对比原片
 
