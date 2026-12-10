@@ -2,8 +2,9 @@
 """
 video_fission.py -- 视频随机裂变引擎
 
-对每条源视频随机组合 7 种差异化手法，生成多个"指纹不同、观感正常"的副本。
-7 种手法：智能调色 / 画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 动感扫光
+对每条源视频随机组合 6 种差异化手法，生成多个"指纹不同、观感正常"的副本。
+6 种手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 动感扫光
+本版不做智能调色，无颜色幅度参数
 
 依赖: ffmpeg + ffprobe (需在 PATH 中)
 
@@ -32,10 +33,9 @@ from pathlib import Path
 from typing import Any
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
-ALL_EFFECTS = ["color", "sharpen", "zoom", "speed", "frame_drop", "trim", "sweep"]
+ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "sweep"]
 
 EFFECT_CN = {
-    "color": "智能调色",
     "sharpen": "画面锐化",
     "zoom": "缩放画面",
     "speed": "视频加速",
@@ -45,14 +45,8 @@ EFFECT_CN = {
 }
 
 # 各手法参数范围: (mild, normal, strong) 三档; 每档为 (min, max)
-# 调色严格限制: 相对原片变化不超过 3% (用户 2026-12-09 要求)
-#   brightness 为加减量 ±0.03 内; contrast/saturation/gamma 为乘数 0.97~1.03
-#   三档: mild ±1% / normal ±2% / strong ±3%
+# 已剔除智能调色, 无 brightness/contrast/saturation/gamma 参数
 RANGES = {
-    "brightness": [(-0.01, 0.01), (-0.02, 0.02), (-0.03, 0.03)],
-    "contrast": [(0.99, 1.01), (0.98, 1.02), (0.97, 1.03)],
-    "saturation": [(0.99, 1.01), (0.98, 1.02), (0.97, 1.03)],
-    "gamma": [(0.99, 1.01), (0.98, 1.02), (0.97, 1.03)],
     "sharpen_luma": [(0.3, 0.6), (0.5, 1.0), (0.8, 1.4)],
     "sharpen_chroma": [(0.1, 0.25), (0.15, 0.4), (0.25, 0.6)],
     "zoom": [(1.015, 1.04), (1.03, 1.08), (1.06, 1.14)],
@@ -112,11 +106,6 @@ def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength
     p = plan["params"]
     w, h, d = info["w"], info["h"], info["duration"]
 
-    if "color" in chosen:
-        p["brightness"] = round(pick(rng, "brightness", strength), 3)
-        p["contrast"] = round(pick(rng, "contrast", strength), 3)
-        p["saturation"] = round(pick(rng, "saturation", strength), 3)
-        p["gamma"] = round(pick(rng, "gamma", strength), 3)
     if "sharpen" in chosen:
         p["sharpen_luma"] = round(pick(rng, "sharpen_luma", strength), 2)
         p["sharpen_chroma"] = round(pick(rng, "sharpen_chroma", strength), 2)
@@ -166,11 +155,6 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
         vfs.append(f"setpts={1.0 / speed_ratio:.6f}*PTS")
     if "zoom" in chosen:
         vfs.append(f"scale={p['zoom_scale']},crop={p['zoom_crop']}")
-    if "color" in chosen:
-        vfs.append(
-            f"eq=brightness={p['brightness']}:contrast={p['contrast']}:"
-            f"saturation={p['saturation']}:gamma={p['gamma']}"
-        )
     if "sharpen" in chosen:
         vfs.append(f"unsharp=5:5:{p['sharpen_luma']}:5:5:{p['sharpen_chroma']}")
 
@@ -233,16 +217,33 @@ def collect_inputs(raw: list[str], recursive: bool) -> list[Path]:
     return sorted(set(out))
 
 
+def is_valid_video(p: Path) -> bool:
+    """文件存在且 ffprobe 能读出时长, 才算有效成品(用于断点续跑跳过)。"""
+    if not p.exists() or p.stat().st_size == 0:
+        return False
+    try:
+        cp = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                  "-of", "csv=p=0", str(p)], capture=True, check=False)
+        return cp.returncode == 0 and bool((cp.stdout or "").strip())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 effects: list[str], max_effects: int, strength: str,
                 crf: int, preset: str, dry_run: bool, name: str,
-                offset: int = 0) -> list[dict[str, Any]]:
+                offset: int = 0, skip_existing: bool = False) -> list[dict[str, Any]]:
     info = probe(src)
     records: list[dict[str, Any]] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
     for i in range(1, count + 1):
         plan = make_plan(rng, effects, max_effects, strength, info)
         dst = dst_dir / f"{name}-{offset + i:02d}{src.suffix.lower()}"
+        # 断点续跑: 已存在且有效则跳过, 不重新生成(清单里标记为复用)
+        if skip_existing and not dry_run and is_valid_video(dst):
+            records.append({"output": str(dst), "status": "reused"})
+            print(f"[跳过] {dst.name} 已存在")
+            continue
         cmd = build_command(src, dst, plan, info, crf, preset)
         if dry_run:
             print(" ".join(cmd))
@@ -332,6 +333,8 @@ def main() -> int:
     ap.add_argument("--recursive", action="store_true", help="递归扫描输入目录")
     ap.add_argument("--jobs", type=int, default=2, help="并行源视频数 (默认 2)")
     ap.add_argument("--dry-run", action="store_true", help="只打印命令, 不执行")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="断点续跑: 目标文件已存在且有效则跳过, 不重新生成")
     ap.add_argument("--name-mode", choices=["stem", "drama", "custom"], default="stem",
                     help="命名模式: stem=源文件名(默认) / drama=每条素材按自身剧名 / custom=统一用 --drama-name")
     ap.add_argument("--drama-name", default=None, help="自定义剧名(用于 custom, 或覆盖 drama 模式的提取结果)")
@@ -382,7 +385,8 @@ def main() -> int:
     def task(src: Path, r: random.Random) -> list[dict[str, Any]]:
         base, offset = name_map[str(src)]
         return fission_one(src, out_dir, args.count, r, effects, args.max_effects,
-                           args.strength, args.crf, args.preset, args.dry_run, base, offset)
+                           args.strength, args.crf, args.preset, args.dry_run, base, offset,
+                           args.skip_existing)
 
     if args.jobs <= 1 or len(inputs) == 1:
         for src in inputs:

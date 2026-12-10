@@ -1,27 +1,12 @@
-# 视频裂变 7 种手法的 FFmpeg 实现参考
+# 视频裂变 6 种手法的 FFmpeg 实现参考
 
 本文件供 SKILL.md 按需加载。记录每种手法的原理、命令、参数边界和坑。
 所有手法目标一致：改变视频的像素/时序指纹，但保持观感正常、音画同步。
 
-## 1. 智能调色 (color)
+**本版不做智能调色**：不做任何颜色调整，
+不再有 brightness/contrast/saturation/gamma 参数与幅度约束。手法从 7 种减为 6 种。
 
-原理：微调亮度/对比度/饱和度/gamma，落在人眼不易察觉但哈希已变的范围。
-
-```bash
-ffmpeg -i in.mp4 -vf "eq=brightness=0.02:contrast=1.05:saturation=1.08:gamma=0.98" out.mp4
-```
-
-参数边界（用户 2026-12-09 最终要求：对比原片变化不超过 3%）：
-- brightness（加减量）: -0.03 ~ 0.03（±3%）
-- contrast（乘数）: 0.97 ~ 1.03（±3%，mild ±1% / normal ±2% / strong ±3%）
-- saturation（乘数）: 0.97 ~ 1.03（同上）
-- gamma（乘数）: 0.97 ~ 1.03（同上）
-历史大幅区间（0.82/1.22、0.88/1.14、0.92/1.08）均已废弃，禁止使用。
-
-进阶：需要更"智能"的自动配色时用 `colorbalance`（阴影/中间调/高光分别调）或 `curves`。
-但裂变场景 `eq` 足够，且计算快。
-
-## 2. 画面锐化 (sharpen)
+## 1. 画面锐化 (sharpen)
 
 原理：unsharp 掩膜锐化，轻微提升清晰度指纹。
 
@@ -34,7 +19,7 @@ ffmpeg -i in.mp4 -vf "unsharp=5:5:0.8:5:5:0.3" out.mp4
 - 过大会出现白边/噪点放大，宁小勿大
 - 备选 `cas=0.5`（对比度自适应锐化），更自然但控制维度少
 
-## 3. 缩放画面 (zoom)
+## 2. 缩放画面 (zoom)
 
 原理：先放大 2%~14%，再裁回原尺寸。画面内容轻微推近，尺寸不变，指纹改变。
 
@@ -49,7 +34,7 @@ ffmpeg -i in.mp4 -vf "scale=iw*1.05:ih*1.05,crop=iw/1.05:ih/1.05:x:y" out.mp4
 - 宽高必须是偶数（H.264 yuv420p 要求），用 `//2*2` 取整
 - 裁切偏移不能超界，否则黑边
 
-## 4. 视频加速 (speed)
+## 3. 视频加速 (speed)
 
 原理：改时间戳加速画面，音频必须用 atempo 同步，否则音画错位。
 
@@ -61,7 +46,7 @@ ffmpeg -i in.mp4 -vf "setpts=PTS/1.08" -af "atempo=1.08" out.mp4
 - atempo 单段合法范围 0.5~2.0，本场景远在范围内
 - 若需更大倍率，串联多个 atempo（如 1.8*1.8=3.24）
 
-## 5. 随机抽帧 (frame_drop)
+## 4. 随机抽帧 (frame_drop)
 
 原理：按帧序号删掉少量帧，再用 setpts=N/FRAME_RATE/TB 重排时间戳。
 
@@ -81,7 +66,7 @@ ffmpeg -i in.mp4 -vf "select='not(eq(mod(n\,20)\,3))',setpts=N/FRAME_RATE/TB" -a
 - select 表达式中的逗号必须转义为 `\,`，否则被当成滤镜分隔符
 - 掉帧过多会卡顿，K 不要小于 10
 
-## 6. 掐头去尾 (trim)
+## 5. 掐头去尾 (trim)
 
 原理：切掉开头和结尾少量帧，时间戳归零。音频同步裁剪。
 
@@ -94,7 +79,7 @@ ffmpeg -i in.mp4 -vf "trim=start=0.2:end=9.7,setpts=PTS-STARTPTS" \
 - 必须保证 end-start > 0.3s，否则输出过短
 - 视频和音频的 start/end 必须完全一致，否则音画错位
 
-## 7. 动感扫光 (sweep)
+## 6. 动感扫光 (sweep)
 
 原理：生成一层随时间旋转的黑白线性渐变，用 blend=screen 叠加到原画面。
 亮带扫过时像素值改变，观感上是柔和的扫光/明暗流动。
@@ -117,9 +102,9 @@ ffmpeg -i in.mp4 \
 
 ## 组合与音画同步总原则
 
-- 视频滤镜链顺序：trim → frame_drop → speed → zoom → color → sharpen → sweep
+- 视频滤镜链顺序：trim → frame_drop → speed → zoom → sharpen → sweep
   （先动时序，再动画面；sweep 因需第二输入放最后用 filter_complex 单独接）
-- 音频链：atrim（对应 trim）→ atempo（对应 speed）；frame_drop/zoom/color/sharpen/sweep 不动音频
+- 音频链：atrim（对应 trim）→ atempo（对应 speed）；frame_drop/zoom/sharpen/sweep 不动音频
 - 输出统一：`libx264 -crf 23 -preset veryfast -movflags +faststart -pix_fmt yuv420p`
-- 每个变体**必须至少 2 种手法**（用户 2026-12-09 要求），最多 max_effects 种（默认 3）；
+- 每个变体**必须至少 2 种手法**（共 6 种可选）（用户 2026-12-09 要求），最多 max_effects 种（默认 3）；
   只启用 1 种手法或 `--max-effects 1` 时脚本自动补齐并提示
