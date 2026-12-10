@@ -33,6 +33,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from naming import normalize_name
+
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
 ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color"]
 # 2026-12-10 用户定版: 动感扫光(sweep)彻底移除, 智能调色(color)转正为默认第 6 种手法
@@ -303,6 +305,8 @@ def extract_drama(filename: str) -> str:
     文件名含剧名本身带的连字符(如 On My Divorce Night, the Mafia Don
     Recognized Me 无连字符)时可正确处理; 若第 3 段是语种Repeat则回退。
     小剧场 (1).mp4 这类无分段名返回 '小剧场'。
+
+    返回前统一过 normalize_name: 剧名里的下划线还原为空格。
     """
     stem = Path(filename).stem
     parts = [p.strip() for p in stem.split("-") if p.strip()]
@@ -314,10 +318,10 @@ def extract_drama(filename: str) -> str:
                 if not p.isdigit() and p not in {"US", "英语", "国外", "国内"}:
                     drama = p
                     break
-        return drama
+        return normalize_name(drama)
     if stem.lower().startswith("小剧场"):
         return "小剧场"
-    return stem
+    return normalize_name(stem)
 
 
 def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
@@ -332,7 +336,8 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
 
     if name_mode == "drama":
         for src in inputs:
-            drama = drama_name if drama_name is not None else extract_drama(src.name)
+            drama = (normalize_name(drama_name) if drama_name is not None
+                     else extract_drama(src.name))
             base = f"{drama}-{date_tag}-{variant_tag}"
             offset = drama_offsets.get(drama, 0)
             names[str(src)] = (base, offset)
@@ -341,13 +346,14 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
 
     if name_mode == "custom":
         # 单一剧名给所有素材(用户显式指定 --drama-name 且未用 per-file)
+        drama = normalize_name(drama_name) if drama_name else "未命名"
         for i, src in enumerate(inputs):
-            names[str(src)] = (f"{drama_name}-{date_tag}-{variant_tag}", i * count)
+            names[str(src)] = (f"{drama}-{date_tag}-{variant_tag}", i * count)
         return names
 
     # 默认模式: 用源文件名做基名, 各自从 1 开始
     for src in inputs:
-        names[str(src)] = (src.stem, 0)
+        names[str(src)] = (normalize_name(src.stem), 0)
     return names
 
 

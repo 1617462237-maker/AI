@@ -19,6 +19,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from naming import MANIFEST, apply_manifest, normalize_filename, normalize_name
+
 # 剧名-<6位日期>-<标识>-<序号>.mp4  例: Gorda_y_Traicionada-261209-视频裂变衍生-SYY-01.mp4
 DEFAULT_PATTERN = r"^(.+?)-\d{6}-.+-(\d+)\.mp4$"
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
@@ -26,12 +28,30 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
 
 def parse_drama(name: str, pattern: str) -> str | None:
     m = re.match(pattern, name, re.IGNORECASE)
-    return m.group(1).strip() if m else None
+    return normalize_name(m.group(1).strip()) if m else None
 
 
 def organize(root: Path, pattern: str, batch_size: int, dry_run: bool) -> int:
     files = sorted(f for f in os.listdir(root)
                    if (root / f).is_file() and Path(f).suffix.lower() in VIDEO_EXTS)
+
+    # 步骤0: 文件名规范化（下划线还原成空格，用户 2026-12-10 定）
+    renames: list[tuple[str, str]] = [
+        (f, normalize_filename(f)) for f in files if normalize_filename(f) != f
+    ]
+    clash = [f"{o} -> {n}" for o, n in renames if (root / n).exists()]
+    if clash:
+        print("[中止] 规范化后文件名冲突:", file=sys.stderr)
+        for c in clash:
+            print(f"  {c}", file=sys.stderr)
+        return 1
+    if renames:
+        print(f"文件名规范化 {len(renames)} 个（下划线/非法字符 -> 空格）")
+        for old, new in renames:
+            print(f"  {old}  ->  {new}")
+
+    files = [normalize_filename(f) for f in files]
+
     groups: dict[str, list[str]] = {}
     skipped: list[str] = []
     for f in files:
@@ -54,6 +74,15 @@ def organize(root: Path, pattern: str, batch_size: int, dry_run: bool) -> int:
             for f in fs:
                 print(f"  {f} -> {drama}/")
         return 0
+
+    # 执行改名，逐条核验
+    mapping: dict[str, str] = {}
+    for old, new in renames:
+        (root / old).rename(root / new)
+        if (root / old).exists() or not (root / new).exists():
+            print(f"[失败] 改名核验未通过: {old}", file=sys.stderr)
+            return 1
+        mapping[old] = new
 
     # 建子文件夹（已存在则复用，幂等）
     for drama in groups:
@@ -83,6 +112,11 @@ def organize(root: Path, pattern: str, batch_size: int, dry_run: bool) -> int:
                 flush()
     if pending:
         flush()
+
+    if mapping:
+        n = apply_manifest(root / MANIFEST, mapping)
+        if n:
+            print(f"清单已同步: {MANIFEST} 更新 {n} 条 output 路径")
 
     # 最终核验：根目录不再有散落视频，每个子文件夹数量正确
     left = [f for f in os.listdir(root)
