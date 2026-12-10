@@ -1,10 +1,10 @@
-# 视频裂变手法的 FFmpeg 实现参考（默认 6 种 + 可选调色）
+# 视频裂变手法的 FFmpeg 实现参考（默认 6 种，v2.1）
 
 本文件供 SKILL.md 按需加载。记录每种手法的原理、命令、参数边界和坑。
 所有手法目标一致：改变视频的像素/时序指纹，但保持观感正常、音画同步。
 
-**默认 6 种手法**，另有可选的第 7 种「智能调色 (color)」：默认不启用，
-只有 `--effects` 显式点名才参与；幅度硬限原片 ±10%（见最后一节）。
+**默认 6 种手法**：锐化 / 缩放 / 加速 / 抽帧 / 掐头去尾 / 智能调色。
+动感扫光（sweep）已于 2026-12-10 按用户要求彻底移除（代码、参数、文档全删），不要再实现。
 
 ## 1. 画面锐化 (sharpen)
 
@@ -79,28 +79,7 @@ ffmpeg -i in.mp4 -vf "trim=start=0.2:end=9.7,setpts=PTS-STARTPTS" \
 - 必须保证 end-start > 0.3s，否则输出过短
 - 视频和音频的 start/end 必须完全一致，否则音画错位
 
-## 6. 动感扫光 (sweep)
-
-原理：生成一层随时间旋转的黑白线性渐变，用 blend=screen 叠加到原画面。
-亮带扫过时像素值改变，观感上是柔和的扫光/明暗流动。
-
-```bash
-ffmpeg -i in.mp4 \
-  -f lavfi -i "gradients=s=1080x1920:r=30:d=10:c0=black:c1=white:nb_colors=2:type=linear:speed=0.03" \
-  -filter_complex "[0:v][1:v]blend=all_mode=screen:all_opacity=0.12[vout]" \
-  -map "[vout]" out.mp4
-```
-
-- all_opacity: 0.06~0.25，越大扫光越明显；过大画面发白
-- speed: 0.01~0.08，渐变旋转速度
-- gradients 是 source filter，无输入；尺寸/帧率必须与原视频一致
-- blend 要求两路输入同尺寸同像素格式，输出前统一 `format=yuv420p`
-- 无音轨时 `-an`；有音轨时音频原样映射（扫光只动画面）
-
-备选更"硬"的扫光：用 geq 写移动光带（`geq=lum='lum(X,Y)+A*...'`），
-但逐像素表达式非常慢，且易出错；批量裂变不建议。
-
-## 7. 智能调色 (color，可选，默认不启用)
+## 6. 智能调色 (color)
 
 原理：整体微调亮度/对比度/饱和度/gamma，改变颜色指纹。
 
@@ -109,21 +88,26 @@ ffmpeg -i in.mp4 -vf "eq=brightness=0.05:contrast=1.06:saturation=0.94:gamma=0.9
 ```
 
 参数边界（用户 2026-12-10 定：以原片为基准 ±10% 封顶，脚本固定取强档、不受 --strength 影响）：
-- brightness（加减量）: 按原片平均亮度换算，目标相对亮度 ±7%~10%（实测加法量约 ±0.02~0.04）
+- brightness（加减量）: 按原片平均亮度换算，目标相对亮度 ±7%~9%（实测加法量约 ±0.02~0.04）
 - contrast（乘数）: 0.93 ~ 1.07
 - saturation（乘数）: 0.90 ~ 1.10
 - gamma（乘数）: 0.95 ~ 1.05
 
+**复合亮度预算（重要）**：四个参数分别守界不代表叠加后守界。ffmpeg eq 的亮度近似为
+`L' = L^(1/gamma)*contrast + 0.5*(1-contrast) + brightness`；对暗片（L≈0.35），
+gamma 1.03 + contrast 0.94 + brightness +7.6% 叠加实测可达 +11%，破 10% 红线。
+因此脚本在生成参数时先按此公式估算总偏移，超出内控预算 9% 就把 brightness 收缩到剩余额度，
+若 gamma+contrast 本身已超预算则两者拉回中性（1.0/1.0），只保留 brightness。
+
 坑：
 - eq 的 brightness 是加法（0~1 全范围），不是百分比。**不要直接写 ±0.08**：对暗片（均值 80）等于 +25% 亮度，会明显发灰。必须先测原片平均亮度 YAVG，再按 `brightness = 相对比例 * YAVG/255` 换算
-- 四个参数同时随机时可能叠加出比单项更大的观感差异，实测亮度均值变化仍在 10% 内即可
+- 四个参数同时随机时可能叠加出比单项更大的观感差异：必须走复合亮度预算（见上），不能只限制单项
 - 验证方法：`ffmpeg -i out.mp4 -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 3 -f null -` 对比原片
 
 ## 组合与音画同步总原则
 
-- 视频滤镜链顺序：trim → frame_drop → speed → zoom → sharpen → sweep
-  （先动时序，再动画面；sweep 因需第二输入放最后用 filter_complex 单独接）
-- 音频链：atrim（对应 trim）→ atempo（对应 speed）；frame_drop/zoom/sharpen/sweep 不动音频
+- 视频滤镜链顺序：trim → frame_drop → speed → zoom → color → sharpen
+  （先动时序，再动画面；调色放在锐化之前，避免锐化后的噪点被调色放大）
+- 音频链：atrim（对应 trim）→ atempo（对应 speed）；frame_drop/zoom/color/sharpen 不动音频
 - 输出统一：`libx264 -crf 23 -preset veryfast -movflags +faststart -pix_fmt yuv420p`
-- 每个变体**必须至少 2 种手法**（共 6 种可选）（用户 2026-12-09 要求），最多 max_effects 种（默认 3）；
-  只启用 1 种手法或 `--max-effects 1` 时脚本自动补齐并提示
+- 每个变体**必须至少 2 种手法**（共 6 种可选）（用户 2026-12-09 要求），最多 max_effects 种（默认 3）；  只启用 1 种手法或 `--max-effects 1` 时脚本自动补齐并提示

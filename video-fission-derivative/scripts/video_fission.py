@@ -3,8 +3,8 @@
 video_fission.py -- 视频随机裂变引擎
 
 对每条源视频随机组合 6 种差异化手法，生成多个"指纹不同、观感正常"的副本。
-6 种手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 动感扫光
-本版不做智能调色，无颜色幅度参数
+6 种手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 智能调色
+（2026-12-10 起：动感扫光彻底移除，由智能调色顶替；调色按原片 ±10% 封顶）
 
 依赖: ffmpeg + ffprobe (需在 PATH 中)
 
@@ -34,10 +34,9 @@ from pathlib import Path
 from typing import Any
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
-ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "sweep"]
-# 调色默认不启用, 需在 --effects 里显式点名才会用到 (用户 2026-12-10: 按需把扫光换成调色)
-OPTIONAL_EFFECTS = ["color"]
-VALID_EFFECTS = ALL_EFFECTS + OPTIONAL_EFFECTS
+ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color"]
+# 2026-12-10 用户定版: 动感扫光(sweep)彻底移除, 智能调色(color)转正为默认第 6 种手法
+VALID_EFFECTS = list(ALL_EFFECTS)
 
 EFFECT_CN = {
     "sharpen": "画面锐化",
@@ -45,7 +44,6 @@ EFFECT_CN = {
     "speed": "视频加速",
     "frame_drop": "随机抽帧",
     "trim": "掐头去尾",
-    "sweep": "动感扫光",
     "color": "智能调色",
 }
 
@@ -59,8 +57,6 @@ RANGES = {
     "drop_k": [(28, 45), (18, 30), (12, 22)],
     "trim_head": [(0.08, 0.25), (0.15, 0.5), (0.3, 0.8)],
     "trim_tail": [(0.08, 0.3), (0.15, 0.6), (0.3, 1.0)],
-    "sweep_opacity": [(0.06, 0.12), (0.08, 0.18), (0.12, 0.25)],
-    "sweep_speed": [(0.01, 0.03), (0.02, 0.05), (0.03, 0.08)],
     # 调色: 亮度按原片平均亮度的相对百分比给(避免加法亮度把暗片提亮过头),
     # 其余为乘数, 整体控制在原片 ±10% 内
     "color_brightness_rel": [(0.03, 0.05), (0.05, 0.07), (0.07, 0.10)],
@@ -69,6 +65,9 @@ RANGES = {
     "color_gamma": [(0.97, 1.03), (0.96, 1.04), (0.95, 1.05)],
 }
 STRENGTH_IDX = {"mild": 0, "normal": 1, "strong": 2}
+
+# 调色最终亮度变化上限: 用户红线是相对原片 ±10%, 预算收到 9% 以吸收全片 vs 抽样的测量误差
+COLOR_LUMA_BUDGET = 0.09
 
 
 def run(cmd: list[str], *, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess:
@@ -146,21 +145,33 @@ def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength
         tail = min(pick(rng, "trim_tail", strength), max(d - head - 0.5, 0.1))
         p["trim_start"] = round(head, 2)
         p["trim_end"] = round(max(d - tail, head + 0.3), 2)
-    if "sweep" in chosen:
-        p["sweep_opacity"] = round(pick(rng, "sweep_opacity", strength), 3)
-        p["sweep_speed"] = round(pick(rng, "sweep_speed", strength), 4)
-        p["sweep_seed"] = rng.randint(0, 2**31 - 1)
     if "color" in chosen:
-        # 调色固定用强档(±10%), 不受 --strength 影响
+        # 调色固定用强档, 整体亮度变化硬限原片 ±10%
         # 亮度按原片平均亮度的相对百分比换算成 eq 的加法量, 避免暗片被提亮过头
         rel = pick(rng, "color_brightness_rel", "strong")
         if rng.random() < 0.5:
             rel = -rel
-        p["brightness_rel"] = round(rel, 3)
-        p["brightness"] = round(rel * info["luma"] / 255.0, 4)
-        p["contrast"] = round(pick(rng, "color_contrast", "strong"), 3)
+        contrast = pick(rng, "color_contrast", "strong")
+        gamma = pick(rng, "color_gamma", "strong")
+        budget = COLOR_LUMA_BUDGET  # 留给 clip 的余量已扣除
+        luma_n = min(max(info["luma"] / 255.0, 0.02), 1.0)
+        # ffmpeg eq 的亮度近似: L' = L^(1/gamma)*contrast + 0.5*(1-contrast) + brightness
+        # 只给 brightness 设定相对比例不够: gamma/contrast 也会推高或压低均值, 叠加后会突破 10%
+        base = (luma_n ** (1.0 / gamma)) * contrast + 0.5 * (1.0 - contrast)
+        off = base - luma_n
+        if abs(off) >= budget * luma_n:
+            # 光 gamma+contrast 就已经超预算 -> 全部拉回中性, 只留 brightness
+            contrast, gamma = 1.0, 1.0
+            off = 0.0
+        want = rel * luma_n
+        # 与已有偏移同号时剩余额度要扣掉, 反号时可叠加
+        room = budget * luma_n - abs(off) if off * want >= 0 else budget * luma_n + abs(off)
+        b = (1 if want >= 0 else -1) * min(abs(want), max(room, 0.0))
+        p["brightness_rel"] = round(b / luma_n, 3)
+        p["brightness"] = round(b, 4)
+        p["contrast"] = round(contrast, 3)
         p["saturation"] = round(pick(rng, "color_saturation", "strong"), 3)
-        p["gamma"] = round(pick(rng, "color_gamma", "strong"), 3)
+        p["gamma"] = round(gamma, 3)
     return plan
 
 
@@ -168,7 +179,6 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
                   crf: int, preset: str) -> list[str]:
     p = plan["params"]
     chosen = plan["effects"]
-    w, h, fps, d = info["w"], info["h"], info["fps"], info["duration"]
 
     vfs: list[str] = []
     if "trim" in chosen:
@@ -194,26 +204,11 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
     if "sharpen" in chosen:
         vfs.append(f"unsharp=5:5:{p['sharpen_luma']}:5:5:{p['sharpen_chroma']}")
 
-    has_sweep = "sweep" in chosen
     cmd: list[str] = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
-    if has_sweep:
-        # 生成随时间旋转的明暗渐变作为扫光层, 再 screen 叠加
-        cmd += [
-            "-f", "lavfi", "-i",
-            f"gradients=s={w}x{h}:r={fps}:d={max(d, 1.0):.3f}:"
-            f"c0=black:c1=white:nb_colors=2:type=linear:"
-            f"speed={p['sweep_speed']}:seed={p['sweep_seed']}",
-        ]
 
     fc: list[str] = []
     vchain = ",".join(vfs)
-    fc.append(f"[0:v]{vchain}[vbase]" if vchain else "[0:v]null[vbase]")
-    if has_sweep:
-        fc.append(
-            f"[vbase][1:v]blend=all_mode=screen:all_opacity={p['sweep_opacity']},format=yuv420p[vout]"
-        )
-    else:
-        fc.append("[vbase]format=yuv420p[vout]")
+    fc.append(f"[0:v]{vchain},format=yuv420p[vout]" if vchain else "[0:v]format=yuv420p[vout]")
 
     if info["has_audio"]:
         afs: list[str] = []
@@ -354,7 +349,7 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="视频随机裂变: 7 种手法随机组合生成差异化副本")
+    ap = argparse.ArgumentParser(description="视频裂变: 6 种手法随机组合生成差异化副本")
     ap.add_argument("inputs", nargs="+", help="视频文件或目录")
     ap.add_argument("-o", "--output-dir", required=True, help="输出目录")
     ap.add_argument("-n", "--count", type=int, default=3, help="每条源视频生成几个变体 (默认 3)")
