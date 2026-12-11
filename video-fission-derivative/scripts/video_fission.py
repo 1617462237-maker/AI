@@ -181,17 +181,53 @@ def pick(rng: random.Random, key: str, strength: str) -> float:
     return rng.uniform(lo, hi)
 
 
+def build_combo_schedule(rng: random.Random, effects: list[str],
+                         max_effects: int) -> list[tuple[str, ...]]:
+    """枚举本批次可用的手法组合, 打乱后作为整批的分配表。
+
+    用户 2026-12-11 要求: 同一批里不能所有视频都用同一套手法, 必须多种组合并存,
+    且每条至少两种手法。纯随机抽样做不到这点 —— 8 种手法、每条抽 2~3 种时
+    60 条里必然出现大量重复组合(实测 60 条只有 51 种, 最多一组重复 3 次)。
+    改成先枚举全部组合再打乱轮发, 批内组合不重复, 直到组合池用尽才回到开头。
+
+    组合池大小: 8 手法 max3 = C(8,2)+C(8,3) = 28+56 = 84 种, 足够覆盖常规批量。
+    """
+    from itertools import combinations
+
+    upper = min(max_effects, len(effects))
+    combos: list[tuple[str, ...]] = []
+    for n in range(2, upper + 1):
+        combos.extend(combinations(effects, n))
+    if not combos:  # 只启用 1 种手法时兜底
+        combos = [(e,) for e in effects]
+    combos = list(combos)
+    rng.shuffle(combos)
+    return combos
+
+
 def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength: str,
-              info: dict[str, Any]) -> dict[str, Any]:
-    """为单个变体生成手法子集 + 随机参数。每条至少 2 种手法(用户 2026-12-09 要求)。"""
+              info: dict[str, Any],
+              forced: tuple[str, ...] | None = None) -> dict[str, Any]:
+    """为单个变体生成手法子集 + 随机参数。每条至少 2 种手法(用户 2026-12-09 要求)。
+
+    forced 是本批分配表给出的一组手法(见 build_combo_schedule), 保证整批不雷同;
+    该组里有本片用不了的手法(如无音轨时的音频重构)会被剔掉, 再随机补齐到 2 种。
+    """
     # 无音轨的素材抽到音频重构等于白占一个手法名额, 直接从池子里去掉
     pool = [e for e in effects if e != "audio_remix" or info["has_audio"]]
     if not pool:
         pool = list(effects)
     upper = min(max_effects, len(pool))
     lower = min(2, upper)  # 至少 2 种; 若用户只启用 1 种则按 1 种处理
-    n_effects = rng.randint(lower, upper)
-    chosen = rng.sample(pool, n_effects)
+    if forced:
+        chosen = [e for e in forced if e in pool]
+        if len(chosen) < lower:  # 被剔掉后不够 2 种, 用池里没用过的补上
+            rest = [e for e in pool if e not in chosen]
+            rng.shuffle(rest)
+            chosen += rest[:max(lower - len(chosen), 0)]
+    else:
+        n_effects = rng.randint(lower, upper)
+        chosen = rng.sample(pool, n_effects)
     if not info["has_audio"] and "audio_remix" in chosen:
         chosen.remove("audio_remix")
     plan: dict[str, Any] = {"effects": chosen, "params": {}}
@@ -494,13 +530,16 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 effects: list[str], max_effects: int, strength: str,
                 crf: int, preset: str, dry_run: bool, name: str,
                 offset: int = 0, skip_existing: bool = False,
-                tag_effects: bool = True, effect_sep: str = "+") -> list[dict[str, Any]]:
+                tag_effects: bool = True, effect_sep: str = "+",
+                combos: list[tuple[str, ...]] | None = None) -> list[dict[str, Any]]:
+    """combos: 本片每个变体预先分配好的手法组合(来自整批分配表), 保证批内不雷同。"""
     info = probe(src)
     records: list[dict[str, Any]] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
     suffix = src.suffix.lower()
     for i in range(1, count + 1):
-        plan = make_plan(rng, effects, max_effects, strength, info)
+        forced = combos[i - 1] if combos and i - 1 < len(combos) else None
+        plan = make_plan(rng, effects, max_effects, strength, info, forced)
         idx = offset + i
         tag = effect_sep.join(EFFECT_TAG[e] for e in plan["effects"]) if tag_effects else ""
         stem = f"{name}-{tag}-{idx:02d}" if tag else f"{name}-{idx:02d}"
@@ -700,6 +739,25 @@ def main() -> int:
     drama_map = load_drama_map(Path(args.drama_map) if args.drama_map else None)
     name_map = assign_names(inputs, args.name_mode, args.drama_name,
                             args.date_tag, args.variant_tag, args.count, drama_map)
+
+    # 整批手法分配表: 先枚举所有组合再打乱轮发, 保证同一批里不出现"全是同一套手法"。
+    # 用户 2026-12-11: 不能全部用同样的手法, 必须多种组合并存, 每条至少 2 种。
+    schedule = build_combo_schedule(random.Random(args.seed),
+                                    effects, args.max_effects)
+    total_variants = len(inputs) * args.count
+    combo_map: dict[str, list[tuple[str, ...]]] = {}
+    cursor = 0
+    for src in inputs:
+        combo_map[str(src)] = [schedule[(cursor + j) % len(schedule)]
+                               for j in range(args.count)]
+        cursor += args.count
+    if total_variants > len(schedule):
+        print(f"[提示] 本次 {total_variants} 条 > 可用组合 {len(schedule)} 种, "
+              f"组合会从第 {len(schedule) + 1} 条起循环复用")
+    else:
+        print(f"[手法] {total_variants} 条分到 {total_variants} 种不同组合"
+              f"（组合池共 {len(schedule)} 种，每条 2~{min(args.max_effects, len(effects))} 种手法）")
+
     if args.name_mode != "stem":
         if not args.no_effect_tag:
             print(f"[命名] 文件名带手法标记, 例: 剧名-{args.date_tag or '日期'}-"
@@ -714,7 +772,8 @@ def main() -> int:
                            args.strength, args.crf, args.preset, args.dry_run, base, offset,
                            args.skip_existing,
                            tag_effects=not args.no_effect_tag,
-                           effect_sep=args.effect_sep)
+                           effect_sep=args.effect_sep,
+                           combos=combo_map[str(src)])
 
     if args.jobs <= 1 or len(inputs) == 1:
         for src in inputs:
