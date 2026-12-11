@@ -23,6 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FISSION = HERE / "video_fission.py"
 ORGANIZE = HERE / "organize_by_drama.py"
+CLASSIFY = HERE / "classify_by_language.py"
 
 
 def main() -> int:
@@ -41,9 +42,16 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=2, help="并行源视频数(默认2)")
     ap.add_argument("--crf", type=int, default=23, help="画质(默认23)")
     ap.add_argument("--no-organize", action="store_true", help="只裂变, 不按剧名整理")
+    ap.add_argument("--drama-map", default=None,
+                    help="按文件指定剧名的 JSON 映射, 形如 {\"源文件名\": \"剧名\"}; "
+                         "用于文件名里没有剧名的素材, 避免生成碎文件夹")
     ap.add_argument("--dry-run", action="store_true", help="只打印命令, 不执行")
     ap.add_argument("--skip-existing", action="store_true",
                     help="断点续跑: 目标已存在且有效则跳过(大批量必用)")
+    ap.add_argument("--classify-lang", action="store_true",
+                    help="第3步: 按语种(印尼语/泰语/英语…)把成片分进子文件夹, 本地ASR识别")
+    ap.add_argument("--lang-default", default=None,
+                    help="配合 --classify-lang: 证据不足时的兜底语种, 如 印尼语")
     args = ap.parse_args()
 
     out = Path(args.output_dir)
@@ -59,6 +67,8 @@ def main() -> int:
         cmd += ["--seed", str(args.seed)]
     if args.effects:
         cmd += ["--effects", args.effects]
+    if args.drama_map:
+        cmd += ["--drama-map", args.drama_map]
     if args.dry_run:
         cmd += ["--dry-run"]
     if args.skip_existing:
@@ -81,6 +91,21 @@ def main() -> int:
     if cp2.returncode != 0:
         print("[错误] 整理失败", file=sys.stderr)
         return cp2.returncode
+
+    # 步骤3(可选): 按语种归档
+    if not args.classify_lang:
+        print("全部完成。")
+        return 0
+    print("[步骤3/3] 按语种归档中（本地 ASR 识别）...")
+    cmd3 = [sys.executable, str(CLASSIFY), str(out), "--apply", "--recursive"]
+    if args.lang_default:
+        cmd3 += ["--default-lang", args.lang_default]
+    if args.dry_run:  # classify 默认就是只出报告, 去掉 --apply 即可
+        cmd3 = [c for c in cmd3 if c != "--apply"]
+    cp3 = subprocess.run(cmd3)
+    if cp3.returncode != 0:
+        print("[错误] 语种归档失败", file=sys.stderr)
+        return cp3.returncode
     print("全部完成。")
     return 0
 

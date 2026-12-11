@@ -465,20 +465,50 @@ def extract_drama(filename: str) -> str:
     return normalize_name(stem)
 
 
+def load_drama_map(path: Path | None) -> dict[str, str]:
+    """读取按文件指定剧名的映射, 返回 {源文件名: 剧名}。
+
+    用途: 文件名里没有剧名(如 黄楚楚-<哈希>.mp4、ETop-drama-1208-14.mp4)时,
+    靠自动提取会生成一堆碎文件夹, 由用户给出归并规则。
+    key 支持完整文件名(含扩展名)或不含扩展名的 stem。
+    """
+    if not path:
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"[错误] 剧名映射文件无法读取: {path} ({exc})")
+    mapping: dict[str, str] = {}
+    for k, v in data.items():
+        if not isinstance(v, str) or not v.strip():
+            continue
+        mapping[k] = normalize_name(v)
+        mapping[Path(k).stem] = normalize_name(v)
+    return mapping
+
+
 def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
-                 date_tag: str, variant_tag: str, count: int) -> dict[str, tuple[str, int]]:
+                 date_tag: str, variant_tag: str, count: int,
+                 drama_map: dict[str, str] | None = None) -> dict[str, tuple[str, int]]:
     """为每个源文件生成 (输出基名, 起始编号偏移)。
 
     返回 {源文件绝对路径: (基名, offset)}。offset 让同一剧名的多条素材
     裂变编号连续累加: 第 1 条素材 -01..-05, 第 2 条 -06..-10, 依此类推。
+    剧名优先级: drama_map(按文件名) > drama_name > 自动提取。
     """
     names: dict[str, tuple[str, int]] = {}
     drama_offsets: dict[str, int] = {}
+    dmap = drama_map or {}
 
     if name_mode == "drama":
         for src in inputs:
-            drama = (normalize_name(drama_name) if drama_name is not None
-                     else extract_drama(src.name))
+            mapped = dmap.get(src.name) or dmap.get(src.stem)
+            if mapped:
+                drama = mapped
+            elif drama_name is not None:
+                drama = normalize_name(drama_name)
+            else:
+                drama = extract_drama(src.name)
             base = f"{drama}-{date_tag}-{variant_tag}"
             offset = drama_offsets.get(drama, 0)
             names[str(src)] = (base, offset)
@@ -521,6 +551,9 @@ def main() -> int:
     ap.add_argument("--name-mode", choices=["stem", "drama", "custom"], default="stem",
                     help="命名模式: stem=源文件名(默认) / drama=每条素材按自身剧名 / custom=统一用 --drama-name")
     ap.add_argument("--drama-name", default=None, help="自定义剧名(用于 custom, 或覆盖 drama 模式的提取结果)")
+    ap.add_argument("--drama-map", default=None,
+                    help="按文件指定剧名的 JSON 映射文件, 形如 {\"源文件名\": \"剧名\"}; "
+                         "优先级高于 --drama-name 和自动提取")
     ap.add_argument("--date-tag", default="", help="命名中的日期段, 如 261209")
     ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
     args = ap.parse_args()
@@ -558,8 +591,9 @@ def main() -> int:
     out_dir = Path(args.output_dir)
     all_records: dict[str, list[dict[str, Any]]] = {}
     # 命名按顺序预先分配, 保证同剧名素材编号连续且不重复(与并行无关)
+    drama_map = load_drama_map(Path(args.drama_map) if args.drama_map else None)
     name_map = assign_names(inputs, args.name_mode, args.drama_name,
-                            args.date_tag, args.variant_tag, args.count)
+                            args.date_tag, args.variant_tag, args.count, drama_map)
     if args.name_mode != "stem":
         for src in inputs:
             base, offset = name_map[str(src)]

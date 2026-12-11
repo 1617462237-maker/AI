@@ -1,6 +1,6 @@
 ---
 name: video-fission-derivative
-description: 视频裂变衍生（唯一正式版 v2.3）一条龙。当用户要把一条或多条视频批量裂变成多个差异化副本，并按剧名自动归入文件夹时使用。默认 8 种手法随机组合（画面锐化、缩放画面、视频加速、随机抽帧、掐头去尾、智能调色、噪点注入、音频重构），另有可选的「开头钩子」需显式点名（会改时长）；覆盖像素、时序、颜色、音频、结构五个层面，调色幅度按原片 ±10% 封顶，不含动感扫光。命名格式为「剧名-日期-标识-序号」，剧名里的空格就是空格（下划线一律还原，不用符号替代），裂变后按剧名建文件夹整理。整理环节不备份，支持断点续跑。触发词：视频裂变衍生、裂变N条、批量生成不同版本、按剧名整理视频、去重伪原创视频、一鱼多吃。
+description: 视频裂变衍生（唯一正式版 v2.4）一条龙。当用户要把一条或多条视频批量裂变成多个差异化副本，并按剧名自动归入文件夹时使用。默认 8 种手法随机组合（画面锐化、缩放画面、视频加速、随机抽帧、掐头去尾、智能调色、噪点注入、音频重构），另有可选的「开头钩子」需显式点名（会改时长）；覆盖像素、时序、颜色、音频、结构五个层面，调色幅度按原片 ±10% 封顶，不含动感扫光。命名格式为「剧名-日期-标识-序号」，剧名里的空格就是空格（下划线一律还原，不用符号替代），裂变后按剧名建文件夹整理。整理环节不备份，支持断点续跑。并内置本地语种识别（whisper.cpp 离线转写），可把成片按印尼语/泰语/英语/西班牙语等语种自动分进子文件夹，不联网不上传。触发词：视频裂变衍生、裂变N条、批量生成不同版本、按剧名整理视频、去重伪原创视频、一鱼多吃、按语种分类、分语种归档、这是什么语种、语言分类。
 agent_created: true
 ---
 
@@ -11,7 +11,9 @@ agent_created: true
 
 ## 本版定位
 
-这是唯一正式版 **v2.3（2026-12-11 定版）**。旧版（v1 七手法含调色、v2.0 六手法含动感扫光、v2.1 命名带下划线、v2.2 无音频层、前身 video-random-fission）都已淘汰，不要再找它们。
+这是唯一正式版 **v2.4（2026-12-11 定版）**。旧版（v1 七手法含调色、v2.0 六手法含动感扫光、v2.1 命名带下划线、v2.2 无音频层、v2.3 无语言层、前身 video-random-fission）都已淘汰，不要再找它们。
+
+v2.4 相对 v2.3 只加了一件事：**本地语种识别与归档**。用 Vibe 自带的 `vibe-server.exe`（whisper.cpp 内核，`%LOCALAPPDATA%\vibe\`）把成片音轨转写成文字，再判语种，自动分进「印尼语 / 泰语 / 英语 / 西班牙语 …」子文件夹。识别全程本地，不联网、不调 API。详见 `references/language-detection.md`。
 
 v2.3 相对 v2.2 补上了音频层与噪声层（用户 2026-12-11 要求"把网上查到的其余手法全部并进来"）：
 - 默认 8 种手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 智能调色 / **噪点注入** / **音频重构**。
@@ -32,7 +34,9 @@ v2.3 相对 v2.2 补上了音频层与噪声层（用户 2026-12-11 要求"把�
 ## 前置检查
 
 1. 确认 `ffmpeg` 和 `ffprobe` 可用（`ffmpeg -version`）。不可用则提示用户安装，不要自行安装系统软件。
-2. 手法所需滤镜：`unsharp scale crop setpts atempo select trim atrim eq noise
+2. 要做**语种归档**时，确认 `%LOCALAPPDATA%\vibe\vibe-server.exe` 和 `ggml-*.bin` 模型在位
+   （模型默认在 `C://Users//<你>//whispercpp//`，脚本自动找；缺模型会给出 `vibe-server pull` 的补法）。
+3. 手法所需滤镜：`unsharp scale crop setpts atempo select trim atrim eq noise
    equalizer aecho anoisesrc asetrate aresample amix alimiter`（ffmpeg ≥5.1，
    因为 `amix` 需要 `normalize=0`；本机 9.0.2 已满足）。
 
@@ -84,6 +88,8 @@ pipeline 依次做两件事：
 - `--dry-run`：只打印命令不执行
 - `--skip-existing`：断点续跑，目标文件已存在且能正常解码就跳过（大批量分次跑、或中途中断后接着跑必用）
   （pipeline 已把此参数透传给裂变引擎，一条龙也能续跑）
+- `--classify-lang`：第 3 步按语种归档（本地 ASR 识别，见下）
+- `--lang-default 印尼语`：配合 `--classify-lang`，证据不足时的兜底语种
 
 若只需裂变、不需按剧名整理，可直接调 `scripts/video_fission.py`，支持上面所有选项。
 
@@ -122,6 +128,28 @@ python <skill目录>/scripts/normalize_names.py <导出目录>            # 执�
 
 只改视频/字幕文件与文件夹名，不动 `fission_manifest.json` 本身，改完把清单里的 `output` 路径同步成新名。
 
+### 第 4 步（可选）：按语种归档
+
+一批素材里混着印尼语、泰语、西班牙语时，先出报告再动文件：
+
+```bash
+python <skill目录>/scripts/classify_by_language.py <成片目录>                    # 只出报告, 不动文件
+python <skill目录>/scripts/classify_by_language.py <成片目录> --apply            # 确认后归档(移动)
+python <skill目录>/scripts/classify_by_language.py <成片目录> --apply --default-lang 印尼语
+python <skill目录>/scripts/classify_by_language.py <某个.mp4>                    # 单条试判
+```
+
+也可以在一条龙里带上：`pipeline.py ... --classify-lang --lang-default 印尼语`。
+
+规则（细节见 `references/language-detection.md`）：
+- 判定顺序：**字形优先**（泰/中/日/韩/阿/俄/高棉/缅甸…）→ 越南语声调符 → 拉丁词典打分（英/西/葡/印尼/马来/越/法/德）
+- **印尼语 vs 马来语**：两门语言共用 70%+ 词汇，只按语族定论。除非马来语专属词够硬
+  （`tak/kerana/boleh/wang/filem/pautan/isteri…` 得分 ≥3 且高于印尼语 1.3 倍），否则**一律算印尼语**（用户 2026-12-11 口径）
+- 静音封面、纯 BGM、只有一句台词的素材判 `未识别`，**不硬猜**；要结果就加 `--default-lang`，报告里 method 会标 `no-speech` / `low-conf->default`
+- 已在 `印尼语/`、`印尼语-xxx/` 里的文件自动跳过；默认 dry-run，`--apply` 才动，默认移动、`--copy` 改复制；重名自动加 ` (1)`
+- 归档根目录会留两个文件：`.lang_cache.json`（判定缓存）、`language_report.json`（含每条转写前 300 字，抽查复核用）
+- `.lang_cache.json` 按 `文件名|大小|mtime` 缓存，同一批重跑只算新文件
+
 ## 关键约束
 
 - **调色幅度硬限 ±10%**：亮度按原片平均亮度折算相对比例（暗片不会被提亮过头），不得超出；每条视频仍必须至少 2 种手法
@@ -135,6 +163,8 @@ python <skill目录>/scripts/normalize_names.py <导出目录>            # 执�
   对 30~120 秒的片子单条要十几分钟，批量不现实。网上把这招吹得很神，但它不适合本 skill 的批量场景
 - **不做镜像/加边框/加滤镜**：这些 2023 年就被平台判重算法覆盖，纯属心理安慰，且镜像会让文字反写
 - **空格就是空格**：文件名和文件夹名里不得用下划线或其他符号代替空格，统一走 `naming.normalize_name`
+- **语种只判语族、不硬猜**：印尼语/马来语共用词汇太多，没有马来语专属词就当印尼语；纯音乐封面判 `未识别`，
+  除非显式给了 `--default-lang`。语种结论必须能回溯到转写文本（报告里有），不接受"看着像"
 - **整理不备份**：按用户要求，整理环节直接移动源文件，不做备份副本。
   移动采用每批 ≤10 个、逐批核验（源文件消失 + 目标存在 + 大小一致），出错即停。
 - 不覆盖源文件：裂变输出写入独立新目录；整理只在新目录内移动
@@ -151,5 +181,8 @@ python <skill目录>/scripts/normalize_names.py <导出目录>            # 执�
 - `scripts/organize_by_drama.py`：按剧名整理（无备份，分批核验，同时规范化文件名）
 - `scripts/normalize_names.py`：已有批次的一次性改名工具（把下划线统一成空格）
 - `scripts/fix_color_luma.py`：调色亮度体检 + 闭环修正（含调色批次必跑）
+- `scripts/langid.py`：本地语种识别内核（抽音轨 → vibe-server 转写 → 字形/词典打分），可单独 `python langid.py <文件>` 自测
+- `scripts/classify_by_language.py`：按语种归档（默认只出报告，`--apply` 才移动/复制）
 - `references/ffmpeg-recipes.md`：各手法的命令、参数边界、音画同步原则与坑
 - `references/platform-detection.md`：平台六层判重原理与各手法的实际覆盖层，判断"值不值得加"时看它
+- `references/language-detection.md`：语种识别的工具链、判定顺序、印尼/马来拆分规则、阈值、采样与踩过的坑
