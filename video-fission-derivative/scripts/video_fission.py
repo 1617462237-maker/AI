@@ -436,10 +436,21 @@ def extract_drama(filename: str) -> str:
     Recognized Me 无连字符)时可正确处理; 若第 3 段是语种Repeat则回退。
     小剧场 (1).mp4 这类无分段名返回 '小剧场'。
 
+    兜底（2026-12-11 补）:
+      - 上传人-drama-<编号>-...  -> 'drama-<编号>'（原逻辑会退化成纯数字文件夹）
+      - 上传人-<32位哈希>.mp4    -> '上传人-哈希前8位'（避免整串哈希当文件夹名）
+      - 第 3 段是纯数字且后面找不到剧名段 -> 回退第 2 段（drama），再不行用 上传人 + 前 8 位
+
     返回前统一过 normalize_name: 剧名里的下划线还原为空格。
     """
     stem = Path(filename).stem
     parts = [p.strip() for p in stem.split("-") if p.strip()]
+    # 上传人-drama-<编号>-...: 剧名就是 drama-<编号>
+    if len(parts) >= 3 and parts[1].lower() == "drama" and parts[2].isdigit():
+        return normalize_name(f"drama-{parts[2]}")
+    # 上传人-<32位哈希>: 用 上传人-哈希前8位
+    if len(parts) == 2 and re.fullmatch(r"[0-9a-fA-F]{32}", parts[1]):
+        return normalize_name(f"{parts[0]}-{parts[1][:8]}")
     if len(parts) >= 3:
         drama = parts[2]
         # 第 3 段若是日期/语种等元数据, 继续往后找第一个像剧名的段
