@@ -13,6 +13,7 @@ organize_by_drama.py -- 按剧名把裂变成品整理进子文件夹
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -24,6 +25,43 @@ from naming import MANIFEST, apply_manifest, normalize_filename, normalize_name
 # 剧名-<6位日期>-<标识>-<序号>.mp4  例: Gorda_y_Traicionada-261209-视频裂变衍生-SYY-01.mp4
 DEFAULT_PATTERN = r"^(.+?)-\d{6}-.+-(\d+)\.mp4$"
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
+
+
+def apply_moves(manifest_path: Path, root: Path) -> int:
+    """按文件实际位置把清单里的 output 改到 <剧名>/<文件名>，返回更新条数。
+
+    清单里记的是整理前的平铺绝对路径；整理会把文件挪进剧名子文件夹，
+    不修就会出现“清单里 185 条全部找不到实际文件”。按文件名索引实际位置最稳。
+    """
+    if not manifest_path.exists():
+        return 0
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        print(f"[警告] 清单无法解析, 跳过同步: {manifest_path}")
+        return 0
+
+    index: dict[str, Path] = {}
+    for sub in root.iterdir():
+        if sub.is_dir():
+            for f in sub.iterdir():
+                if f.is_file():
+                    index.setdefault(f.name, f)
+
+    n = 0
+    for records in data.values():
+        for r in records:
+            if not isinstance(r, dict) or "output" not in r:
+                continue
+            name = Path(str(r["output"]).replace("\\", "/")).name
+            real = index.get(name)
+            if real is not None and str(real) != r["output"]:
+                r["output"] = str(real)
+                n += 1
+    if n:
+        manifest_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return n
 
 
 def parse_drama(name: str, pattern: str) -> str | None:
@@ -112,6 +150,11 @@ def organize(root: Path, pattern: str, batch_size: int, dry_run: bool) -> int:
                 flush()
     if pending:
         flush()
+
+    # 清单里的 output 记的是整理前的平铺路径，移动后要改到 <剧名>/ 下
+    n = apply_moves(root / MANIFEST, root)
+    if n:
+        print(f"清单已同步: {MANIFEST} 更新 {n} 条 output 路径")
 
     if mapping:
         n = apply_manifest(root / MANIFEST, mapping)
