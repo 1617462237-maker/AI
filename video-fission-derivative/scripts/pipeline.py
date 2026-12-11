@@ -73,7 +73,7 @@ def main() -> int:
         cmd += ["--dry-run"]
     if args.skip_existing:
         cmd += ["--skip-existing"]
-    print("[步骤1/2] 裂变中...")
+    print("[步骤1/3] 裂变中...")
     cp = subprocess.run(cmd)
     if cp.returncode != 0:
         print("[错误] 裂变失败, 中止", file=sys.stderr)
@@ -82,15 +82,17 @@ def main() -> int:
     # 步骤2: 按剧名整理（不备份）
     if args.no_organize:
         print("[跳过] 按用户参数不整理")
-        return 0
-    print("[步骤2/2] 按剧名整理中（不备份）...")
-    cmd2 = [sys.executable, str(ORGANIZE), str(out), "--batch-size", "10"]
-    if args.dry_run:
-        cmd2 += ["--dry-run"]
-    cp2 = subprocess.run(cmd2)
-    if cp2.returncode != 0:
-        print("[错误] 整理失败", file=sys.stderr)
-        return cp2.returncode
+        if not args.classify_lang:
+            return 0
+    else:
+        print("[步骤2/3] 按剧名整理中（不备份）...")
+        cmd2 = [sys.executable, str(ORGANIZE), str(out), "--batch-size", "10"]
+        if args.dry_run:
+            cmd2 += ["--dry-run"]
+        cp2 = subprocess.run(cmd2)
+        if cp2.returncode != 0:
+            print("[错误] 整理失败", file=sys.stderr)
+            return cp2.returncode
 
     # 步骤3(可选): 按语种归档
     if not args.classify_lang:
