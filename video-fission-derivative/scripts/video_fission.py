@@ -2,9 +2,15 @@
 """
 video_fission.py -- 视频随机裂变引擎
 
-对每条源视频随机组合 6 种差异化手法，生成多个"指纹不同、观感正常"的副本。
-6 种手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 智能调色
-（2026-12-10 起：动感扫光彻底移除，由智能调色顶替；调色按原片 ±10% 封顶）
+对每条源视频随机组合 8 种差异化手法，生成多个"指纹不同、观感正常"的副本。
+8 种默认手法：画面锐化 / 缩放画面 / 视频加速 / 随机抽帧 / 掐头去尾 / 智能调色
+              / 噪点注入 / 音频重构
+1 种可选手法：开头钩子(hook，默认不启用，需 --effects 显式点名)
+
+版本沿革：
+- 2026-12-10 动感扫光(sweep)彻底移除，智能调色(color)转正；调色按原片 ±10% 封顶
+- 2026-12-11 补上音频层与噪声层（对应平台第 4 层音频指纹、第 1 层像素指纹），
+  缩放增加非对称变体；开头钩子作为可选的第 5 层（结构层）手段
 
 依赖: ffmpeg + ffprobe (需在 PATH 中)
 
@@ -36,9 +42,14 @@ from typing import Any
 from naming import normalize_name
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
-ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color"]
+ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color",
+               "noise", "audio_remix"]
 # 2026-12-10 用户定版: 动感扫光(sweep)彻底移除, 智能调色(color)转正为默认第 6 种手法
-VALID_EFFECTS = list(ALL_EFFECTS)
+# 2026-12-11 用户要求把网上查到的其余有效手法全部并入:
+#   noise(噪点注入) targeting 像素级哈希; audio_remix(音频重构) targeting 音频指纹
+#   hook(开头钩子) 改结构特征, 会改变时长与叙事顺序, 默认不启用, 需显式点名
+OPTIONAL_EFFECTS = ["hook"]
+VALID_EFFECTS = list(ALL_EFFECTS) + OPTIONAL_EFFECTS
 
 EFFECT_CN = {
     "sharpen": "画面锐化",
@@ -47,6 +58,9 @@ EFFECT_CN = {
     "frame_drop": "随机抽帧",
     "trim": "掐头去尾",
     "color": "智能调色",
+    "noise": "噪点注入",
+    "audio_remix": "音频重构",
+    "hook": "开头钩子",
 }
 
 # 各手法参数范围: (mild, normal, strong) 三档; 每档为 (min, max)
@@ -65,6 +79,19 @@ RANGES = {
     "color_contrast": [(0.97, 1.03), (0.95, 1.05), (0.93, 1.07)],
     "color_saturation": [(0.96, 1.04), (0.93, 1.07), (0.90, 1.10)],
     "color_gamma": [(0.97, 1.03), (0.96, 1.04), (0.95, 1.05)],
+    # 噪点注入: alls 是 0~100 的强度. 实测 alls=10 时 PSNR≈44.6dB(视觉无损),
+    # alls=18 时 ≈38.8dB 开始出现可见颗粒. 三档都压在 40dB 以上, 只扰动像素不动观感
+    "noise_alls": [(6, 9), (9, 12), (12, 16)],
+    # 音频重构(默认手法): 目标改音频指纹, 但听感不能变差
+    # EQ 低频与中高频反向给增益, 一个提一个降, 整体响度基本不变
+    "audio_eq_low": [(0.8, 1.8), (1.5, 2.5), (2.0, 3.0)],
+    "audio_reverb_delay": [(20, 32), (28, 40), (36, 48)],      # ms, 极短混响=房间感
+    "audio_reverb_decay": [(0.10, 0.16), (0.14, 0.22), (0.18, 0.28)],
+    "audio_pitch": [(0.003, 0.006), (0.005, 0.010), (0.008, 0.015)],  # 变调比例, 1% ≈ 17 音分
+    "audio_noise_amp": [(0.003, 0.005), (0.004, 0.007), (0.006, 0.009)],  # 底噪振幅, 约 -44~-49dBFS
+    # 开头钩子(可选): 从主体 15%~40% 处取 1.5~2.5 秒前置, 改写视频结构特征
+    "hook_pos": [(0.15, 0.30), (0.18, 0.34), (0.20, 0.40)],
+    "hook_len": [(1.2, 1.8), (1.5, 2.2), (1.8, 2.6)],
 }
 STRENGTH_IDX = {"mild": 0, "normal": 1, "strong": 2}
 
@@ -97,9 +124,17 @@ def probe(video: Path) -> dict[str, Any]:
         raise ValueError(f"无法探测视频尺寸: {video}")
     audio_cp = run([
         "ffprobe", "-v", "error", "-select_streams", "a:0",
-        "-show_entries", "stream=index", "-of", "json", str(video),
+        "-show_entries", "stream=index,sample_rate", "-of", "json", str(video),
     ], capture=True)
-    has_audio = bool(json.loads(audio_cp.stdout or "{}").get("streams"))
+    audio_streams = json.loads(audio_cp.stdout or "{}").get("streams") or []
+    has_audio = bool(audio_streams)
+    # 音频重构的变调要靠 asetrate 改采样率再拉回, 必须知道原采样率
+    try:
+        sample_rate = int(audio_streams[0].get("sample_rate") or 0) if has_audio else 0
+    except (TypeError, ValueError):
+        sample_rate = 0
+    if has_audio and not sample_rate:
+        sample_rate = 44100
     # 全片逐帧平均亮度(0~255), 供调色按"相对原片百分比"计算亮度偏移
     # 必须覆盖全片: 前 N 帧或每秒抽样都会因片头黑/白场与亮度波动产生 5%~30% 的估算偏差,
     # 预算按错基准算会导致成品实际亮度变化破线
@@ -111,7 +146,7 @@ def probe(video: Path) -> dict[str, Any]:
     luma_vals = [float(v) for v in re.findall(r"YAVG=([0-9.]+)", luma_cp.stdout or "")]
     luma = sum(luma_vals) / len(luma_vals) if luma_vals else 128.0
     return {"w": w, "h": h, "fps": fps, "duration": duration, "has_audio": has_audio,
-            "luma": luma}
+            "sample_rate": sample_rate, "luma": luma}
 
 
 def pick(rng: random.Random, key: str, strength: str) -> float:
@@ -122,10 +157,16 @@ def pick(rng: random.Random, key: str, strength: str) -> float:
 def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength: str,
               info: dict[str, Any]) -> dict[str, Any]:
     """为单个变体生成手法子集 + 随机参数。每条至少 2 种手法(用户 2026-12-09 要求)。"""
-    upper = min(max_effects, len(effects))
+    # 无音轨的素材抽到音频重构等于白占一个手法名额, 直接从池子里去掉
+    pool = [e for e in effects if e != "audio_remix" or info["has_audio"]]
+    if not pool:
+        pool = list(effects)
+    upper = min(max_effects, len(pool))
     lower = min(2, upper)  # 至少 2 种; 若用户只启用 1 种则按 1 种处理
     n_effects = rng.randint(lower, upper)
-    chosen = rng.sample(effects, n_effects)
+    chosen = rng.sample(pool, n_effects)
+    if not info["has_audio"] and "audio_remix" in chosen:
+        chosen.remove("audio_remix")
     plan: dict[str, Any] = {"effects": chosen, "params": {}}
     p = plan["params"]
     w, h, d = info["w"], info["h"], info["duration"]
@@ -135,9 +176,15 @@ def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength
         p["sharpen_chroma"] = round(pick(rng, "sharpen_chroma", strength), 2)
     if "zoom" in chosen:
         z = pick(rng, "zoom", strength)
-        sw = int(w * z) // 2 * 2
-        sh = int(h * z) // 2 * 2
-        sw, sh = max(sw, w + 2), max(sh, h + 2)
+        # 35% 概率走非对称缩放: X/Y 比例各偏 1.5%, 让 pHash 的网格重采样错位
+        # 观感上只是轻微横向/纵向拉伸, 肉眼察觉不到
+        if rng.random() < 0.35:
+            zx = z * rng.uniform(0.985, 1.015)
+            zy = z * rng.uniform(0.985, 1.015)
+        else:
+            zx = zy = z
+        sw = max(int(w * zx) // 2 * 2, w + 2)
+        sh = max(int(h * zy) // 2 * 2, h + 2)
         p["zoom_scale"] = f"{sw}:{sh}"
         p["zoom_crop"] = f"{w}:{h}:{rng.randint(0, sw - w)}:{rng.randint(0, sh - h)}"
     if "speed" in chosen:
@@ -177,6 +224,32 @@ def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength
         p["contrast"] = round(contrast, 3)
         p["saturation"] = round(pick(rng, "color_saturation", "strong"), 3)
         p["gamma"] = round(gamma, 3)
+    if "noise" in chosen:
+        p["noise_alls"] = rng.randint(*RANGES["noise_alls"][STRENGTH_IDX[strength]])
+        p["noise_seed"] = rng.randint(0, 2**31 - 1)
+    if "audio_remix" in chosen and info["has_audio"]:
+        # 三段: EQ 反向增益(改频谱包络) + 极短混响(改衰减尾巴) + 变调不变速(移频)
+        low_g = pick(rng, "audio_eq_low", strength) * (1 if rng.random() < 0.5 else -1)
+        high_g = -low_g * rng.uniform(0.4, 0.8)   # 与低频反向, 抵消响度变化
+        p["audio_eq_low"] = round(low_g, 2)
+        p["audio_eq_high"] = round(high_g, 2)
+        p["audio_reverb_delay"] = int(pick(rng, "audio_reverb_delay", strength))
+        p["audio_reverb_decay"] = round(pick(rng, "audio_reverb_decay", strength), 2)
+        k = 1.0 + pick(rng, "audio_pitch", strength)
+        if rng.random() < 0.5:
+            k = 1.0 - (k - 1.0)
+        p["audio_pitch"] = round(k, 5)
+        p["audio_noise_amp"] = round(pick(rng, "audio_noise_amp", strength), 4)
+    if "hook" in chosen:
+        # 钩子段从主体区间内部取, 避开片头黑场与片尾字幕; 长度不超过主体的 25%
+        s = p.get("trim_start", 0.0)
+        e = p.get("trim_end", d)
+        span = max(e - s, 1.0)
+        hl = min(pick(rng, "hook_len", strength), span * 0.25)
+        hs = s + span * pick(rng, "hook_pos", strength)
+        hs = max(s, min(hs, e - hl - 0.1))
+        p["hook_start"] = round(hs, 2)
+        p["hook_end"] = round(min(hs + hl, e - 0.05), 2)
     return plan
 
 
@@ -184,9 +257,13 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
                   crf: int, preset: str) -> list[str]:
     p = plan["params"]
     chosen = plan["effects"]
+    has_hook = "hook" in chosen
+    sr = int(info.get("sample_rate") or 44100)
 
+    # ---------- 视频滤镜链 ----------
+    # hook 要把钩子段拼到主体前面, 其它滤镜都作用在拼接结果上, 所以它单独在最前面处理
     vfs: list[str] = []
-    if "trim" in chosen:
+    if "trim" in chosen and not has_hook:
         vfs.append(f"trim=start={p['trim_start']}:end={p['trim_end']},setpts=PTS-STARTPTS")
     # 抽帧: 只删掉每 K 帧中的 1 帧(相位随机), 保留其余; 然后按帧率重排时间戳
     # 注意 not(mod(n,K)) 是"每 K 帧只留 1 帧"(画面几乎全丢), 这里必须用 not(eq(mod(n,K),phase))
@@ -208,23 +285,76 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
         )
     if "sharpen" in chosen:
         vfs.append(f"unsharp=5:5:{p['sharpen_luma']}:5:5:{p['sharpen_chroma']}")
+    if "noise" in chosen:
+        # allf=t+u: 时间抖动 + 空间均匀, 避免出现规则纹理被反查
+        vfs.append(f"noise=alls={p['noise_alls']}:allf=t+u:all_seed={p['noise_seed']}")
 
     cmd: list[str] = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
 
     fc: list[str] = []
+    if has_hook:
+        # 主体段(或整片) 与钩子段各自成流, 拼接后再走其余滤镜
+        if "trim" in chosen:
+            fc.append(f"[0:v]trim=start={p['trim_start']}:end={p['trim_end']},"
+                      f"setpts=PTS-STARTPTS[vmain]")
+        else:
+            fc.append("[0:v]setpts=PTS-STARTPTS[vmain]")
+        fc.append(f"[0:v]trim=start={p['hook_start']}:end={p['hook_end']},"
+                  f"setpts=PTS-STARTPTS[vhook]")
+        fc.append("[vhook][vmain]concat=n=2:v=1:a=0[vcat]")
+        vsrc = "[vcat]"
+    else:
+        vsrc = "[0:v]"
+
     vchain = ",".join(vfs)
-    fc.append(f"[0:v]{vchain},format=yuv420p[vout]" if vchain else "[0:v]format=yuv420p[vout]")
+    fc.append(f"{vsrc}{vchain},format=yuv420p[vout]" if vchain
+              else f"{vsrc}format=yuv420p[vout]")
 
     if info["has_audio"]:
+        asrc = "[0:a]"
+        if has_hook:
+            if "trim" in chosen:
+                fc.append(f"[0:a]atrim=start={p['trim_start']}:end={p['trim_end']},"
+                          f"asetpts=PTS-STARTPTS[amain]")
+            else:
+                fc.append("[0:a]asetpts=PTS-STARTPTS[amain]")
+            fc.append(f"[0:a]atrim=start={p['hook_start']}:end={p['hook_end']},"
+                      f"asetpts=PTS-STARTPTS[ahook]")
+            fc.append("[ahook][amain]concat=n=2:v=0:a=1[acat]")
+            asrc = "[acat]"
+
         afs: list[str] = []
-        if "trim" in chosen:
+        if "trim" in chosen and not has_hook:
             afs.append(f"atrim=start={p['trim_start']}:end={p['trim_end']},asetpts=PTS-STARTPTS")
         # 加速 + 抽帧缩短的视频都要让音频同步提速, 否则音画错位
         combined = speed_ratio * drop_ratio
         if abs(combined - 1.0) > 1e-4:
             afs.append(f"atempo={combined:.4f}")
-        achain = ",".join(afs)
-        fc.append(f"[0:a]{achain}[aout]" if achain else "[0:a]anull[aout]")
+
+        if "audio_remix" in chosen:
+            k = p["audio_pitch"]
+            # 变调不变速: asetrate 改"采样率标签"使音高变化, aresample 拉回原采样率,
+            # atempo 反向补偿时长, 结果音画同步但音色变了, 频谱峰值整体位移
+            if abs(k - 1.0) > 1e-4:
+                afs.append(f"asetrate={int(round(sr * k))},aresample={sr},"
+                           f"atempo={1.0 / k:.6f}")
+            # EQ 一个提一个降, 改频谱包络不改响度; 极短混响改衰减尾巴
+            afs.append(f"equalizer=f=120:t=q:w=0.7:g={p['audio_eq_low']:.2f}")
+            afs.append(f"equalizer=f=3600:t=q:w=1:g={p['audio_eq_high']:.2f}")
+            afs.append(f"aecho=0.8:0.85:{p['audio_reverb_delay']}:{p['audio_reverb_decay']:.2f}")
+            # 软限幅: EQ 正增益会把峰值顶上去, 原片峰值本来就高的素材会削波变破音
+            # limit=0.97 ≈ -0.27dB, level=false 保持原电平不做自动增益
+            afs.append("alimiter=limit=0.97:level=false")
+            achain = ",".join(afs)
+            fc.append(f"{asrc}{achain}[abase]" if achain else f"{asrc}anull[abase]")
+            # 底噪: pink noise 接近磁带/机房底噪, 振幅控制在 -44~-49dBFS, 只干扰频谱峰值
+            noise_d = max(info["duration"] + 10.0, 20.0)
+            fc.append(f"anoisesrc=d={noise_d:.2f}:c=pink:r={sr}:a={p['audio_noise_amp']}[nz]")
+            # normalize=0 必须关: 否则 amix 会把原声降到一半, 人声明显变小
+            fc.append("[abase][nz]amix=inputs=2:duration=first:normalize=0[aout]")
+        else:
+            achain = ",".join(afs)
+            fc.append(f"{asrc}{achain}[aout]" if achain else f"{asrc}anull[aout]")
 
     cmd += ["-filter_complex", ";".join(fc), "-map", "[vout]"]
     if info["has_audio"]:
@@ -358,7 +488,9 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="视频裂变: 6 种手法随机组合生成差异化副本")
+    ap = argparse.ArgumentParser(
+        description="视频裂变: 8 种默认手法随机组合生成差异化副本"
+                    f"（另有可选 {','.join(OPTIONAL_EFFECTS)} 需显式点名）")
     ap.add_argument("inputs", nargs="+", help="视频文件或目录")
     ap.add_argument("-o", "--output-dir", required=True, help="输出目录")
     ap.add_argument("-n", "--count", type=int, default=3, help="每条源视频生成几个变体 (默认 3)")

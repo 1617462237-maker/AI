@@ -33,7 +33,9 @@ def main() -> int:
     ap.add_argument("--date-tag", default="", help="命名中的日期段, 如 261209")
     ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
     ap.add_argument("--seed", type=int, default=None, help="随机种子")
-    ap.add_argument("--effects", default=None, help="启用的手法, 逗号分隔(默认全部6种, 含调色)")
+    ap.add_argument("--effects", default=None,
+                    help="启用的手法, 逗号分隔(默认全部8种, 含调色/噪点/音频重构); "
+                         "另可加 hook(开头钩子, 默认不参与, 会改时长)")
     ap.add_argument("--max-effects", type=int, default=3, help="单条最多叠加手法数(默认3)")
     ap.add_argument("--strength", default="normal", choices=["mild", "normal", "strong"])
     ap.add_argument("--jobs", type=int, default=2, help="并行源视频数(默认2)")
