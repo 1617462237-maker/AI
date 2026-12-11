@@ -22,7 +22,10 @@ video_fission.py -- 视频随机裂变引擎
 
 命名模板:
   默认 {stem}_fission_{i:02d}{ext}
-  提供 --drama-name 时改用 {drama}[(n)]-{date}-{tag}-{i}{ext}，n 为同剧名下素材序号(仅重名时出现)
+  提供 --drama-name 时改用 {drama}-{date}-{variant_tag}-{手法}-{i}.mp4
+  手法短名如 锐化+缩放+调色, 是本条实际抽中的组合(2026-12-11 用户要求写进文件名)
+  例: 东南亚小剧场-261211-视频裂变衍生-SYY-锐化+缩放-调色-01.mp4
+  --no-effect-tag 可关掉手法段
 """
 
 from __future__ import annotations
@@ -61,6 +64,21 @@ EFFECT_CN = {
     "noise": "噪点注入",
     "audio_remix": "音频重构",
     "hook": "开头钩子",
+}
+
+# 2026-12-11 用户要求: 用了什么裂变手法必须写进文件名, 便于投放时一眼区分。
+# 用短名, 避免文件名过长; 多个手法用 effect_sep(默认 +)连接。
+# 例: 东南亚小剧场-261211-视频裂变衍生-SYY-锐化+缩放+调色-01.mp4
+EFFECT_TAG = {
+    "sharpen": "锐化",
+    "zoom": "缩放",
+    "speed": "加速",
+    "frame_drop": "抽帧",
+    "trim": "掐头去尾",
+    "color": "调色",
+    "noise": "噪点",
+    "audio_remix": "音频重构",
+    "hook": "钩子",
 }
 
 # 各手法参数范围: (mild, normal, strong) 三档; 每档为 (min, max)
@@ -395,21 +413,75 @@ def is_valid_video(p: Path) -> bool:
         return False
 
 
+def backfill_reused(old: dict[str, Any], new: dict[str, Any]) -> None:
+    """续跑时 reused 记录只写了 output, 用旧清单里同文件名记录的 effects/params 补回。
+
+    不补的话, 二次 --skip-existing 跑完清单里的手法就丢了, 后面
+    fix_color_luma.py 找不到哪些条做过调色。
+    """
+    index: dict[str, dict[str, Any]] = {}
+    for recs in old.values():
+        for r in recs:
+            if isinstance(r, dict) and "output" in r:
+                index[Path(str(r["output"])).name] = r
+    for recs in new.values():
+        for r in recs:
+            if r.get("status") != "reused" or "effects" in r:
+                continue
+            src_rec = index.get(Path(str(r["output"])).name)
+            if src_rec:
+                if "effects" in src_rec:
+                    r["effects"] = src_rec["effects"]
+                if "params" in src_rec:
+                    r["params"] = src_rec["params"]
+
+
+def find_existing(dst_dir: Path, name: str, idx: int, suffix: str) -> Path | None:
+    """断点续跑时找同编号的已有成品。
+
+    手法标记进了文件名后, 名字不再固定: 换了 seed / 重跑顺序变了, 新算的
+    手法段就和旧文件不同。这里按「前缀 + 编号」兜住, 旧格式(无手法段)也认,
+    避免续跑把同一编号重复生成一遍。
+    """
+    plain = dst_dir / f"{name}-{idx:02d}{suffix}"
+    if is_valid_video(plain):
+        return plain
+    prefix = f"{name}-"
+    tail = f"-{idx:02d}{suffix}"
+    try:
+        names = os.listdir(dst_dir)
+    except OSError:
+        return None
+    for fn in sorted(names):
+        if fn.startswith(prefix) and fn.endswith(tail):
+            p = dst_dir / fn
+            if is_valid_video(p):
+                return p
+    return None
+
+
 def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 effects: list[str], max_effects: int, strength: str,
                 crf: int, preset: str, dry_run: bool, name: str,
-                offset: int = 0, skip_existing: bool = False) -> list[dict[str, Any]]:
+                offset: int = 0, skip_existing: bool = False,
+                tag_effects: bool = True, effect_sep: str = "+") -> list[dict[str, Any]]:
     info = probe(src)
     records: list[dict[str, Any]] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
+    suffix = src.suffix.lower()
     for i in range(1, count + 1):
         plan = make_plan(rng, effects, max_effects, strength, info)
-        dst = dst_dir / f"{name}-{offset + i:02d}{src.suffix.lower()}"
-        # 断点续跑: 已存在且有效则跳过, 不重新生成(清单里标记为复用)
-        if skip_existing and not dry_run and is_valid_video(dst):
-            records.append({"output": str(dst), "status": "reused"})
-            print(f"[跳过] {dst.name} 已存在")
-            continue
+        idx = offset + i
+        tag = effect_sep.join(EFFECT_TAG[e] for e in plan["effects"]) if tag_effects else ""
+        stem = f"{name}-{tag}-{idx:02d}" if tag else f"{name}-{idx:02d}"
+        dst = dst_dir / f"{stem}{suffix}"
+        # 断点续跑: 同编号已有成品则跳过, 不重复生成(清单里标记为复用)
+        if skip_existing and not dry_run:
+            found = find_existing(dst_dir, name, idx, suffix)
+            if found is not None:
+                records.append({"output": str(found), "status": "reused"})
+                print(f"[跳过] {found.name} 已存在")
+                continue
         cmd = build_command(src, dst, plan, info, crf, preset)
         if dry_run:
             print(" ".join(cmd))
@@ -556,6 +628,10 @@ def main() -> int:
                          "优先级高于 --drama-name 和自动提取")
     ap.add_argument("--date-tag", default="", help="命名中的日期段, 如 261209")
     ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
+    ap.add_argument("--no-effect-tag", action="store_true",
+                    help="文件名不带手法标记（默认带, 例: 剧名-261211-视频裂变衍生-SYY-锐化+缩放-01.mp4）")
+    ap.add_argument("--effect-sep", default="+",
+                    help="手法标记之间的连接符（默认 +）")
     args = ap.parse_args()
 
     for exe in ("ffmpeg", "ffprobe"):
@@ -595,6 +671,9 @@ def main() -> int:
     name_map = assign_names(inputs, args.name_mode, args.drama_name,
                             args.date_tag, args.variant_tag, args.count, drama_map)
     if args.name_mode != "stem":
+        if not args.no_effect_tag:
+            print(f"[命名] 文件名带手法标记, 例: 剧名-{args.date_tag or '日期'}-"
+                  f"{args.variant_tag}-锐化{args.effect_sep}缩放-01.mp4")
         for src in inputs:
             base, offset = name_map[str(src)]
             print(f"[命名] {src.name} -> {base}-{offset + 1:02d}..{offset + args.count:02d}")
@@ -603,7 +682,9 @@ def main() -> int:
         base, offset = name_map[str(src)]
         return fission_one(src, out_dir, args.count, r, effects, args.max_effects,
                            args.strength, args.crf, args.preset, args.dry_run, base, offset,
-                           args.skip_existing)
+                           args.skip_existing,
+                           tag_effects=not args.no_effect_tag,
+                           effect_sep=args.effect_sep)
 
     if args.jobs <= 1 or len(inputs) == 1:
         for src in inputs:
@@ -630,6 +711,7 @@ def main() -> int:
                 old = json.loads(manifest.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 old = {}
+        backfill_reused(old, all_records)
         old.update(all_records)
         manifest.write_text(json.dumps(old, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n完成: {sum(len(v) for v in all_records.values())} 个变体 -> {out_dir}")
