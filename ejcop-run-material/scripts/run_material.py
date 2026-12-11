@@ -1,0 +1,346 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""易投跑量素材采集。
+
+日期窗口 -> 素材指标报表 -> 合并消耗 >= 阈值 -> 按单日峰值归目录 -> 素材库按 fileId 精确定位 -> 下载校验 -> 窗口内按文件名去重。
+
+用法示例:
+  python run_material.py --start 2026-12-09 --end 2026-12-11 \
+      --out "C:/苏月圆/0海外/小独家/12.11" --state ./ejcop_state_live.json
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections import defaultdict
+
+BASE = "https://adinte.ejcop.com/prod-api"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+COVER_FID = re.compile(r"/previews/[^/]+/(\d+)/")
+AD_SUFFIX = re.compile(r"(\.(?:mp4|mov|m4v))_\d+$", re.I)
+
+
+# ---------------- HTTP ----------------
+def http_json(url, token, method="GET", payload=None, timeout=90):
+    headers = {"Authorization": "Bearer " + token, "User-Agent": UA, "Accept": "application/json"}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, headers=headers, data=body, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def load_token(args):
+    if args.token:
+        return open(args.token, encoding="utf-8").read().strip()
+    with open(args.state, encoding="utf-8") as f:
+        st = json.load(f)
+    for c in st.get("cookies", []):
+        if c.get("name") == "International-Admin-Token":
+            return c["value"]
+    raise SystemExit("登录态里没有 International-Admin-Token，先跑 scripts/refresh_token.py")
+
+
+# ---------------- 报表 ----------------
+def fetch_day(date_str, token):
+    rows, page = [], 1
+    while True:
+        q = urllib.parse.urlencode({"startDate": date_str, "endDate": date_str, "pageNum": page, "pageSize": 100})
+        data = http_json(BASE + "/ad/tiktok/report/material-metric/list?" + q, token)
+        batch = data.get("rows") or []
+        rows += batch
+        total = data.get("total") or 0
+        if not batch or len(rows) >= total:
+            break
+        page += 1
+    return rows
+
+
+def collect(start, end, token):
+    """按天拉取，返回 {key: agg}，key 优先用素材库 fileId。"""
+    day = dt.date.fromisoformat(start)
+    last = dt.date.fromisoformat(end)
+    agg = {}
+    while day <= last:
+        ds = day.isoformat()
+        rows = fetch_day(ds, token)
+        for r in rows:
+            spend = float(r.get("spend") or 0)
+            if spend <= 0:
+                continue
+            m = COVER_FID.search(r.get("coverUrl") or "")
+            fid = m.group(1) if m else None
+            key = fid or f"name:{r.get('uploadUser')}|{r.get('videoName')}"
+            a = agg.get(key)
+            if not a:
+                a = agg[key] = {
+                    "fileId": fid, "uploadUser": r.get("uploadUser"), "videoName": r.get("videoName"),
+                    "coverUrl": r.get("coverUrl"), "days": {}, "videoId": r.get("videoId"),
+                }
+            a["days"][ds] = round(a["days"].get(ds, 0) + spend, 2)
+            if r.get("coverUrl"):
+                a["coverUrl"] = r["coverUrl"]
+        day += dt.timedelta(days=1)
+    return agg
+
+
+# ---------------- 素材库 ----------------
+def norm_name(name):
+    return AD_SUFFIX.sub(r"\1", name or "")
+
+
+def search_library(keyword, token):
+    q = urllib.parse.urlencode({"parentId": "", "keyword": keyword, "scope": "subtree",
+                                "filesOnly": "true", "pageNum": 1, "pageSize": 50})
+    data = http_json(BASE + "/assets/drive/files?" + q, token)
+    return data.get("rows") or []
+
+
+def resolve_file(item, token):
+    """用 coverUrl 的 fileId 精确定位素材库文件；返回详情 dict 或 None。"""
+    base_name = norm_name(item["videoName"]).rsplit(".", 1)[0]
+    keys = [base_name]
+    if len(base_name) > 24:
+        keys.append(base_name[:24])
+    if len(base_name) > 14:
+        keys.append(base_name[-14:])
+    seen, cands = set(), []
+    for k in keys:
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        for r in search_library(k, token):
+            cands.append(r)
+        if item["fileId"] and any(str(r.get("fileId")) == str(item["fileId"]) for r in cands):
+            break
+    if not cands:
+        return None
+    if item["fileId"]:
+        exact = [r for r in cands if str(r.get("fileId")) == str(item["fileId"])]
+        if exact:
+            return pick(exact)
+        return None
+    same = [r for r in cands if norm_name(r.get("fileName")) == base_name]
+    return pick(same) if same else None
+
+
+def pick(rows):
+    rows = sorted(rows, key=lambda r: r.get("fileSize") or 0)
+    return rows[-1]
+
+
+def file_detail(uid, token):
+    d = http_json(BASE + "/assets/drive/files/" + str(uid), token)
+    return d.get("data") or d.get("rows") or d
+
+
+def target_name(lib, upload_user):
+    fname = lib.get("fileName") or ""
+    ext = (lib.get("extendName") or "").lstrip(".")
+    if ext and not fname.lower().endswith("." + ext.lower()):
+        fname = fname + "." + ext
+    return "%s-%s" % (upload_user or "未知", fname)
+
+
+# ---------------- 下载 ----------------
+def file_md5(path, limit=None):
+    import hashlib
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_same_content(out_root, days, size, md5):
+    """窗口内找同内容文件（先比大小，再比 md5），用于避免同内容换名重复下载。"""
+    if not size:
+        return None
+    for d in days:
+        sub = os.path.join(out_root, d)
+        if not os.path.isdir(sub):
+            continue
+        for f in os.listdir(sub):
+            p = os.path.join(sub, f)
+            if not os.path.isfile(p) or os.path.getsize(p) != size:
+                continue
+            if file_md5(p) == md5:
+                return p
+    return None
+
+
+def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_root=None, days=None):
+    os.makedirs(dest_dir, exist_ok=True)
+    path = os.path.join(dest_dir, expect_name)
+    if os.path.exists(path) and not force:
+        if expect_size and os.path.getsize(path) == expect_size:
+            return "skip", path
+    acc = http_json(BASE + "/assets/drive/files/%s/download-access" % uid, token, method="POST", payload={})
+    url = (acc.get("data") or {}).get("url")
+    if not url:
+        return "fail", "no download url: %s" % json.dumps(acc, ensure_ascii=False)[:160]
+    tmp = path + ".part"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as fo:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                fo.write(chunk)
+        got = os.path.getsize(tmp)
+        with open(tmp, "rb") as f:
+            head = f.read(12)
+        if expect_size and got != expect_size:
+            os.remove(tmp)
+            return "fail", "size %s != %s" % (got, expect_size)
+        if b"ftyp" not in head and expect_name.lower().endswith((".mp4", ".mov", ".m4v")):
+            os.remove(tmp)
+            return "fail", "not a valid mp4"
+        # 同内容换名：窗口里已有这份内容，就不留第二份，把已有的挪到峰值日目录
+        if out_root and days:
+            dup = find_same_content(out_root, days, got, file_md5(tmp))
+            if dup:
+                os.remove(tmp)
+                if os.path.dirname(os.path.abspath(dup)) != os.path.abspath(dest_dir):
+                    shutil.move(dup, os.path.join(dest_dir, os.path.basename(dup)))
+                return "moved", os.path.join(dest_dir, os.path.basename(dup))
+        os.replace(tmp, path)
+        return "done", path
+    except Exception as e:  # noqa: BLE001
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return "fail", str(e)
+
+
+# ---------------- 窗口内查重 ----------------
+def dedupe_window(out_root, days, apply=False):
+    groups = defaultdict(list)
+    for d in days:
+        sub = os.path.join(out_root, d)
+        if not os.path.isdir(sub):
+            continue
+        for f in os.listdir(sub):
+            p = os.path.join(sub, f)
+            if os.path.isfile(p):
+                groups[f].append(p)
+    dups = {k: v for k, v in groups.items() if len(v) > 1}
+    moved = []
+    if apply and dups:
+        q = os.path.join(out_root, "_重复")
+        for name, paths in dups.items():
+            # 保留更新日期目录里的那份
+            paths = sorted(paths, key=lambda p: p, reverse=True)
+            for p in paths[1:]:
+                dst = os.path.join(q, os.path.basename(os.path.dirname(p)), name)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(p, dst)
+                moved.append(dst)
+    return dups, moved
+
+
+# ---------------- 主流程 ----------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--start", required=True)
+    ap.add_argument("--end", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--threshold", type=float, default=100.0)
+    ap.add_argument("--state", default="./ejcop_state_live.json")
+    ap.add_argument("--token", default=None)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--dedupe-apply", action="store_true", help="把窗口内同名重复的旧副本挪到 _重复")
+    ap.add_argument("--manifest", default=None)
+    a = ap.parse_args()
+
+    token = load_token(a)
+    agg = collect(a.start, a.end, token)
+
+    hits = []
+    for a_item in agg.values():
+        total = round(sum(a_item["days"].values()), 2)
+        if total < a.threshold:
+            continue
+        peak_day = max(a_item["days"].items(), key=lambda kv: (kv[1], kv[0]))[0]
+        a_item["total"] = total
+        a_item["peakDay"] = peak_day
+        hits.append(a_item)
+    hits.sort(key=lambda x: -x["total"])
+
+    print("窗口 %s ~ %s  命中 %d 条（合并消耗 >= %g）" % (a.start, a.end, len(hits), a.threshold))
+    for h in hits:
+        print("  %8.2f  %s  %s" % (h["total"], h["peakDay"][5:].replace("-", "."), h["videoName"]))
+
+    if a.dry_run:
+        return
+
+    days_all = []
+    if os.path.isdir(a.out):
+        days_all = sorted(d for d in os.listdir(a.out)
+                          if re.fullmatch(r"\d{2}\.\d{2}", d) and os.path.isdir(os.path.join(a.out, d)))
+
+    stats = {"done": 0, "skip": 0, "moved": 0, "fail": 0}
+    fails, manifest = [], []
+    for h in hits:
+        lib = resolve_file(h, token)
+        if not lib:
+            stats["fail"] += 1
+            fails.append({"name": h["videoName"], "reason": "素材库里按 fileId 找不到"})
+            continue
+        uid = lib.get("userFileId") or lib.get("id")
+        detail = file_detail(uid, token) if uid else lib
+        size = detail.get("fileSize") or lib.get("fileSize")
+        name = target_name(detail, h["uploadUser"])
+        sub = os.path.join(a.out, h["peakDay"][5:].replace("-", "."))
+        status, info = download(uid, token, sub, name, size, force=a.force, out_root=a.out, days=days_all)
+        stats[status] = stats.get(status, 0) + 1
+        if status == "fail":
+            fails.append({"name": name, "reason": info})
+        manifest.append({"file": os.path.basename(info) if status != "fail" else name,
+                         "dir": os.path.basename(sub), "size": size, "spend": h["total"],
+                         "days": h["days"], "peakDay": h["peakDay"], "status": status,
+                         "videoName": h["videoName"], "uploadUser": h["uploadUser"]})
+
+    days = sorted({h["peakDay"][5:].replace("-", ".") for h in hits}) or []
+    dups, moved = dedupe_window(a.out, days_all or days, apply=a.dedupe_apply)
+
+    print("\n新增 %d / 跳过 %d / 迁移 %d / 失败 %d" % (stats.get("done", 0), stats.get("skip", 0),
+                                                     stats.get("moved", 0), stats.get("fail", 0)))
+    for d in days:
+        sub = os.path.join(a.out, d)
+        n = len([f for f in os.listdir(sub) if os.path.isfile(os.path.join(sub, f))]) if os.path.isdir(sub) else 0
+        print("  %s: %d 条" % (d, n))
+    if dups:
+        print("窗口内同名重复 %d 组%s：" % (len(dups), "（已挪到 _重复）" if a.dedupe_apply else ""))
+        for name, paths in dups.items():
+            print("  %s -> %s" % (name, " | ".join(paths)))
+    else:
+        print("窗口内同名重复：0 组")
+    if fails:
+        print("失败明细：")
+        for f in fails:
+            print("  %s  %s" % (f["name"], f["reason"]))
+
+    mp = a.manifest or os.path.join(a.out, "manifest.json")
+    os.makedirs(a.out, exist_ok=True)
+    with open(mp, "w", encoding="utf-8") as f:
+        json.dump({"window": [a.start, a.end], "threshold": a.threshold, "stats": stats,
+                   "items": manifest, "duplicates": list(dups.keys())}, f, ensure_ascii=False, indent=1)
+    print("清单: %s" % mp)
+    if fails:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
