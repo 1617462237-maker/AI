@@ -1,0 +1,9 @@
+# Orca workspace hooks shared with the team.
+# A fresh worktree runs this setup script before agents start.
+scripts:
+  setup: |
+    echo "[orca] preparing worktree $(basename "$PWD")"
+    if [ -f package.json ]; then
+      npm install --no-audit --no-fund || true
+    fi
+    echo "[orca] setup done"
