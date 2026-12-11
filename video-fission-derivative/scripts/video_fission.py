@@ -720,9 +720,13 @@ def main() -> int:
         for src in inputs:
             all_records[str(src)] = task(src, rng)
     else:
+        # 每个源文件的种子必须各自不同: 之前统一用 args.seed, 并行跑整批时
+        # 每条源片拿到的 RNG 状态完全一样, 结果 60 条全是同一个手法组合(实测 2026-12-11),
+        # 等于整批手法雷同、失去去重意义。改成 seed+文件名 派生, 可复现且互不相同。
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {
-                pool.submit(task, src, random.Random(args.seed if args.seed is not None else i)): src
+                pool.submit(task, src, random.Random(
+                    f"{args.seed}:{src.name}" if args.seed is not None else i)): src
                 for i, src in enumerate(inputs)
             }
             for fut in as_completed(futures):
