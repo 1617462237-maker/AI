@@ -54,6 +54,15 @@ ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color",
 OPTIONAL_EFFECTS = ["hook"]
 VALID_EFFECTS = list(ALL_EFFECTS) + OPTIONAL_EFFECTS
 
+# 2026-12-11 用户定: 成片尺寸固定 720x1280, 不跟源片走、不留黑边、不允许非 1 的 SAR。
+# 之前的问题: 1080x1920 的源片裂变后还是 1080x1920; zoom 的 scale+crop 没复位 SAR,
+# 导致大量成片是 720x1280 但 SAR=993:992 / 6021:6016 这种补偿值, 播放器实际显示尺寸不是 720x1280。
+TARGET_W, TARGET_H = 720, 1280
+SIZE_NORMALIZE = (
+    f"setsar=1,scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=increase,"
+    f"crop={TARGET_W}:{TARGET_H},setsar=1"
+)
+
 EFFECT_CN = {
     "sharpen": "画面锐化",
     "zoom": "缩放画面",
@@ -187,7 +196,8 @@ def make_plan(rng: random.Random, effects: list[str], max_effects: int, strength
         chosen.remove("audio_remix")
     plan: dict[str, Any] = {"effects": chosen, "params": {}}
     p = plan["params"]
-    w, h, d = info["w"], info["h"], info["duration"]
+    # 尺寸固定 720x1280, zoom 的放大/裁切都按目标尺寸算, 不按源片
+    w, h, d = TARGET_W, TARGET_H, info["duration"]
 
     if "sharpen" in chosen:
         p["sharpen_luma"] = round(pick(rng, "sharpen_luma", strength), 2)
@@ -283,6 +293,8 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
     vfs: list[str] = []
     if "trim" in chosen and not has_hook:
         vfs.append(f"trim=start={p['trim_start']}:end={p['trim_end']},setpts=PTS-STARTPTS")
+    # 尺寸归一放在裁剪之后: 只处理保留下来的帧。所有成片从这里起就是 720x1280、SAR=1
+    vfs.append(SIZE_NORMALIZE)
     # 抽帧: 只删掉每 K 帧中的 1 帧(相位随机), 保留其余; 然后按帧率重排时间戳
     # 注意 not(mod(n,K)) 是"每 K 帧只留 1 帧"(画面几乎全丢), 这里必须用 not(eq(mod(n,K),phase))
     drop_ratio = 1.0
@@ -295,7 +307,25 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
         speed_ratio = p["speed"]
         vfs.append(f"setpts={1.0 / speed_ratio:.6f}*PTS")
     if "zoom" in chosen:
-        vfs.append(f"scale={p['zoom_scale']},crop={p['zoom_crop']}")
+        # 放大再裁回目标尺寸; setsar=1 不能省, 否则 scale 为保持显示比例会写入补偿性 SAR
+        # 旧清单的 params 可能按源片尺寸算(如 1080x1920), 与当前目标尺寸不符时按比例重算,
+        # 否则 fix_color_luma 重放旧参数会裁出非 720x1280 或直接报错
+        zs, zc = str(p.get("zoom_scale", "")), str(p.get("zoom_crop", ""))
+        try:
+            sw, sh = (int(x) for x in zs.split(":"))
+            cw, ch = (int(x) for x in zc.split(":")[:2])
+        except (ValueError, KeyError, TypeError):
+            sw, sh, cw, ch = TARGET_W + 28, TARGET_H + 74, TARGET_W, TARGET_H
+            p["zoom_scale"] = f"{sw}:{sh}"
+            p["zoom_crop"] = f"{TARGET_W}:{TARGET_H}:14:37"
+        if (cw, ch) != (TARGET_W, TARGET_H):
+            zx, zy = sw / max(cw, 1), sh / max(ch, 1)
+            sw = max(int(TARGET_W * zx) // 2 * 2, TARGET_W + 2)
+            sh = max(int(TARGET_H * zy) // 2 * 2, TARGET_H + 2)
+            p["zoom_scale"] = f"{sw}:{sh}"
+            p["zoom_crop"] = (f"{TARGET_W}:{TARGET_H}:"
+                              f"{(sw - TARGET_W) // 2}:{(sh - TARGET_H) // 2}")
+        vfs.append(f"scale={p['zoom_scale']},crop={p['zoom_crop']},setsar=1")
     if "color" in chosen:
         vfs.append(
             f"eq=brightness={p['brightness']}:contrast={p['contrast']}:"
@@ -325,8 +355,8 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
         vsrc = "[0:v]"
 
     vchain = ",".join(vfs)
-    fc.append(f"{vsrc}{vchain},format=yuv420p[vout]" if vchain
-              else f"{vsrc}format=yuv420p[vout]")
+    fc.append(f"{vsrc}{vchain},setsar=1,format=yuv420p[vout]" if vchain
+              else f"{vsrc}setsar=1,format=yuv420p[vout]")
 
     if info["has_audio"]:
         asrc = "[0:a]"

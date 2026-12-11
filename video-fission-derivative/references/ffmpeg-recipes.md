@@ -23,16 +23,20 @@ ffmpeg -i in.mp4 -vf "unsharp=5:5:0.8:5:5:0.3" out.mp4
 
 ## 2. 缩放画面 (zoom)
 
-原理：先放大 2%~14%，再裁回原尺寸。画面内容轻微推近，尺寸不变，指纹改变。
+原理：先放大 2%~14%，再裁回 720x1280。画面内容轻微推近，尺寸不变，指纹改变。
 
 ```bash
-ffmpeg -i in.mp4 -vf "scale=iw*1.05:ih*1.05,crop=iw/1.05:ih/1.05:x:y" out.mp4
+ffmpeg -i in.mp4 -vf "scale=762:1354,crop=720:1280:30:33,setsar=1" out.mp4
 ```
 
 脚本里用确定性像素值而非表达式，避免浮点取整问题：
-`scale=SW:SH,crop=W:H:X:Y`，其中 SW/SH 为偶数且 >= W/H，X/Y 在 [0, SW-W]/[0, SH-H] 内随机。
+`scale=SW:SH,crop=720:1280:X:Y,setsar=1`，其中 SW/SH 为偶数且 >= 目标尺寸，
+X/Y 在 [0, SW-720]/[0, SH-1280] 内随机。
 
 坑：
+- **必须带 `setsar=1`**：不带的话 ffmpeg 会为了"保持显示宽高比"写入补偿性 SAR
+  （实测 748:1330 裁回 720:1280 后写出 SAR=993:992）。像素是 720x1280，但播放器
+  按 DAR 显示就不是 720x1280，投放后台按显示尺寸校验会判不合规
 - 宽高必须是偶数（H.264 yuv420p 要求），用 `//2*2` 取整
 - 裁切偏移不能超界，否则黑边
 - **非对称变体**（v2.3 新增）：35% 概率让 X/Y 用两个不同的缩放比例（各偏 1.5%），
@@ -207,7 +211,9 @@ ffmpeg -i in.mp4 -filter_complex \
 
 ## 组合与音画同步总原则
 
-- 视频滤镜链顺序：hook 拼接 → trim → frame_drop → speed → zoom → color → sharpen → noise
+- 视频滤镜链顺序：hook 拼接 → trim → **尺寸归一(720x1280, setsar=1)** → frame_drop → speed → zoom → color → sharpen → noise
+- **尺寸归一放在 trim 之后**：只处理保留下来的帧。`setsar=1,scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1`，
+  先把源片铺满 9:16 再居中裁切（不拉伸、无黑边），缩放算法用默认 bicubic
   （先定结构，再动时序，再动画面；调色放在锐化之前避免噪点被放大；噪点最后加，
   否则锐化会把噪点也锐化一遍，颗粒变明显）
 - 音频链：hook 拼接 → atrim（对应 trim）→ atempo（对应 speed 与抽帧）→
