@@ -94,7 +94,8 @@ running(analyze) → awaiting_review → running(clip) → success
 - 不允许符号，允许空格。剧名部分统一过 `clean_name()`（实现见 SKILL.md）。
 - 结构分隔只用 `-`：`<清洗后的任务名>-<日期6位>-<缩写>-<区域>-<编号>`。
 - 模板字幕槽位保留英文剧名原文（`!`、`-`、撇号都不改），只对任务名/素材名/文件名清洗。
-- 平台会把空格自动转下划线，属正常行为，不要手动写下划线。
+- 平台不会把空格转下划线；下划线只来自自己在命名源头写错。任务名、`namePrefix`、推送名都要在生成那一刻写空格版。
+- 素材一旦入库就不能改：禁止 `put_material` / `post_adint_rename` 事后改名，会把视频改坏。入库后无补救通道。
 
 ## 六、错误对照
 
@@ -102,6 +103,6 @@ running(analyze) → awaiting_review → running(clip) → success
 |---|---|---|
 | `用户token已失效` | JWT 过期 | 重新取 Admin-Token |
 | `合并片拼接失败：集群渲染服务不可用` | 平台渲染集群故障 | 重试一次后纯等待 |
-| `任务正在执行中，请等待本轮结束后再复制` | copy available=false | **必须先认领** `put_task_team_task_id_owner{ownerId:自己userId}`，认领失败才新建 |
+| `任务正在执行中，请等待本轮结束后再复制` | copy available=false | 无主 → 先认领 `put_task_team_task_id_owner{ownerId:自己userId}`，认领失败才新建；别人已认领 → 新建 |
 | `HTTP 422`（adint） | kinds 传了中文 | 改 `file/dir/all` |
 | 进度长期 5%（clip） | 已渲染任务被重剪 | 放弃该任务，新建重跑 |
