@@ -568,42 +568,68 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
     return records
 
 
+# 文件名里的元数据段: 出现在剧名前后的都要剥掉, 否则会生成 'US'/'国外'/'LYJ' 这类垃圾文件夹
+_LEAD_NOISE = {"us", "英语", "英文"}
+_EDGE_NOISE = {"us", "英语", "英文", "国外", "国内", "原片", "原片顺剪", "切片", "混剪",
+               "免费", "小剧场", "fb扒素材", "扒素材"}
+_DATE_RE = re.compile(r"^\d{6}$|^\d{8}$")
+
+
+def _strip_edge_noise(tokens: list[str]) -> list[str]:
+    out = list(tokens)
+    while out and out[0].lower() in _LEAD_NOISE:
+        out.pop(0)
+    while out and out[-1].lower() in _EDGE_NOISE:
+        out.pop()
+    return out
+
+
 def extract_drama(filename: str) -> str:
     """从素材文件名提取剧名。
 
-    命名习惯: 上传人-语种-剧名-国外-... 或 上传人-英语-剧名-...  (取第 3 段)
-    个别带日期: 上传人-US-剧名-261127-...                (仍取第 3 段)
-    文件名含剧名本身带的连字符(如 On My Divorce Night, the Mafia Don
-    Recognized Me 无连字符)时可正确处理; 若第 3 段是语种Repeat则回退。
-    小剧场 (1).mp4 这类无分段名返回 '小剧场'。
+    素材来自素材库, 命名相当混乱, 按以下优先级处理:
+      1) 上传人-drama-<编号>-...        -> 'drama-<编号>'
+      2) 上传人-<32位哈希>.mp4          -> '上传人-哈希前8位'
+      3) 含 6/8 位日期段(含自家裂变成品) -> 第一个日期段之前的所有段拼成剧名,
+         并剥掉首尾的 US/英语/国外/切片 等元数据段
+         例: 苏月圆-Nora's…-261210-视频裂变衍生-SYY-01 -> 'Nora's…'
+             唐冬欢-US-Stop pretending…-国外-261125-tdh (5) -> 'Stop pretending…'
+      4) 无日期段: 取上传人之后第一个非元数据段; 段数很少时整段保留
+         例: 卢玉建-ADX-BS-01A -> 'ADX-BS-01A'
+             俞少云-天才崛起的电台-小剧场-1.2倍速-24 -> '天才崛起的电台'
 
-    兜底（2026-12-11 补）:
-      - 上传人-drama-<编号>-...  -> 'drama-<编号>'（原逻辑会退化成纯数字文件夹）
-      - 上传人-<32位哈希>.mp4    -> '上传人-哈希前8位'（避免整串哈希当文件夹名）
-      - 第 3 段是纯数字且后面找不到剧名段 -> 回退第 2 段（drama），再不行用 上传人 + 前 8 位
-
-    返回前统一过 normalize_name: 剧名里的下划线还原为空格。
+    文件名末尾的 `_08100840` 这类库内副本编号先剥掉; 返回前统一过
+    normalize_name: 下划线还原为空格。
+    真正无法从名字判断的(如同一剧的两种外文写法), 用 --drama-map 覆盖。
     """
     stem = Path(filename).stem
+    stem = re.sub(r"_\d{8}$", "", stem)
     parts = [p.strip() for p in stem.split("-") if p.strip()]
-    # 上传人-drama-<编号>-...: 剧名就是 drama-<编号>
+    if not parts:
+        return normalize_name(stem)
+    # 上传人-drama-<编号>
     if len(parts) >= 3 and parts[1].lower() == "drama" and parts[2].isdigit():
         return normalize_name(f"drama-{parts[2]}")
-    # 上传人-<32位哈希>: 用 上传人-哈希前8位
+    # 上传人-<32位哈希>
     if len(parts) == 2 and re.fullmatch(r"[0-9a-fA-F]{32}", parts[1]):
         return normalize_name(f"{parts[0]}-{parts[1][:8]}")
-    if len(parts) >= 3:
-        drama = parts[2]
-        # 第 3 段若是日期/语种等元数据, 继续往后找第一个像剧名的段
-        if drama.isdigit() or drama in {"US", "英语", "国外", "国内"}:
-            for p in parts[3:]:
-                if not p.isdigit() and p not in {"US", "英语", "国外", "国内"}:
-                    drama = p
-                    break
-        return normalize_name(drama)
-    if stem.lower().startswith("小剧场"):
-        return "小剧场"
-    return normalize_name(stem)
+    # 从第 2 段起找第一个日期段/衍生标记, 之前的都算剧名
+    cut = None
+    for i, p in enumerate(parts[1:], 1):
+        if _DATE_RE.match(p) or p.startswith("视频裂变衍生") or p.startswith("爆款衍生"):
+            cut = i
+            break
+    if cut:
+        tokens = _strip_edge_noise(parts[1:cut])
+        if tokens:
+            return normalize_name("-".join(tokens))
+    # 无日期: 段数很少时整段当剧名(如 ADX-BS-01A), 否则取第一个有效段
+    tail = [p for p in parts[1:] if p.lower() not in _EDGE_NOISE]
+    if tail and (len(parts) <= 3 or (len(parts) <= 4 and all(len(t) <= 12 for t in tail))):
+        return normalize_name(re.sub(r"\s*\(\d+\)$", "", "-".join(tail)))
+    if tail:
+        return normalize_name(re.sub(r"\s*\(\d+\)$", "", tail[0]))
+    return normalize_name(re.sub(r"\s*\(\d+\)$", "", stem))
 
 
 def load_drama_map(path: Path | None) -> dict[str, str]:
