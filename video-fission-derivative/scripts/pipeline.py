@@ -33,6 +33,8 @@ def main() -> int:
     ap.add_argument("-o", "--output-dir", required=True, help="导出目录")
     ap.add_argument("-n", "--count", type=int, default=5, help="每条裂变几条(默认5)")
     ap.add_argument("--date-tag", default="", help="命名中的日期段, 如 261209")
+    ap.add_argument("--regions", default="国内,国外",
+                    help="地区后缀(默认 国内,国外): 每个变体裂一次复制成多份, 末尾加 -国内/-国外; 传空字符串关闭")
     ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
     ap.add_argument("--seed", type=int, default=None, help="随机种子")
     ap.add_argument("--effects", default=None,
@@ -68,7 +70,8 @@ def main() -> int:
            "-n", str(args.count), "--name-mode", "drama",
            "--date-tag", args.date_tag, "--variant-tag", args.variant_tag,
            "--max-effects", str(args.max_effects), "--strength", args.strength,
-           "--jobs", str(args.jobs), "--crf", str(args.crf)]
+           "--jobs", str(args.jobs), "--crf", str(args.crf),
+           "--regions", args.regions]
     if args.seed is not None:
         cmd += ["--seed", str(args.seed)]
     if args.effects:

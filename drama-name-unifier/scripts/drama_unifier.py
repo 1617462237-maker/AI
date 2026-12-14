@@ -90,6 +90,8 @@ def build_new_name(p, target: str, num: int, width: int) -> str:
         if p.get("tail"):
             parts.append(p["tail"])
         parts.append(idx)
+        if p.get("region"):
+            parts.append(p["region"])
         return "-".join(parts) + p["ext"]
     return f"{target}-{p['date']}-{p['mid']}-{idx}{p['ext']}"
 

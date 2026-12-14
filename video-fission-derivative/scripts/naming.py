@@ -43,8 +43,8 @@ def normalize_filename(filename: str) -> str:
 
 
 # ---------------------------------------------------------------- 文件名结构
-# 2026-12-14 用户定版格式（v2.11）:
-#   类型-手法-剧名-日期-缩写-序号.mp4
+# 2026-12-14 用户定版格式（v2.12）:
+#   类型-手法-剧名-日期-缩写-序号-国内/国外.mp4（地区段可空）
 #   例: 视频裂变衍生-加速+抽帧+音频重构-Stop Pretending停止伪装，这个男人是我的-261214-SYY-19.mp4
 #   - 类型 + 缩写 来自 --variant-tag "视频裂变衍生-SYY"（按第一个 - 拆开，类型放最前、缩写放日期后）
 #   - 手法段是实际抽中的组合，可为空(--no-effect-tag)
@@ -69,8 +69,11 @@ def is_effect_tag(text: str) -> bool:
 
 
 def build_stem(drama: str, date_tag: str, variant_tag: str,
-               effect_tag: str = "", idx: int = 1) -> str:
-    """按 v2.11 格式拼文件名（不含扩展名）: 类型-手法-剧名-日期-缩写-序号。"""
+               effect_tag: str = "", idx: int = 1, region: str = "") -> str:
+    """按 v2.11+ 格式拼文件名（不含扩展名）: 类型-手法-剧名-日期-缩写-序号[-国内/国外]。
+
+    region 为空时无后缀（兼容）；指定 国内/国外 时拼在序号后。
+    """
     head, tail = split_variant(variant_tag)
     parts = [head]
     if effect_tag:
@@ -81,6 +84,8 @@ def build_stem(drama: str, date_tag: str, variant_tag: str,
     if tail:
         parts.append(tail)
     parts.append(f"{idx:02d}")
+    if region:
+        parts.append(region)
     return "-".join(parts)
 
 
@@ -95,10 +100,10 @@ def parse_stem(stem: str) -> dict | None:
     返回 {style, drama, date, effect, head, tail, idx}；解析失败返回 None。
     style='new' 为 v2.11 格式，'old' 为旧格式。
     """
-    m = re.match(r"^(?P<body>.+)-(?P<idx>\d+)$", stem)
+    m = re.match(r"^(?P<body>.+)-(?P<idx>\d+)(?:-(?P<region>[^\d\-]+))?$", stem)
     if not m:
         return None
-    body, idx = m.group("body"), int(m.group("idx"))
+    body, idx, region = m.group("body"), int(m.group("idx")), m.group("region") or ""
 
     if is_new_style(stem):
         # 找日期段：优先 “-6位数字-” 形式，没有则看结尾前一段
@@ -120,7 +125,7 @@ def parse_stem(stem: str) -> dict | None:
         if not rest:
             return None
         return {"style": "new", "drama": rest, "date": date, "effect": effect,
-                "head": head, "tail": tail, "idx": idx}
+                "head": head, "tail": tail, "idx": idx, "region": region}
 
     # 旧格式: 剧名-日期-类型-缩写-手法-序号
     dm = re.search(r"-(?P<date>\d{6})-", body)
@@ -131,7 +136,7 @@ def parse_stem(stem: str) -> dict | None:
     if not drama or not mid:
         return None
     return {"style": "old", "drama": drama, "date": dm.group("date"), "effect": "",
-            "head": mid, "tail": "", "mid": mid, "idx": idx}
+            "head": mid, "tail": "", "mid": mid, "idx": idx, "region": region}
 
 
 def apply_manifest(manifest_path: Path, mapping: dict[str, str]) -> int:

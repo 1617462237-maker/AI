@@ -506,20 +506,27 @@ def backfill_reused(old: dict[str, Any], new: dict[str, Any]) -> None:
                     r["params"] = src_rec["params"]
 
 
-def find_existing(dst_dir: Path, drama: str, idx: int, suffix: str) -> Path | None:
-    """断点续跑时找同编号的已有成品（新格式 类型-手法-剧名-日期-缩写-序号）。
+def find_existing(dst_dir: Path, drama: str, idx: int, suffix: str,
+                  region: str = "") -> Path | None:
+    """断点续跑时找同编号的已有成品（类型-手法-剧名-日期-缩写-序号[-国内/国外]）。
 
-    手法段随 seed 变化, 不能按完整名字找; 按「含剧名段 + 结尾编号」兜住,
+    手法段随 seed 变化, 不能按完整名字找; 按「含剧名段 + 结尾编号(+地区)」兜住,
     旧格式(剧名在开头)也认。
     """
-    tail = f"-{idx:02d}{suffix}"
     mid = f"-{drama}-"
     try:
         names = os.listdir(dst_dir)
     except OSError:
         return None
     for fn in sorted(names):
-        if not fn.endswith(tail):
+        if not fn.endswith(suffix):
+            continue
+        stem_part = fn[:-len(suffix)]
+        m = re.search(r"-(\d+)(?:-([^-]+))?$", stem_part)
+        if not m or int(m.group(1)) != idx:
+            continue
+        found_region = m.group(2) or ""
+        if found_region != region:
             continue
         if mid in fn or fn.startswith(f"{drama}-"):
             p = dst_dir / fn
@@ -534,43 +541,52 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 date_tag: str = "", variant_tag: str = "视频裂变衍生-SYY",
                 offset: int = 0, skip_existing: bool = False,
                 tag_effects: bool = True, effect_sep: str = "+",
-                combos: list[tuple[str, ...]] | None = None) -> list[dict[str, Any]]:
+                combos: list[tuple[str, ...]] | None = None,
+                regions: list[str] | None = None) -> list[dict[str, Any]]:
     """combos: 本片每个变体预先分配好的手法组合(来自整批分配表), 保证批内不雷同。
 
-    2026-12-14 v2.11 命名: 类型-手法-剧名-日期-缩写-序号.mp4
+    2026-12-14 v2.11+ 命名: 类型-手法-剧名-日期-缩写-序号[-国内/国外].mp4
+    regions: 每个变体裂一次, 再复制成 国内/国外 两份带不同后缀的文件(内容相同)。
     """
     info = probe(src)
     records: list[dict[str, Any]] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
     suffix = src.suffix.lower()
+    region_list = regions or [""]
     for i in range(1, count + 1):
         forced = combos[i - 1] if combos and i - 1 < len(combos) else None
         plan = make_plan(rng, effects, max_effects, strength, info, forced)
         idx = offset + i
         tag = effect_sep.join(EFFECT_TAG[e] for e in plan["effects"]) if tag_effects else ""
-        stem = build_stem(drama, date_tag, variant_tag, tag, idx)
-        dst = dst_dir / f"{stem}{suffix}"
-        # 断点续跑: 同编号已有成品则跳过, 不重复生成(清单里标记为复用)
+        targets = [dst_dir / f"{build_stem(drama, date_tag, variant_tag, tag, idx, region=r)}{suffix}"
+                   for r in region_list]
+        # 断点续跑: 同编号(同地区)已有成品则跳过, 不重复生成
         if skip_existing and not dry_run:
-            found = find_existing(dst_dir, drama, idx, suffix)
-            if found is not None:
-                records.append({"output": str(found), "status": "reused"})
-                print(f"[跳过] {found.name} 已存在")
+            found = [find_existing(dst_dir, drama, idx, suffix, region=r) for r in region_list]
+            if all(f is not None for f in found):
+                for f in found:
+                    records.append({"output": str(f), "status": "reused"})
+                print(f"[跳过] {found[0].name} 已存在")
                 continue
-        cmd = build_command(src, dst, plan, info, crf, preset)
+        cmd = build_command(src, targets[0], plan, info, crf, preset)
         if dry_run:
             print(" ".join(cmd))
+            for t in targets[1:]:
+                print(f"[复制] {targets[0].name} -> {t.name}")
         else:
             cp = run(cmd, capture=True, check=False)
             if cp.returncode != 0:
-                print(f"[失败] {dst.name}: {cp.stderr.strip()[-500:]}", file=sys.stderr)
+                print(f"[失败] {targets[0].name}: {cp.stderr.strip()[-500:]}", file=sys.stderr)
                 continue
-        records.append({
-            "output": str(dst),
-            "effects": [EFFECT_CN[e] for e in plan["effects"]],
-            "params": plan["params"],
-        })
-        print(f"[OK] {dst.name}  <-  {', '.join(EFFECT_CN[e] for e in plan['effects'])}")
+            for t in targets[1:]:
+                shutil.copy2(targets[0], t)
+        for t in targets:
+            records.append({
+                "output": str(t),
+                "effects": [EFFECT_CN[e] for e in plan["effects"]],
+                "params": plan["params"],
+            })
+        print(f"[OK] {', '.join(t.name for t in targets)}  <-  {', '.join(EFFECT_CN[e] for e in plan['effects'])}")
     return records
 
 
@@ -733,6 +749,8 @@ def main() -> int:
                          "优先级高于 --drama-name 和自动提取")
     ap.add_argument("--date-tag", default="", help="命名中的日期段, 如 261209")
     ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名标识段: 按第一个 - 拆成 类型(放最前) + 缩写(放日期后)")
+    ap.add_argument("--regions", default="国内,国外",
+                    help="地区后缀(默认 国内,国外): 每个变体裂一次再复制成多份, 文件名末尾加 -国内/-国外; 传空字符串关闭")
     ap.add_argument("--no-effect-tag", action="store_true",
                     help="文件名不带手法标记（默认带, 例: 视频裂变衍生-锐化+缩放-剧名-261214-SYY-01.mp4）")
     ap.add_argument("--effect-sep", default="+",
@@ -769,6 +787,7 @@ def main() -> int:
         return 2
 
     rng = random.Random(args.seed)
+    region_list = [x.strip() for x in (args.regions or "").split(",") if x.strip()]
     out_dir = Path(args.output_dir)
     all_records: dict[str, list[dict[str, Any]]] = {}
     # 命名按顺序预先分配, 保证同剧名素材编号连续且不重复(与并行无关)
@@ -809,7 +828,8 @@ def main() -> int:
                            args.skip_existing,
                            tag_effects=not args.no_effect_tag,
                            effect_sep=args.effect_sep,
-                           combos=combo_map[str(src)])
+                           combos=combo_map[str(src)],
+                           regions=region_list)
 
     if args.jobs <= 1 or len(inputs) == 1:
         for src in inputs:
