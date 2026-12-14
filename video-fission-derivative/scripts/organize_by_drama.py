@@ -111,6 +111,13 @@ def organize(root: Path, pattern: str, batch_size: int, dry_run: bool) -> int:
         print(f"[跳过] {len(skipped)} 个文件名不匹配: {', '.join(skipped[:5])}"
               + (" ..." if len(skipped) > 5 else ""), file=sys.stderr)
 
+    # 输出目录本身就是剧名文件夹时（-o 直接指向已有剧名文件夹），不要再套一层同名子文件夹
+    if len(groups) == 1 and root.name in groups:
+        print(f"[跳过整理] 输出目录已是剧名文件夹「{root.name}」，{len(groups[root.name])} 条原地保留")
+        if not dry_run:
+            apply_moves(root / MANIFEST, root)
+        return 0
+
     if dry_run:
         print("\n[dry-run] 以下移动不会执行:")
         for drama, fs in groups.items():

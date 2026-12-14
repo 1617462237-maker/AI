@@ -100,15 +100,30 @@ def list_dirs(root: str):
     return sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
 
 
+REGION_DIRS = ("国内", "国外")
+
+
 def folder_inventory(root: str):
-    """返回 {文件夹: {"files": [...], "prefixes": Counter, "unparsed": [...]}}"""
+    """返回 {文件夹: {"files": [...], "prefixes": Counter, "unparsed": [...]}}
+
+    files 里可能带 "国内/文件名.mp4" 这样的相对路径（v2.13 起剧名文件夹下再分国内/国外）。
+    """
     inv = {}
     for d in list_dirs(root):
         path = os.path.join(root, d)
-        files = [f for f in os.listdir(path) if is_video(f) and os.path.isfile(os.path.join(path, f))]
+        files = []
+        for f in os.listdir(path):
+            fp = os.path.join(path, f)
+            if os.path.isfile(fp) and is_video(f):
+                files.append(f)
+            elif os.path.isdir(fp) and f in REGION_DIRS:
+                for g in sorted(os.listdir(fp)):
+                    if os.path.isfile(os.path.join(fp, g)) and is_video(g):
+                        files.append(f"{f}/{g}")
+        files.sort()
         pref, unparsed = Counter(), []
         for f in files:
-            p = parse_file(f)
+            p = parse_file(os.path.basename(f))
             if p is None:
                 unparsed.append(f)
             else:
@@ -294,9 +309,9 @@ def cmd_apply(args):
         entries = []
         for order, folder in enumerate(folders):
             for fn in sorted(inv[folder]["files"]):
-                p = parse_file(fn)
+                p = parse_file(os.path.basename(fn))
                 if p is None:
-                    errors.append(f"{folder}/{fn} 文件名不符合「剧名-日期-标识-手法-序号」，原样保留")
+                    errors.append(f"{folder}/{fn} 文件名不符合命名模板，原样保留")
                     continue
                 # 已是统一剧名的文件夹优先排前，其余按计划顺序、原编号
                 rank = (0 if folder == target else 1, order, p["idx"], fn)
@@ -309,8 +324,9 @@ def cmd_apply(args):
         entries.sort(key=lambda x: x[0])
 
         def _variant_key(fn, p):
-            """去掉地区段后的名字: 同一变体的 国内/国外 两份共用一个编号。"""
-            stem = fn[: -len(p["ext"])] if p.get("ext") else fn
+            """去掉地区段后的名字: 同一变体的 国内/国外 两份共用一个编号（只看文件名, 不看子目录）。"""
+            base = os.path.basename(fn)
+            stem = base[: -len(p["ext"])] if p.get("ext") else base
             reg = p.get("region") or ""
             if reg and stem.endswith("-" + reg):
                 stem = stem[: -(len(reg) + 1)]
@@ -326,9 +342,13 @@ def cmd_apply(args):
         for rank, idx, fn, folder, p in entries:
             i = num_map[_variant_key(fn, p)]
             new_name = build_new_name(p, target, i, width)
-            if folder == target and fn == new_name:
+            reg = p.get("region") or ""
+            rel_new = f"{reg}/{new_name}" if reg else new_name
+            if folder == target and fn == rel_new:
                 continue                      # 已经合规，不重复改
-            moves.append((os.path.join(root, folder, fn), os.path.join(root, target), new_name))
+            dstdir = os.path.join(root, target, reg) if reg else os.path.join(root, target)
+            src = os.path.join(root, folder, *fn.replace("\\", "/").split("/"))
+            moves.append((src, dstdir, new_name))
 
         remove_dirs.extend(f for f in folders if f != target)
 
@@ -370,7 +390,13 @@ def cmd_apply(args):
 
     for d in set(remove_dirs):
         p = os.path.join(root, d)
-        if os.path.isdir(p) and not os.listdir(p):
+        if not os.path.isdir(p):
+            continue
+        for sub in REGION_DIRS:
+            sp = os.path.join(p, sub)
+            if os.path.isdir(sp) and not os.listdir(sp):
+                os.rmdir(sp)
+        if not os.listdir(p):
             os.rmdir(p)
 
     # 清单按 basename 同步，需要旧名 -> 新名
@@ -398,7 +424,7 @@ def cmd_check(args):
     for d, v in inv.items():
         seen = Counter()
         for fn in v["files"]:
-            p = parse_file(fn)
+            p = parse_file(os.path.basename(fn))
             if p is None:
                 unparsed.append(f"{d}/{fn}")
                 continue
