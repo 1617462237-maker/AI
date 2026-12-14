@@ -21,6 +21,7 @@ import re
 import sys
 from pathlib import Path
 
+from naming import is_new_style
 from video_fission import EFFECT_CN, EFFECT_TAG
 
 MANIFEST = "fission_manifest.json"
@@ -52,6 +53,8 @@ def build_plan(root: Path) -> list[tuple[Path, Path, str]]:
 
     plan: list[tuple[Path, Path, str]] = []
     for p in sorted(root.rglob("*.mp4")):
+        if is_new_style(p.stem):
+            continue          # v2.11 新格式的手法段在剧名前面, 不是这个工具的活
         m = IDX_RE.match(p.stem)
         if not m:
             continue

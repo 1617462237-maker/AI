@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from video_fission import EFFECT_CN, EFFECT_TAG
+from naming import is_new_style
 
 MANIFEST = "fission_manifest.json"
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
@@ -117,6 +118,9 @@ def main() -> int:
             no_effects += 1
             continue
         stem = p.stem
+        if is_new_style(stem):
+            already += 1      # v2.11 新格式自带手法段, 不动
+            continue
         if not args.all and has_tag_segment(stem, args.effect_sep):
             already += 1
             continue

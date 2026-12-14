@@ -18,6 +18,7 @@ agent_created: true
 裂变本身（出片、按剧名建初版文件夹）由 `video-fission-derivative` 负责，本 skill 只做收尾归并。
 
 > 2026-12-14 起归并器已**并入** `video-fission-derivative/scripts/unify_drama.py`，那边的 pipeline 加 `--unify` 就能在裂变后自动跑一遍（规则与本 skill 完全一致）。本 skill 仍保留，用于对**已有目录**单独做归并、或需要人工改 plan 后执行。两边脚本是同一份代码，改规则必须同步，否则行为会分叉。
+> 2026-12-14 v2.11：文件名段序改为 `类型-手法-剧名-日期-缩写-序号`（例 `视频裂变衍生-加速+抽帧-Stop Pretending停止伪装，这个男人是我的-261214-SYY-19.mp4`），解析统一走 `naming.parse_stem`，新旧两种段序都认。
 
 ## 三步流程
 

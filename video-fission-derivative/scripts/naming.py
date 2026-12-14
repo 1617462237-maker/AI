@@ -42,6 +42,98 @@ def normalize_filename(filename: str) -> str:
     return normalize_name(p.stem) + p.suffix
 
 
+# ---------------------------------------------------------------- 文件名结构
+# 2026-12-14 用户定版格式（v2.11）:
+#   类型-手法-剧名-日期-缩写-序号.mp4
+#   例: 视频裂变衍生-加速+抽帧+音频重构-Stop Pretending停止伪装，这个男人是我的-261214-SYY-19.mp4
+#   - 类型 + 缩写 来自 --variant-tag "视频裂变衍生-SYY"（按第一个 - 拆开，类型放最前、缩写放日期后）
+#   - 手法段是实际抽中的组合，可为空(--no-effect-tag)
+#   - 日期段 --date-tag，可为空
+# 旧格式（2026-12-14 前，仅保留解析能力）: 剧名-日期-类型-缩写-手法-序号.mp4
+EFFECT_SHORT = ("锐化", "缩放", "加速", "抽帧", "掐头去尾", "调色", "噪点", "音频重构", "钩子")
+_VARIANT_HEADS = ("视频裂变衍生", "爆款衍生")
+_DATE_RE = re.compile(r"^\d{6}$")
+
+
+def split_variant(variant_tag: str) -> tuple[str, str]:
+    """拆分 variant_tag: '视频裂变衍生-SYY' -> ('视频裂变衍生', 'SYY')。没 - 时后半为空。"""
+    if "-" in variant_tag:
+        a, b = variant_tag.split("-", 1)
+        return a, b
+    return variant_tag, ""
+
+
+def is_effect_tag(text: str) -> bool:
+    """是否合法的手法组合段（全部由已知手法短名用 + 连接）。"""
+    return bool(text) and all(t in EFFECT_SHORT for t in text.split("+"))
+
+
+def build_stem(drama: str, date_tag: str, variant_tag: str,
+               effect_tag: str = "", idx: int = 1) -> str:
+    """按 v2.11 格式拼文件名（不含扩展名）: 类型-手法-剧名-日期-缩写-序号。"""
+    head, tail = split_variant(variant_tag)
+    parts = [head]
+    if effect_tag:
+        parts.append(effect_tag)
+    parts.append(drama)
+    if date_tag:
+        parts.append(date_tag)
+    if tail:
+        parts.append(tail)
+    parts.append(f"{idx:02d}")
+    return "-".join(parts)
+
+
+def is_new_style(stem: str) -> bool:
+    """文件名是否 v2.11 新格式（以 视频裂变衍生/爆款衍生 开头）。"""
+    return stem.split("-", 1)[0] in _VARIANT_HEADS
+
+
+def parse_stem(stem: str) -> dict | None:
+    """解析文件名（不含扩展名），新旧两种格式都认。
+
+    返回 {style, drama, date, effect, head, tail, idx}；解析失败返回 None。
+    style='new' 为 v2.11 格式，'old' 为旧格式。
+    """
+    m = re.match(r"^(?P<body>.+)-(?P<idx>\d+)$", stem)
+    if not m:
+        return None
+    body, idx = m.group("body"), int(m.group("idx"))
+
+    if is_new_style(stem):
+        # 找日期段：优先 “-6位数字-” 形式，没有则看结尾前一段
+        tail, date = "", ""
+        dm = re.search(r"-(?P<date>\d{6})(?:-(?P<tail>[^-]+))?$", body)
+        if dm:
+            date = dm.group("date")
+            tail = dm.group("tail") or ""
+            left = body[:dm.start()]
+        else:
+            left = body
+        # left = head-[effect]-drama
+        head, _, rest = left.partition("-")
+        effect = ""
+        if rest:
+            first, sep, remain = rest.partition("-")
+            if sep and is_effect_tag(first):
+                effect, rest = first, remain
+        if not rest:
+            return None
+        return {"style": "new", "drama": rest, "date": date, "effect": effect,
+                "head": head, "tail": tail, "idx": idx}
+
+    # 旧格式: 剧名-日期-类型-缩写-手法-序号
+    dm = re.search(r"-(?P<date>\d{6})-", body)
+    if not dm:
+        return None
+    drama = body[:dm.start()]
+    mid = body[dm.end():]
+    if not drama or not mid:
+        return None
+    return {"style": "old", "drama": drama, "date": dm.group("date"), "effect": "",
+            "head": mid, "tail": "", "mid": mid, "idx": idx}
+
+
 def apply_manifest(manifest_path: Path, mapping: dict[str, str]) -> int:
     """把改名映射套用到清单里的 output 字段, 返回更新条数。
 

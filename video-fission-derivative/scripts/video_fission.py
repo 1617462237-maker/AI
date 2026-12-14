@@ -20,11 +20,11 @@ video_fission.py -- 视频随机裂变引擎
   python video_fission.py in.mp4 -o out/ -n 2 --effects color,zoom,speed --dry-run
   python video_fission.py ./clips -o out/ -n 5 --drama-name "Gorda_y_Traicionada" --date-tag 261209 --variant-tag "视频裂变-SYY"
 
-命名模板:
+命名模板（v2.11，2026-12-14 用户定）:
   默认 {stem}_fission_{i:02d}{ext}
-  提供 --drama-name 时改用 {drama}-{date}-{variant_tag}-{手法}-{i}.mp4
-  手法短名如 锐化+缩放+调色, 是本条实际抽中的组合
-  例: 东南亚小剧场-261214-视频裂变衍生-SYY-锐化+缩放+调色-01.mp4
+  drama/custom 模式: {类型}-{手法}-{剧名}-{日期}-{缩写}-{序号}.mp4
+    variant_tag '视频裂变衍生-SYY' 按第一个 - 拆成 类型(最前) + 缩写(日期后)
+  例: 视频裂变衍生-锐化+缩放+调色-东南亚小剧场-261214-SYY-01.mp4
   --no-effect-tag 可关掉手法段
 """
 
@@ -42,7 +42,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from naming import normalize_name
+from naming import (build_stem, is_effect_tag, is_new_style, normalize_name,
+                    parse_stem, split_variant)
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
 ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color",
@@ -505,24 +506,22 @@ def backfill_reused(old: dict[str, Any], new: dict[str, Any]) -> None:
                     r["params"] = src_rec["params"]
 
 
-def find_existing(dst_dir: Path, name: str, idx: int, suffix: str) -> Path | None:
-    """断点续跑时找同编号的已有成品。
+def find_existing(dst_dir: Path, drama: str, idx: int, suffix: str) -> Path | None:
+    """断点续跑时找同编号的已有成品（新格式 类型-手法-剧名-日期-缩写-序号）。
 
-    手法标记进了文件名后, 名字不再固定: 换了 seed / 重跑顺序变了, 新算的
-    手法段就和旧文件不同。这里按「前缀 + 编号」兜住, 旧格式(无手法段)也认,
-    避免续跑把同一编号重复生成一遍。
+    手法段随 seed 变化, 不能按完整名字找; 按「含剧名段 + 结尾编号」兜住,
+    旧格式(剧名在开头)也认。
     """
-    plain = dst_dir / f"{name}-{idx:02d}{suffix}"
-    if is_valid_video(plain):
-        return plain
-    prefix = f"{name}-"
     tail = f"-{idx:02d}{suffix}"
+    mid = f"-{drama}-"
     try:
         names = os.listdir(dst_dir)
     except OSError:
         return None
     for fn in sorted(names):
-        if fn.startswith(prefix) and fn.endswith(tail):
+        if not fn.endswith(tail):
+            continue
+        if mid in fn or fn.startswith(f"{drama}-"):
             p = dst_dir / fn
             if is_valid_video(p):
                 return p
@@ -531,11 +530,15 @@ def find_existing(dst_dir: Path, name: str, idx: int, suffix: str) -> Path | Non
 
 def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 effects: list[str], max_effects: int, strength: str,
-                crf: int, preset: str, dry_run: bool, name: str,
+                crf: int, preset: str, dry_run: bool, drama: str,
+                date_tag: str = "", variant_tag: str = "视频裂变衍生-SYY",
                 offset: int = 0, skip_existing: bool = False,
                 tag_effects: bool = True, effect_sep: str = "+",
                 combos: list[tuple[str, ...]] | None = None) -> list[dict[str, Any]]:
-    """combos: 本片每个变体预先分配好的手法组合(来自整批分配表), 保证批内不雷同。"""
+    """combos: 本片每个变体预先分配好的手法组合(来自整批分配表), 保证批内不雷同。
+
+    2026-12-14 v2.11 命名: 类型-手法-剧名-日期-缩写-序号.mp4
+    """
     info = probe(src)
     records: list[dict[str, Any]] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -545,11 +548,11 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
         plan = make_plan(rng, effects, max_effects, strength, info, forced)
         idx = offset + i
         tag = effect_sep.join(EFFECT_TAG[e] for e in plan["effects"]) if tag_effects else ""
-        stem = f"{name}-{tag}-{idx:02d}" if tag else f"{name}-{idx:02d}"
+        stem = build_stem(drama, date_tag, variant_tag, tag, idx)
         dst = dst_dir / f"{stem}{suffix}"
         # 断点续跑: 同编号已有成品则跳过, 不重复生成(清单里标记为复用)
         if skip_existing and not dry_run:
-            found = find_existing(dst_dir, name, idx, suffix)
+            found = find_existing(dst_dir, drama, idx, suffix)
             if found is not None:
                 records.append({"output": str(found), "status": "reused"})
                 print(f"[跳过] {found.name} 已存在")
@@ -607,6 +610,11 @@ def extract_drama(filename: str) -> str:
     """
     stem = Path(filename).stem
     stem = re.sub(r"_\d{8}$", "", stem)
+    # v2.11 新格式自家成片: 类型-手法-剧名-日期-缩写-序号 → 直接按结构取剧名
+    if is_new_style(stem):
+        parsed = parse_stem(stem)
+        if parsed and parsed.get("drama"):
+            return normalize_name(parsed["drama"])
     parts = [p.strip() for p in stem.split("-") if p.strip()]
     if not parts:
         return normalize_name(stem)
@@ -679,9 +687,8 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
                 drama = normalize_name(drama_name)
             else:
                 drama = extract_drama(src.name)
-            base = f"{drama}-{date_tag}-{variant_tag}"
             offset = drama_offsets.get(drama, 0)
-            names[str(src)] = (base, offset)
+            names[str(src)] = (drama, offset)
             drama_offsets[drama] = offset + count
         return names
 
@@ -689,7 +696,7 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
         # 单一剧名给所有素材(用户显式指定 --drama-name 且未用 per-file)
         drama = normalize_name(drama_name) if drama_name else "未命名"
         for i, src in enumerate(inputs):
-            names[str(src)] = (f"{drama}-{date_tag}-{variant_tag}", i * count)
+            names[str(src)] = (drama, i * count)
         return names
 
     # 默认模式: 用源文件名做基名, 各自从 1 开始
@@ -725,9 +732,9 @@ def main() -> int:
                     help="按文件指定剧名的 JSON 映射文件, 形如 {\"源文件名\": \"剧名\"}; "
                          "优先级高于 --drama-name 和自动提取")
     ap.add_argument("--date-tag", default="", help="命名中的日期段, 如 261209")
-    ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
+    ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名标识段: 按第一个 - 拆成 类型(放最前) + 缩写(放日期后)")
     ap.add_argument("--no-effect-tag", action="store_true",
-                    help="文件名不带手法标记（默认带, 例: 剧名-261211-视频裂变衍生-SYY-锐化+缩放-01.mp4）")
+                    help="文件名不带手法标记（默认带, 例: 视频裂变衍生-锐化+缩放-剧名-261214-SYY-01.mp4）")
     ap.add_argument("--effect-sep", default="+",
                     help="手法标记之间的连接符（默认 +）")
     args = ap.parse_args()
@@ -788,17 +795,17 @@ def main() -> int:
               f"（组合池共 {len(schedule)} 种，每条 2~{min(args.max_effects, len(effects))} 种手法）")
 
     if args.name_mode != "stem":
-        if not args.no_effect_tag:
-            print(f"[命名] 文件名带手法标记, 例: 剧名-{args.date_tag or '日期'}-"
-                  f"{args.variant_tag}-锐化{args.effect_sep}缩放-01.mp4")
+        print(f"[命名] 格式: 类型-手法-剧名-日期-缩写-序号，例: "
+              f"{build_stem('剧名', args.date_tag or '', args.variant_tag, '锐化' + args.effect_sep + '缩放', 1)}.mp4")
         for src in inputs:
-            base, offset = name_map[str(src)]
-            print(f"[命名] {src.name} -> {base}-{offset + 1:02d}..{offset + args.count:02d}")
+            drama, offset = name_map[str(src)]
+            print(f"[命名] {src.name} -> {drama}  {offset + 1:02d}..{offset + args.count:02d}")
 
     def task(src: Path, r: random.Random) -> list[dict[str, Any]]:
-        base, offset = name_map[str(src)]
+        drama, offset = name_map[str(src)]
         return fission_one(src, out_dir, args.count, r, effects, args.max_effects,
-                           args.strength, args.crf, args.preset, args.dry_run, base, offset,
+                           args.strength, args.crf, args.preset, args.dry_run, drama,
+                           args.date_tag, args.variant_tag, offset,
                            args.skip_existing,
                            tag_effects=not args.no_effect_tag,
                            effect_sep=args.effect_sep,

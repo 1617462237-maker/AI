@@ -20,7 +20,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from naming import MANIFEST, apply_manifest, normalize_filename, normalize_name
+from naming import (MANIFEST, apply_manifest, normalize_filename, normalize_name,
+                    parse_stem)
 
 # 剧名-<6位日期>-<标识>-<序号>.mp4  例: Gorda_y_Traicionada-261209-视频裂变衍生-SYY-01.mp4
 DEFAULT_PATTERN = r"^(.+?)-\d{6}-.+-(\d+)\.mp4$"
@@ -65,6 +66,10 @@ def apply_moves(manifest_path: Path, root: Path) -> int:
 
 
 def parse_drama(name: str, pattern: str) -> str | None:
+    """v2.11 新格式走 parse_stem（剧名在手法后、日期前）；旧格式仍用正则兜底。"""
+    parsed = parse_stem(Path(name).stem)
+    if parsed and parsed.get("style") == "new":
+        return normalize_name(parsed["drama"])
     m = re.match(pattern, name, re.IGNORECASE)
     return normalize_name(m.group(1).strip()) if m else None
 

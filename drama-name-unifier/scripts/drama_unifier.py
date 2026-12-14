@@ -16,6 +16,9 @@
   - 改名前先扫冲突，撞名直接中止，不覆盖任何文件
   - 只做改名/移动，不重新编码、不改变文件内容
   - fission_manifest.json 存在时同步更新 output 路径，写回前留 .bak
+
+来源: drama-name-unifier skill 的 drama_unifier.py, 2026-12-14 并入 video-fission-derivative,
+供 pipeline.py --unify 自动调用(scan -> apply -> check)。
 """
 
 from __future__ import annotations
@@ -27,6 +30,12 @@ import re
 import shutil
 import sys
 from collections import Counter, defaultdict
+
+_FISSION_SCRIPTS = os.path.join(os.path.expanduser("~"), ".workbuddy", "skills",
+                                "video-fission-derivative", "scripts")
+if _FISSION_SCRIPTS not in sys.path:
+    sys.path.insert(0, _FISSION_SCRIPTS)
+from naming import parse_stem
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
 NAME_RE = re.compile(
@@ -56,12 +65,33 @@ def is_video(fn: str) -> bool:
 
 
 def parse_file(fn: str):
-    m = NAME_RE.match(fn)
-    if not m:
+    """解析文件名: v2.11 新格式走 naming.parse_stem, 旧格式由它一并兼容。"""
+    ext = os.path.splitext(fn)[1]
+    if ext.lower() not in VIDEO_EXTS:
         return None
-    g = m.groupdict()
-    g["idx"] = int(g["idx"])
-    return g
+    stem = fn[:-len(ext)]
+    parsed = parse_stem(stem)
+    if not parsed:
+        return None
+    parsed["ext"] = ext
+    return parsed
+
+
+def build_new_name(p, target: str, num: int, width: int) -> str:
+    """按文件原格式重组新名: 新格式 类型-手法-剧名-日期-缩写-序号; 旧格式照旧。"""
+    idx = str(num).zfill(width)
+    if p.get("style") == "new":
+        parts = [p["head"]]
+        if p.get("effect"):
+            parts.append(p["effect"])
+        parts.append(target)
+        if p.get("date"):
+            parts.append(p["date"])
+        if p.get("tail"):
+            parts.append(p["tail"])
+        parts.append(idx)
+        return "-".join(parts) + p["ext"]
+    return f"{target}-{p['date']}-{p['mid']}-{idx}{p['ext']}"
 
 
 def list_dirs(root: str):
@@ -206,7 +236,7 @@ def cmd_scan(args):
     with open(out, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=2)
     print(f"\n计划已写入: {out}")
-    print("检查无误后: python drama_unifier.py apply <根目录> --plan <计划文件> --apply")
+    print("检查无误后: python unify_drama.py apply <根目录> --plan <计划文件> --apply")
     return 0
 
 
@@ -277,7 +307,7 @@ def cmd_apply(args):
         entries.sort(key=lambda x: x[0])
         width = max(2, len(str(len(entries))))
         for i, (rank, idx, fn, folder, p) in enumerate(entries, 1):
-            new_name = f"{target}-{p['date']}-{p['mid']}-{str(i).zfill(width)}{p['ext']}"
+            new_name = build_new_name(p, target, i, width)
             if folder == target and fn == new_name:
                 continue                      # 已经合规，不重复改
             moves.append((os.path.join(root, folder, fn), os.path.join(root, target), new_name))
@@ -335,7 +365,7 @@ def cmd_apply(args):
         for e in errors:
             print("  ", e)
 
-    print("\n建议再跑一次 check 复核：python drama_unifier.py check <根目录>")
+    print("\n建议再跑一次 check 复核：python unify_drama.py check <根目录>")
     return 0
 
 
