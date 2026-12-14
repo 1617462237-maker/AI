@@ -23,6 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FISSION = HERE / "video_fission.py"
 ORGANIZE = HERE / "organize_by_drama.py"
+UNIFY = HERE / "unify_drama.py"
 CLASSIFY = HERE / "classify_by_language.py"
 
 
@@ -48,6 +49,11 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="只打印命令, 不执行")
     ap.add_argument("--skip-existing", action="store_true",
                     help="断点续跑: 目标已存在且有效则跳过(大批量必用)")
+    ap.add_argument("--unify", action="store_true",
+                    help="第2.5步: 剧名归并(同剧异名合并、统一中英双语短名、01..N重编号、同步清单); "
+                         "只并高置信组, 单语文件夹写到 drama_plan_*.json 留人工确认")
+    ap.add_argument("--unify-plan", default=None,
+                    help="配合归并: 直接按已确认的 plan.json 执行, 不再自动 scan")
     ap.add_argument("--classify-lang", action="store_true",
                     help="第3步: 按语种(印尼语/泰语/英语…)把成片分进子文件夹, 本地ASR识别")
     ap.add_argument("--lang-default", default=None,
@@ -93,6 +99,28 @@ def main() -> int:
         if cp2.returncode != 0:
             print("[错误] 整理失败", file=sys.stderr)
             return cp2.returncode
+
+    # 步骤2.5(可选): 剧名归并
+    if args.unify or args.unify_plan:
+        print("[步骤2.5] 剧名归并（同剧异名合并 + 双语短名 + 重编号）...")
+        plan_path = args.unify_plan
+        if not plan_path:
+            plan_path = str(out.parent / f"drama_plan_{out.name}.json")
+            cmd_u = [sys.executable, str(UNIFY), "scan", str(out), "--json", plan_path]
+            cp_u = subprocess.run(cmd_u)
+            if cp_u.returncode != 0:
+                print("[错误] 归并扫描失败", file=sys.stderr)
+                return cp_u.returncode
+        cmd_a = [sys.executable, str(UNIFY), "apply", str(out), "--plan", plan_path]
+        if not args.dry_run:
+            cmd_a.append("--apply")
+        cp_a = subprocess.run(cmd_a)
+        if cp_a.returncode != 0:
+            print("[错误] 归并执行失败（多为目标同名冲突，见上）", file=sys.stderr)
+            return cp_a.returncode
+        if not args.dry_run:
+            subprocess.run([sys.executable, str(UNIFY), "check", str(out)])
+            print(f"归并计划留档: {plan_path}")
 
     # 步骤3(可选): 按语种归档
     if not args.classify_lang:
