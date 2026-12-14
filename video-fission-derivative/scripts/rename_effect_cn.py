@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-rename_effect_abbr.py -- 把已生成成片文件名里的中文手法段换成英文缩写
+rename_effect_cn.py -- 把已生成成片文件名里的英文缩写手法段换回中文短名
 
-2026-12-14 用户定版: 手法段统一英文单字母, 连写、不加分隔符。
-  S 锐化 / Z 缩放 / F 加速 / D 抽帧 / T 掐头去尾 / C 调色 / N 噪点 / A 音频重构 / H 钩子
-  例: 剧名-261214-视频裂变衍生-SYY-锐化+缩放+调色-01.mp4
-   -> 剧名-261214-视频裂变衍生-SYY-SZC-01.mp4
+2026-12-14 用户定版: 手法段用中文短名, 多个用 + 连接。
+  锐化 / 缩放 / 加速 / 抽帧 / 掐头去尾 / 调色 / 噪点 / 音频重构 / 钩子
+  例: 剧名-261214-视频裂变衍生-SYY-SZC-01.mp4
+   -> 剧名-261214-视频裂变衍生-SYY-锐化+缩放+调色-01.mp4
+
+优先用 fission_manifest.json 里的 effects 字段(英文 key)还原, 最准;
+清单缺失时按字母表反查。
 
 用法:
-  python rename_effect_abbr.py <目录>           # 预览
-  python rename_effect_abbr.py <目录> --apply   # 执行并同步 fission_manifest.json
+  python rename_effect_cn.py <目录>           # 预览
+  python rename_effect_cn.py <目录> --apply   # 执行并同步 fission_manifest.json
 """
 from __future__ import annotations
 
@@ -18,14 +21,26 @@ import re
 import sys
 from pathlib import Path
 
-from video_fission import EFFECT_TAG_BY_CN
+from video_fission import EFFECT_CN, EFFECT_TAG
 
 MANIFEST = "fission_manifest.json"
 IDX_RE = re.compile(r"^(?P<head>.+)-(?P<idx>\d{2})$")
+FULL_TO_KEY = {v: k for k, v in EFFECT_CN.items()}  # 中文全名 -> 英文key
+# 字母表: 旧缩写形态兜底反查
+LETTER_TO_KEY = {
+    "S": "sharpen",
+    "Z": "zoom",
+    "F": "speed",
+    "D": "frame_drop",
+    "T": "trim",
+    "C": "color",
+    "N": "noise",
+    "A": "audio_remix",
+    "H": "hook",
+}
 
 
 def build_plan(root: Path) -> list[tuple[Path, Path, str]]:
-    """返回 [(旧路径, 新路径, 新手法段)]。优先用清单里的 effects 判定。"""
     effects_by_path: dict[str, list[str]] = {}
     mf = root / MANIFEST
     if mf.exists():
@@ -44,20 +59,27 @@ def build_plan(root: Path) -> list[tuple[Path, Path, str]]:
         if "-" not in head:
             continue
         base, old_tag = head.rsplit("-", 1)
-        # 已经是缩写形态(全 ASCII 大写字母)就跳过
-        if re.fullmatch(r"[A-Z]+", old_tag):
+        # 已经是中文形态(含非 ASCII)就跳过
+        if not re.fullmatch(r"[A-Z]+", old_tag):
             continue
-        cn = [t for t in old_tag.split("+") if t]
-        effects = effects_by_path.get(str(p)) or []
-        if effects and sorted(effects) != sorted(cn):
-            cn = effects  # 文件名与清单对不上时以清单为准
-        abbr = "".join(EFFECT_TAG_BY_CN.get(t, "") for t in cn)
-        if not abbr:
-            print(f"[跳过] 手法无法识别: {p.name}")
+
+        # 清单里存的可能是英文 key, 也可能是中文全名(EFFECT_CN), 两种都归一成 key
+        raw = effects_by_path.get(str(p)) or []
+        keys = []
+        for item in raw:
+            if item in EFFECT_TAG:
+                keys.append(item)
+            elif item in FULL_TO_KEY:
+                keys.append(FULL_TO_KEY[item])
+        if not keys:
+            keys = [LETTER_TO_KEY[c] for c in old_tag if c in LETTER_TO_KEY]
+        if len(keys) != len(old_tag):
+            print(f"[跳过] 手法无法对齐: {p.name}")
             continue
-        new = p.with_name(f"{base}-{abbr}-{m.group('idx')}{p.suffix}")
+        cn_tag = "+".join(EFFECT_TAG[k] for k in keys)
+        new = p.with_name(f"{base}-{cn_tag}-{m.group('idx')}{p.suffix}")
         if new != p:
-            plan.append((p, new, abbr))
+            plan.append((p, new, cn_tag))
     return plan
 
 
@@ -84,7 +106,6 @@ def apply_plan(root: Path, plan: list[tuple[Path, Path, str]]) -> int:
                 if p.name in mapping:
                     r["output"] = str(p.with_name(mapping[p.name]))
                     n += 1
-        # 同步手法字段为缩写(顺带把清单里的 effects 保留为中文, 便于阅读)
         mf.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"清单已同步: {n} 条 output 路径")
     return done
