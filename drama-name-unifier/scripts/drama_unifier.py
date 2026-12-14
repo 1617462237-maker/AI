@@ -307,8 +307,24 @@ def cmd_apply(args):
             continue
 
         entries.sort(key=lambda x: x[0])
-        width = max(2, len(str(len(entries))))
-        for i, (rank, idx, fn, folder, p) in enumerate(entries, 1):
+
+        def _variant_key(fn, p):
+            """去掉地区段后的名字: 同一变体的 国内/国外 两份共用一个编号。"""
+            stem = fn[: -len(p["ext"])] if p.get("ext") else fn
+            reg = p.get("region") or ""
+            if reg and stem.endswith("-" + reg):
+                stem = stem[: -(len(reg) + 1)]
+            return stem
+
+        num_map, num = {}, 0
+        for _rank, _idx, fn, _folder, p in entries:
+            k = _variant_key(fn, p)
+            if k not in num_map:
+                num += 1
+                num_map[k] = num
+        width = max(2, len(str(num)))
+        for rank, idx, fn, folder, p in entries:
+            i = num_map[_variant_key(fn, p)]
             new_name = build_new_name(p, target, i, width)
             if folder == target and fn == new_name:
                 continue                      # 已经合规，不重复改
@@ -388,10 +404,10 @@ def cmd_check(args):
                 continue
             if p["drama"] != d:
                 bad_prefix.append(f"{d}/{fn}")
-            seen[p["idx"]] += 1
-        for idx, c in seen.items():
+            seen[(p["idx"], p.get("region") or "")] += 1
+        for (idx, reg), c in seen.items():
             if c > 1:
-                dup_idx.append(f"{d} 序号 {idx} 重复 {c} 次")
+                dup_idx.append(f"{d} 序号 {idx}{('-'+reg) if reg else ''} 重复 {c} 次")
 
     print(f"前缀与文件夹名不一致: {len(bad_prefix)}")
     for x in bad_prefix[:10]:

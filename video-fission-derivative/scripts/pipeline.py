@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 FISSION = HERE / "video_fission.py"
 ORGANIZE = HERE / "organize_by_drama.py"
 UNIFY = HERE / "unify_drama.py"
+SPLIT_REGION = HERE / "split_by_region.py"
 CLASSIFY = HERE / "classify_by_language.py"
 
 
@@ -62,6 +63,7 @@ def main() -> int:
                     help="配合 --classify-lang: 证据不足时的兜底语种, 如 印尼语")
     args = ap.parse_args()
 
+    region_list = [x.strip() for x in (args.regions or "").split(",") if x.strip()]
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -124,6 +126,17 @@ def main() -> int:
         if not args.dry_run:
             subprocess.run([sys.executable, str(UNIFY), "check", str(out)])
             print(f"归并计划留档: {plan_path}")
+
+    # 步骤2.8: 按地区分 国内/国外 子文件夹（仅当 --regions 非空）
+    if region_list:
+        print("[步骤2.8] 按地区分 国内/国外 子文件夹...")
+        cmd_r = [sys.executable, str(SPLIT_REGION), str(out)]
+        if args.dry_run:
+            cmd_r.append("--dry-run")
+        cp_r = subprocess.run(cmd_r)
+        if cp_r.returncode != 0:
+            print("[错误] 地区分文件夹失败", file=sys.stderr)
+            return cp_r.returncode
 
     # 步骤3(可选): 按语种归档
     if not args.classify_lang:
