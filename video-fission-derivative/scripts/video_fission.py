@@ -23,8 +23,8 @@ video_fission.py -- 视频随机裂变引擎
 命名模板:
   默认 {stem}_fission_{i:02d}{ext}
   提供 --drama-name 时改用 {drama}-{date}-{variant_tag}-{手法}-{i}.mp4
-  手法短名如 锐化+缩放+调色, 是本条实际抽中的组合(2026-12-11 用户要求写进文件名)
-  例: 东南亚小剧场-261211-视频裂变衍生-SYY-锐化+缩放-调色-01.mp4
+  手法段为英文缩写连写, 如 SZC = 锐化+缩放+调色, 是本条实际抽中的组合
+  例: 东南亚小剧场-261214-视频裂变衍生-SYY-SZC-01.mp4
   --no-effect-tag 可关掉手法段
 """
 
@@ -76,19 +76,23 @@ EFFECT_CN = {
 }
 
 # 2026-12-11 用户要求: 用了什么裂变手法必须写进文件名, 便于投放时一眼区分。
-# 用短名, 避免文件名过长; 多个手法用 effect_sep(默认 +)连接。
-# 例: 东南亚小剧场-261211-视频裂变衍生-SYY-锐化+缩放+调色-01.mp4
+# 2026-12-14 用户定版: 手法段改成英文单字母缩写, 直接连写不加分隔符, 避免中文文件名。
+#   S 锐化 / Z 缩放 / F 加速(Fast) / D 抽帧 / T 掐头去尾 / C 调色 / N 噪点 / A 音频重构 / H 钩子
+# 例: 东南亚小剧场-261214-SYY-SZC-01.mp4
 EFFECT_TAG = {
-    "sharpen": "锐化",
-    "zoom": "缩放",
-    "speed": "加速",
-    "frame_drop": "抽帧",
-    "trim": "掐头去尾",
-    "color": "调色",
-    "noise": "噪点",
-    "audio_remix": "音频重构",
-    "hook": "钩子",
+    "sharpen": "S",
+    "zoom": "Z",
+    "speed": "F",
+    "frame_drop": "D",
+    "trim": "T",
+    "color": "C",
+    "noise": "N",
+    "audio_remix": "A",
+    "hook": "H",
 }
+
+# 中文手法名 -> 英文缩写, 供重命名旧成片时反查
+EFFECT_TAG_BY_CN = {cn: EFFECT_TAG[k] for k, cn in EFFECT_CN.items()}
 
 # 各手法参数范围: (mild, normal, strong) 三档; 每档为 (min, max)
 # 调色(color)固定按 ±10% 取强档: brightness ±0.08, contrast/saturation 0.90~1.10, gamma 0.93~1.07
@@ -530,7 +534,7 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 effects: list[str], max_effects: int, strength: str,
                 crf: int, preset: str, dry_run: bool, name: str,
                 offset: int = 0, skip_existing: bool = False,
-                tag_effects: bool = True, effect_sep: str = "+",
+                tag_effects: bool = True, effect_sep: str = "",
                 combos: list[tuple[str, ...]] | None = None) -> list[dict[str, Any]]:
     """combos: 本片每个变体预先分配好的手法组合(来自整批分配表), 保证批内不雷同。"""
     info = probe(src)
@@ -725,7 +729,7 @@ def main() -> int:
     ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
     ap.add_argument("--no-effect-tag", action="store_true",
                     help="文件名不带手法标记（默认带, 例: 剧名-261211-视频裂变衍生-SYY-锐化+缩放-01.mp4）")
-    ap.add_argument("--effect-sep", default="+",
+    ap.add_argument("--effect-sep", default="",
                     help="手法标记之间的连接符（默认 +）")
     args = ap.parse_args()
 
@@ -787,7 +791,7 @@ def main() -> int:
     if args.name_mode != "stem":
         if not args.no_effect_tag:
             print(f"[命名] 文件名带手法标记, 例: 剧名-{args.date_tag or '日期'}-"
-                  f"{args.variant_tag}-锐化{args.effect_sep}缩放-01.mp4")
+                  f"{args.variant_tag}-S{args.effect_sep}Z-01.mp4")
         for src in inputs:
             base, offset = name_map[str(src)]
             print(f"[命名] {src.name} -> {base}-{offset + 1:02d}..{offset + args.count:02d}")
