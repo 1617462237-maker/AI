@@ -1,0 +1,155 @@
+---
+name: 易创剪辑跑通v1.0
+description: 易创(ec.adsl.cn)高光片段批量剪辑——2026-12-14 全流程实测跑通版。覆盖定位素材→认领/复制团队任务→片头0.3+片尾裁剪→剪辑→入库→素材库名改空格→推国内→推国外(改素材库名再推，禁止 post_adint_rename)→核对。适用「高光片段/废话剪辑/批量剪剧/入库推送/国内国外/剪辑这部剧」等需求。核心铁律：post_adint_rename 会把网盘视频改坏，国外版必须靠"素材库改名→推送→改回"实现，绝不推送后改名；put_material 改素材库名不坏视频（实测 HTTP200 可读）。
+agent_created: true
+version: 1.0
+---
+
+# 易创剪辑跑通 v1.0（2026-12-14 全流程实测）
+
+平台：`https://ec.adsl.cn/`，MCP 端点 `https://ec.adsl.cn/prod-api/mcp`（443 端口）。
+认证：`Authorization: Bearer <JWT>`。
+
+这是把 2026-12-11 ~ 12-14 所有踩坑和实测结论固化后的**跑通版**。相对旧 skill `e-create-highlight-clip` 的关键修正见文末「实测修正」。
+
+## 一、两条铁律（违反必返工）
+
+1. **绝不调用 `post_adint_rename`**（2026-12-14 实测）。推送到易投网盘后改名，会导致视频在易投后台**打不开**。国外版要正确命名，必须走「素材库改名 → 推送 → 改回」的路子（见第七步），不能推送后改名。
+2. **`put_material` 改素材库名是安全的**（2026-12-14 实测）。改名只改 name 字段，视频 URL 不变、HTTP 200 可下载、ffprobe 正常。之前"562 条改视频不能用"的结论不成立，真正元凶是 `post_adint_rename` 和/或并发/version 冲突，不是 `put_material` 本身。
+
+## 二、命名规则
+
+- 用**英文半角空格**（0x20），不用下划线、不用符号。
+- 命名格式：`<剧名>-<日期6位>-<剪辑人缩写>-<国内|国外>-<序号>`
+  - 例：`I Kissed a Mummy and Woke the Pharaoh 亲吻木乃伊唤醒法老-261214-SYY-国内-1`
+  - 剪辑人：苏月圆 → 缩写 `SYY`
+- `clean_name()`：只保留中文/拉丁字母(含重音)/数字/空格，撇号删、中英边界补空格、连续空格压一个。
+- **平台 `outputs_save` 会把空格转成下划线**——这是平台行为，源头写空格挡不住。所以入库后必须用 `put_material` 改回空格版（见第六步）。
+- `{剪辑人}` 这类占位符平台不会替换，会原样写进名字。要什么名字就直接拼什么。
+- 模板字幕槽位里的剧名保持原文（`!`/`-`/撇号不改），只对任务名/素材名/文件名清洗。
+
+```python
+def clean_name(s):
+    import re
+    s = s.replace("'", "").replace("\u2019", "")
+    s = re.sub(r"[^\u4e00-\u9fffA-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff0-9 ]+", " ", s)
+    s = re.sub(r"([A-Za-z0-9\u00c0-\u00ff])([\u4e00-\u9fff])", r"\1 \2", s)
+    s = re.sub(r"([\u4e00-\u9fff])([A-Za-z0-9\u00c0-\u00ff])", r"\1 \2", s)
+    return re.sub(r" +", " ", s).strip()
+```
+
+## 三、定位素材
+
+1. `get_material_drama_options` 拿剧名清单，用中文剧名匹配（英文常搜不到）。若关键词在素材库 `get_material_list` 搜不到，别急着说缺素材——先用剧目清单匹配 dramaId。
+2. **MCP 的 `get_material_list` 按 dramaId/dramas 筛选失效**，必须走 REST：
+   ```
+   GET /prod-api/material/list?dramas=<urlencode(json数组)>&pageNum=1&pageSize=200
+   ```
+   返回在 `data.rows`。数组元素形如 `{"dramaName":..,"vendor":..,"originPlatform":"","dramaId":..}`。
+3. 按 episode 排序，`materialId` 是字符串雪花 ID，禁 `Number()`。用户说 15 集就取 episode 1..15。
+
+## 四、团队任务归属（三级，不跳级）
+
+`put_task_team_task_id_owner` 认领，`post_task_task_id_copy` 复制，`post_tool_highlight_fragment` 新建。
+
+| 情形 | 动作 |
+|---|---|
+| 无主（ownerId null） | 认领（最省事，省去 analyze） |
+| 别人已认领 | 不抢，复制 |
+| 复制不可用且无主 | 认领，失败才新建 |
+
+- **认领优先**：无主且已 `awaiting_review`（有标记）的任务直接认领，跳过 analyze——实测新建任务 analyze 会卡 90%，认领能绕开。
+- **复制后不要重新分析**。副本继承标记。
+- **副本减集数**：素材全传（必须与源分析那批一致，否则报"原片与本次分析使用的视频不一致"），在时间轴上删掉多余集数的标记即可（`trim_markers` 的 `max_ep` 参数就是干这个的），不重新分析、不新建任务。
+- 改名用 `put_tool_highlight_fragment_task_id_title`，参数是 `taskName`（不是 `title`，传错报 422）。这是唯一允许的"事后改名"，因为不涉及视频。
+
+## 五、裁剪（首次 clip 前，全部剧种）
+
+用 `put_tool_highlight_fragment_task_id_markers` 写标记（等价于平台批量裁剪）。
+
+- **片头固定 0.3 秒**。
+- **片尾先测再填**：下载第一集原片，`python static_tail.py <第一集.mp4> 20`，读出结尾静止时长 T。裁剪值 = T − 0.5（停 3 秒填 2.5）。≤0.5 秒不裁。保留的 0.5 秒在静止段**前段**。
+- `trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)` 会：抬 start 到 head、回退 end 到 dur-tail、删掉 videoIndex>max_ep 的标记、重算 globalTime、配对校验。
+- 已渲染完的任务再 clip 会卡 5%，等于废掉。只做一次。
+
+## 六、剪辑 + 入库
+
+```
+post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:10, durationMax:120, startRepeatLimit:2, outputCount:0, playSpeed:1.2, ...}
+```
+参数与建任务一致。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
+
+**入库**：
+```
+post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefix:<空格版前缀-国内>}
+```
+平台自动加 `-1、-2…`，且把空格转下划线。返回 `saved[]` / `updated[]` 里有 materialId。
+
+**素材库名改空格**（安全，必做）：逐条 `put_material {materialId, version, name:<空格版>}`。version 用 `get_material_material_id` 回显值。
+
+## 七、推送国内/国外（核心，别踩坑）
+
+### 国内（简单）
+直接 `post_adint_push {materialIds:<27个>, targetDir:<.../国内/>, appendPusherSuffix:false}`。素材库已是空格版名，推上去就是对的。**不调用任何改名接口**。
+
+### 国外（关键：改素材库名再推，绝不推送后改名）
+```
+1. put_material 把这批素材名改成"国外"版（<剧名>-<日期>-<剪辑人>-国外-N）
+2. post_adint_push 推到 .../国外/  —— 推上去就是国外名，无需改名
+3. put_material 把素材库名改回"国内"版（保持素材库一份、国内名）
+```
+**全程不调用 `post_adint_rename`。** 实测：推送后改名 → 视频打不开；改素材库名再推 → 视频正常。
+
+推送分批：每批 20 个 materialId，批间 sleep 15 秒。`get_task_task_id` 查推送任务到 success。
+
+## 八、模板与槽位（按语种）
+
+| 语种 | templateId | 模板名 | 剧名槽位 |
+|---|---|---|---|
+| 英语 | `2120070209343934464` | 英文后续免费看 | index 1 |
+| 西语国外 | `2130118922315313152` | 西语-syy-国外 | index 0（只填正文不带《》） |
+| 西语国内 | `2130111249410764800` | 西语模板-syy-国内 | index 2 |
+| 印尼语 | `2130933288644661248` | 印尼语-syy | index 2 |
+
+- 平台自带模板直接采用，不改、不新建。
+- **别信 `detectedLanguage`**：实测印尼语剧被标成 `en`。用字幕文件判断——下载 `highlightFragment.subtitleUrl`，看 `cues[].text` 原文。
+- `clipModeId` = `2113150205380800512`。
+- `texts` 清掉以 `_` 开头的内部字段。
+
+## 九、网盘目录
+
+- 推送前**先确认目录存在**，没有就问用户，不要自己新建或乱放。
+- 目录可能在任意日期下，不只在任务日期。用 `get_adint_entries {path:"/海外漫剧/成材明星组/", kinds:"dir"}` 列所有日期，逐个搜剧名关键词。
+- `get_adint_entries` 必须传 `kinds`（`file`/`dir`/`all`），`pageSize` ≤100。
+
+## 十、核对收尾
+
+- 素材库、国内目录、国外目录各核对条数、编号连续、无下划线、国内/国外标识正确。
+- 素材库只留国内名一份。
+- 交付汇报：不用表格、不写 md 清单，直接在对话里文字说明条数、命名、目录、标识。
+- **后台任务不弹新对话**：监控/自动检查一律后台静默跑，结果回当前对话，不建弹窗自动化。
+
+## 十一、实测修正（相对旧 skill e-create-highlight-clip）
+
+| 旧口径（错） | 跑通结论（对） |
+|---|---|
+| 下划线源于命名写错，平台不会转 | `outputs_save` 会把空格转下划线，源头挡不住，入库后必须 `put_material` 改回 |
+| `put_material` 会改坏视频，禁止 | 实测安全，视频 URL 独立、HTTP 200 可读 |
+| 禁止 `post_adint_rename`（当时归因错） | 确实禁止，但真因是它把网盘视频改坏；国外版改用"素材库改名→推送→改回" |
+| 入库后无法补救 | 素材库名可以 `put_material` 改回，网盘名靠推送前定好 |
+
+## 十二、接口坑速查
+
+| 现象 | 处理 |
+|---|---|
+| 任务在个人"高光任务"列表看不到 | 它是团队任务（有 teamId），在团队任务列表里；认领不会变个人任务 |
+| 改名接口 422 | `put_tool_highlight_fragment_task_id_title` 参数是 `taskName` 不是 `title` |
+| analyze 卡 90% / clip 卡 5% 超 15 分钟 | 优先认领现成的已分析任务绕开；卡住就取消重建，别死等；平台集群堵时纯等待 |
+| 推送后视频打不开 | 检查是否用了 `post_adint_rename`，改用素材库改名再推 |
+| 名字带 `{剪辑人}` 之类占位符 | 平台不替换占位符，拼 namePrefix 时直接写实际值 |
+| 复制任务报"原片与本次分析使用的视频不一致" | 素材必须与源分析那批一致，全传，只删标记 |
+
+## 十三、参考
+
+- 完整参数与字段：`references/api_reference.md`（注意：其中 v1.4 的"平台转下划线是正常行为"已在本文件修正）
+- 静帧检测：`scripts/static_tail.py <视频> <秒数>`
