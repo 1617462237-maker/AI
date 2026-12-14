@@ -75,6 +75,10 @@ pipeline 依次做两件事：
    移动后会把 `fission_manifest.json` 里的 `output` 路径改写进 `剧名/` 子文件夹
    （`apply_moves`），清单与实际文件始终对得上。
 
+**出片后的收尾归并**（同一部剧被拆成中/英多个文件夹、前缀不一致、合并后序号撞车）
+交给 skill `drama-name-unifier`：scan 出计划 → 人工确认 → apply 合并+中英双语短名+01..N 重编+清单同步 → check 复核。
+本 skill 只管“按剧名建初版文件夹”，不负责同剧异名合并。
+
 **命名规范（用户 2026-12-10 定）**：视频文件名和文件夹名里，该是空格的地方就用空格，
 不用下划线或任何符号替代。`naming.py` 是唯一实现，规则：
 - 源文件名里的 `_` 一律还原成空格，如 `Gorda_y_Traicionada_Volvi_a_Ganar` → `Gorda y Traicionada Volvi a Ganar`
