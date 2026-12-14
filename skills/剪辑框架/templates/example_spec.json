@@ -1,0 +1,19 @@
+{
+  "name": "剪映自动剪辑示例",
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "video": [
+    {"src": "D:/素材/片段1.mp4", "start": "0s", "dur": "4s"},
+    {"src": "D:/素材/片段2.mp4", "start": "4s", "dur": "3s", "transition": "叠化"},
+    {"src": "D:/素材/封面.jpg", "start": "7s", "dur": "2.5s", "track": "主轨"}
+  ],
+  "audio": [
+    {"src": "D:/素材/解说.mp3", "start": "0s", "dur": "9.5s", "volume": 1.0, "track": "解说"},
+    {"src": "D:/素材/bgm.mp3", "start": "0s", "dur": "9.5s", "volume": 0.6, "fade_in": "1s", "fade_out": "1.5s", "track": "BGM"}
+  ],
+  "text": [
+    {"text": "标题文字", "start": "0s", "dur": "2.5s", "font_size": 10}
+  ],
+  "srt": {"path": "D:/素材/字幕.srt", "offset": 0}
+}

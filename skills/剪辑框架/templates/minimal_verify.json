@@ -1,0 +1,12 @@
+{
+  "name": "验证_最小草稿",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "video": [
+    {"src": "C:/Users/HP/AppData/Local/Temp/jy_verify_bg.png", "start": "0s", "dur": "3s"}
+  ],
+  "text": [
+    {"text": "剪映打开验证", "start": "0s", "dur": "3s", "font_size": 12}
+  ]
+}

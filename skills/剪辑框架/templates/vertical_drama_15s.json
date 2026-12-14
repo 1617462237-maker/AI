@@ -1,0 +1,20 @@
+{
+  "name": "竖屏短剧_15秒模板",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "video": [
+    {"src": "C:/素材/片段1.mp4", "start": "0s", "dur": "5s", "volume": 1.0},
+    {"src": "C:/素材/片段2.mp4", "start": "5s", "dur": "5s", "transition": "叠化"},
+    {"src": "C:/素材/片段3.mp4", "start": "10s", "dur": "5s"}
+  ],
+  "audio": [
+    {"src": "C:/素材/解说.mp3", "start": "0s", "dur": "12s", "volume": 1.0, "track": "解说"},
+    {"src": "C:/素材/bgm.mp3", "start": "0s", "dur": "15s", "volume": 0.3,
+     "fade_in": "1s", "fade_out": "1.5s", "track": "BGM"}
+  ],
+  "text": [
+    {"text": "想看后续？点链接免费看全集", "start": "12s", "dur": "3s", "font_size": 8}
+  ],
+  "srt": {"path": "C:/素材/字幕.srt", "offset": 0}
+}
