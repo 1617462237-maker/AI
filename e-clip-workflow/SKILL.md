@@ -1,11 +1,11 @@
 ---
-name: 易创剪辑跑通v1.0
+name: 易创剪辑跑通v1.1
 description: 易创(ec.adsl.cn)高光片段批量剪辑——2026-12-14 全流程实测跑通版。覆盖定位素材→认领/复制团队任务→片头0.3+片尾裁剪→剪辑→入库→素材库名改空格→推国内→推国外(改素材库名再推，禁止 post_adint_rename)→核对。适用「高光片段/废话剪辑/批量剪剧/入库推送/国内国外/剪辑这部剧」等需求。核心铁律：post_adint_rename 会把网盘视频改坏，国外版必须靠"素材库改名→推送→改回"实现，绝不推送后改名；put_material 改素材库名不坏视频（实测 HTTP200 可读）。命名 <剧名>-<推送日期>-SYY-国内|国外-N（剪辑人固定 SYY，不加语种前缀）；推送路径 /海外漫剧/新剧/<日期>/国内|国外/<剧名文件夹>/，找不到就回溯到新剧层级搜。
 agent_created: true
-version: 1.0
+version: 1.1
 ---
 
-# 易创剪辑跑通 v1.0（2026-12-14 全流程实测）
+# 易创剪辑跑通 v1.1（2026-12-14 全流程实测）
 
 平台：`https://ec.adsl.cn/`，MCP 端点 `https://ec.adsl.cn/prod-api/mcp`（443 端口）。
 认证：`Authorization: Bearer <JWT>`。
@@ -133,6 +133,8 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 4. `get_adint_entries` 必须传 `kinds`（`file`/`dir`/`all`），`pageSize` ≤100。
 
 **只动本次指定的剧**：素材库/网盘里其他剧的文件一概不碰。
+
+**推送前先查目标文件夹是否已有本批文件**（2026-12-14 踩坑）：命名前缀变了（如 US- → 剧名开头）时，同名覆盖不成立，直接推会产生两套重复。若目标文件夹已有旧命名文件，先让用户清空，或确认能同名覆盖，再推。
 
 ## 十、核对收尾
 
