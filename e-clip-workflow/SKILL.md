@@ -165,6 +165,9 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 复制/认领任务报"原片与本次分析使用的视频不一致" | clip 的 materialIds 必须用任务自己 `params.materials`（源分析那批），不能用重新查的素材；全传，只在标记层删多余集数 |
 | 提交 clip 后任务退回 awaiting_review、outs 一直 0 | 重复提交 clip 会打断正在渲染的任务。提交一次后**只轮询、绝不重复提交**。认领的团队任务同样有此坑 |
 | 认领的团队任务无法转个人 | 创建人与归属人不一致时平台拒绝转个人；但用源素材集仍能正常 clip |
+| REST 查素材返回 0 条、误以为未上架 | **vendor 必须用剧目清单 `get_material_drama_options` 返回的 vendor 值**（如"网眼"），传空字符串查不到素材。素材没上架时 dramaId 存在但 rows=0；先核对 vendor 再下结论 |
+| clip 报"集群渲染服务不可用"failed | 平台侧临时故障，任务和标记都在，**重新提交一次 clip** 通常成功（狼族错嫁实测重提交后 2 分钟出片） |
+| 团队任务被他人 running 占着 | 不能抢、复制会提示"任务正在执行中"；直接新建任务（mids 用自己查的前15集） |
 | clip 提交后状态不动、clipParams 仍是旧值 | 先查原始报错：**任务名超过 100 字符会被拒**（长英文剧名+中文名很容易超）。`taskName` 截到 ≤100（按空格截断），`put_tool_highlight_fragment_task_id_title` 同步改短，再提交。别误判成团队任务坑 |
 
 ## 十三、参考
