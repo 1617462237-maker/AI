@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""逐帧合成：模糊打码 → 顶部 CTA → 目标语言字幕；配音版换音轨，原声版保留原音轨"""
+"""逐帧合成：模糊打码 → 顶部 CTA → 目标语言字幕
+支持 --variant both 一次解码同时输出配音版和原声版（批量时省一半时间）"""
 import argparse, os, subprocess, sys
 import cv2
 import numpy as np
@@ -15,19 +16,37 @@ def load_layer(path):
     return img[:, :, :3].astype(np.float32), img[:, :, 3:4].astype(np.float32) / 255.0
 
 
+def start_ffmpeg(cfg, W, H, fps, duration, variant, out, wav):
+    if variant == "dubbed":
+        if not wav or not os.path.exists(wav):
+            raise SystemExit("配音版需要 --wav")
+        audio_input, audio_args = wav, ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+    else:
+        audio_input, audio_args = cfg["src"], ["-c:a", "copy"]
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    cmd = ["ffmpeg", "-y", "-v", "error",
+           "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
+           "-i", audio_input,
+           "-map", "0:v:0", "-map", "1:a:0",
+           "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p"] + audio_args + \
+          ["-t", f"{duration:.3f}", "-movflags", "+faststart", out]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--schedule", required=True)
+    ap.add_argument("--schedule-original", default="")
     ap.add_argument("--layers", required=True)
-    ap.add_argument("--variant", choices=["dubbed", "original"], required=True)
+    ap.add_argument("--variant", choices=["dubbed", "original", "both"], required=True)
     ap.add_argument("--wav", default="")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default="")
+    ap.add_argument("--dubbed-out", default="")
+    ap.add_argument("--original-out", default="")
     a = ap.parse_args()
 
     cfg = load_json(a.config)
-    sched = load_json(a.schedule)["sched"]
-    meta = load_json(os.path.join(a.layers, "meta.json"))["meta"]
     info = probe_video(cfg["src"])
     W, H = int(info["width"]), int(info["height"])
     fps = info["fps"]
@@ -35,32 +54,32 @@ def main():
     duration = total_frames / fps
     sigma = float(cfg.get("compose", {}).get("blur_sigma", 24))
 
-    # 每个打码区域预先生成蒙版，带 from/to 可适配片尾卡换版式
     masks = []
     for r in cfg["blur_regions"]:
         m = region_mask(H, W, int(r["x0"]), int(r["x1"]), int(r["y0"]), int(r["y1"]), int(r.get("feather", 0)))
-        masks.append((m, r.get("from", 0), r.get("to", total_frames - 1), r.get("note", "")))
+        masks.append((m, r.get("from", 0), r.get("to", total_frames - 1)))
 
+    meta = load_json(os.path.join(a.layers, "meta.json"))["meta"]
     cta_on = cfg.get("cta", {}).get("enabled", True)
     cta = load_layer(os.path.join(a.layers, "cta.png")) if cta_on else None
     cta_frames = meta.get("cta", {}).get("frames", [0, None]) if cta_on else [0, None]
-    subs = {s["key"]: load_layer(os.path.join(a.layers, s["key"] + ".png")) for s in sched}
+    layer_cache = {}
 
-    if a.variant == "dubbed":
-        if not a.wav or not os.path.exists(a.wav):
-            raise SystemExit("配音版需要 --wav 指向泰语/目标语言配音轨")
-        audio_input, audio_args = a.wav, ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
-    else:
-        audio_input, audio_args = cfg["src"], ["-c:a", "copy"]
+    def layer(key):
+        if key not in layer_cache:
+            layer_cache[key] = load_layer(os.path.join(a.layers, key + ".png"))
+        return layer_cache[key]
 
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    cmd = ["ffmpeg", "-y", "-v", "error",
-           "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
-           "-i", audio_input,
-           "-map", "0:v:0", "-map", "1:a:0",
-           "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p"] + audio_args + \
-          ["-t", f"{duration:.3f}", "-movflags", "+faststart", a.out]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    states = []
+    if a.variant in ("dubbed", "both"):
+        states.append(dict(name="dubbed", sched=load_json(a.schedule)["sched"],
+                           out=(a.dubbed_out if a.variant == "both" else a.out), wav=a.wav))
+    if a.variant in ("original", "both"):
+        sp = a.schedule_original if (a.variant == "both" and a.schedule_original) else a.schedule
+        states.append(dict(name="original", sched=load_json(sp)["sched"],
+                           out=(a.original_out if a.variant == "both" else a.out), wav=""))
+    for st in states:
+        st["proc"] = start_ffmpeg(cfg, W, H, fps, duration, st["name"], st["out"], st["wav"])
 
     cap = cv2.VideoCapture(cfg["src"])
     idx = 0
@@ -68,31 +87,35 @@ def main():
         ok, frame = cap.read()
         if not ok or idx >= total_frames:
             break
-        f = frame.astype(np.float32)
+        f0 = frame.astype(np.float32)
         blur = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma, sigmaY=sigma).astype(np.float32)
         combined = np.zeros((H, W), dtype=np.float32)
-        for m, f0, f1, note in masks:
-            if f0 <= idx <= f1:
+        for m, fr0, fr1 in masks:
+            if fr0 <= idx <= fr1:
                 np.maximum(combined, m, out=combined)
         m3 = combined[:, :, None]
-        f = f * (1 - m3) + blur * m3
-        if cta is not None and (cta_frames[0] <= idx) and (cta_frames[1] is None or idx <= cta_frames[1]):
-            bgr, alpha = cta
-            f = f * (1 - alpha) + bgr * alpha
-        for s in sched:
-            if s["sub_f0"] <= idx <= s["sub_f1"]:
-                bgr, alpha = subs[s["key"]]
+        masked = f0 * (1 - m3) + blur * m3
+        for st in states:
+            f = masked.copy()
+            if cta is not None and cta_frames[0] <= idx and (cta_frames[1] is None or idx <= cta_frames[1]):
+                bgr, alpha = cta
                 f = f * (1 - alpha) + bgr * alpha
-                break
-        proc.stdin.write(np.clip(f + 0.5, 0, 255).astype(np.uint8).tobytes())
+            for s in st["sched"]:
+                if s["sub_f0"] <= idx <= s["sub_f1"]:
+                    bgr, alpha = layer(s["key"])
+                    f = f * (1 - alpha) + bgr * alpha
+                    break
+            st["proc"].stdin.write(np.clip(f + 0.5, 0, 255).astype(np.uint8).tobytes())
         idx += 1
         if idx % 100 == 0:
             print("  frames", idx)
-    proc.stdin.close()
-    rc = proc.wait()
-    print(f"[{a.variant}] 写入 {idx} 帧, ffmpeg rc={rc} -> {a.out}")
-    if rc != 0:
-        sys.exit(rc)
+    for st in states:
+        st["proc"].stdin.close()
+    for st in states:
+        rc = st["proc"].wait()
+        print(f'[{st["name"]}] 写入 {idx} 帧, ffmpeg rc={rc} -> {st["out"]}')
+        if rc != 0:
+            sys.exit(rc)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,14 @@ def main():
     tempo_max = float(tts_cfg.get("tempo_max", 1.7))
 
     lines = cfg["lines"]
+    if not lines:
+        # 无对白素材：配音版用静音轨，仍然输出两个版本
+        subprocess.run([FFMPEG if False else "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{duration:.3f}",
+                        "-c:a", "pcm_s16le", a.wav], check=True)
+        save_json(a.schedule, dict(tempo=1.0, rate=rate, mode=mode, sched=[]))
+        print("无对白：生成静音配音轨", a.wav)
+        return
     jobs = []
     for i, ln in enumerate(lines):
         voice = resolve_voice(ln.get("voice"), prof, ln.get("voice_hint"))

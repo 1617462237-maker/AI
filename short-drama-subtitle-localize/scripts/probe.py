@@ -130,6 +130,59 @@ def detect_segments(ocr_items, overlay_clusters, H, fps):
     return segs
 
 
+
+def subtitle_segments_by_mask(frames, ocr_items, overlays, ocr, H, fps):
+    """按字幕带白色像素变化切段，每段取中间帧 OCR（比逐帧 OCR 快且能抓到单字字幕）"""
+    overlay_boxes = [c["bbox"] for c in overlays]
+    ys = []
+    for fi, items in ocr_items:
+        for it in items:
+            b = it["box"]; cy = (b[1]+b[3])/2
+            if 0.50*H <= cy <= 0.92*H and not any(iou(b, ob) > 0.4 for ob in overlay_boxes):
+                ys.append((b[1], b[3]))
+    if ys:
+        y0 = max(0, int(np.median([v[0] for v in ys])) - 12)
+        y1 = min(H, int(np.median([v[1] for v in ys])) + 12)
+    else:
+        y0, y1 = int(0.58*H), int(0.84*H)
+    masks, counts = [], []
+    for fr in frames:
+        g = cv2.cvtColor(fr[y0:y1], cv2.COLOR_BGR2GRAY)
+        m = (g > 210).astype(np.uint8)
+        masks.append(m); counts.append(int(m.sum()))
+    def iou_m(a, b):
+        u = (a|b).sum(); return float((a&b).sum())/u if u else 1.0
+    cuts = [0]
+    prev = masks[0]
+    for i in range(1, len(masks)):
+        if iou_m(prev, masks[i]) < 0.52 and max(counts[i], counts[i-1]) > 150:
+            cuts.append(i)
+        prev = masks[i]
+    cuts.append(len(masks))
+    segs = []
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        mid = (a+b)//2
+        if max(counts[a:b]) < 150 or b-a < 3:
+            continue
+        crop = frames[mid][max(0,y0-8):min(H,y1+8), :]
+        c = cv2.resize(crop, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+        res, _ = ocr(c)
+        items = [it for it in (res or []) if float(it[2]) > 0.4]
+        txt = "".join(it[1] for it in sorted(items, key=lambda x: x[0][0][0]))
+        if items:
+            xs, ys_all = [], []
+            for item in items:
+                for pt in item[0]:
+                    xs.append(pt[0]); ys_all.append(pt[1])
+            box = [int(min(xs)/2.5), int(min(ys_all)/2.5+y0-8),
+                   int(max(xs)/2.5), int(max(ys_all)/2.5+y0-8)]
+        else:
+            box = [0, y0, frames[mid].shape[1], y1]
+        segs.append(dict(f0=a, f1=b-1, text=txt, bbox=box,
+                         time=[round(a/fps,2), round(b/fps,2)], band=[y0,y1],
+                         white_px=int(np.median(counts[a:b]))))
+    return segs, (y0, y1)
+
 def pitch_hint(wav16k, fps, f0, f1, sr=16000):
     import wave
     w = wave.open(wav16k, "rb")
@@ -216,7 +269,8 @@ def main():
 
     overlays = cluster_boxes(flat, min_frames_ratio=0.05)
     H = info["height"]
-    segs = detect_segments(ocr_items, overlays, H, info["fps"])
+    segs, band = subtitle_segments_by_mask(frames, ocr_items, overlays, ocr, H, info["fps"])
+    print("字幕带 y:", band)
     wav16k_path = os.path.join(os.path.dirname(os.path.abspath(a.out)), "probe_audio16k.wav")
     extract_wav(a.src, wav16k_path)
     for s in segs:
@@ -228,6 +282,19 @@ def main():
     asr = []
     if not a.no_asr:
         asr = asr_reference(a.src, os.path.join(os.path.dirname(os.path.abspath(a.out)), "probe_asr.srt"))
+        import re
+        for sg in segs:
+            if sg["text"]:
+                continue
+            t0, t1 = sg["time"]
+            for seg in asr:
+                m = re.match(r"(\d+):(\d+):(\d+)[.,](\d+) --> (\d+):(\d+):(\d+)[.,](\d+)", seg["time"])
+                if not m: continue
+                v = list(map(int, m.groups()))
+                a0 = v[0]*3600+v[1]*60+v[2]+v[3]/100; a1 = v[4]*3600+v[5]*60+v[6]+v[7]/100
+                if a0 <= t1 and a1 >= t0:
+                    sg["text"] = seg["text"]; sg["text_from_asr"] = True
+                    break
 
     result = dict(video=info, segments=segs, overlays=overlays,
                   scene_cuts=scene_cuts(frames, info["fps"]), asr=asr)

@@ -8,6 +8,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 
 
+def naming_subdir(cfg, stem):
+    n = cfg.get("naming", {})
+    if n.get("subdir"):
+        return stem
+    return ""
+
+
 def call(script, *args):
     cmd = [PY, os.path.join(HERE, script), *[str(x) for x in args]]
     print("+", " ".join(cmd))
@@ -25,6 +32,9 @@ def main():
     stem = cfg.get("stem") or os.path.splitext(os.path.basename(src))[0]
     lang = cfg["lang"]
     out_dir = cfg["out_dir"]
+    # 批量时同名规范会撞名：用命名子目录区分源片（单条可不设）
+    if naming_subdir(cfg, stem):
+        out_dir = os.path.join(out_dir, naming_subdir(cfg, stem))
     os.makedirs(out_dir, exist_ok=True)
     work = cfg.get("work_dir") or os.path.join(out_dir, "_work", stem)
     os.makedirs(work, exist_ok=True)
@@ -60,22 +70,32 @@ def main():
         return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{lang_label}.mp4"
 
     outputs = {}
-    if a.variant in ("both", "dubbed"):
+    out_dub = os.path.join(out_dir, out_name(prof["dub_zh"]))
+    out_orig = os.path.join(out_dir, out_name("原配音"))  # 音轨=源片原语言，绝不生成目标语言配音
+
+    if a.variant == "both":
         call("tts.py", "--config", cfg_path, "--schedule", sched_dubbed,
              "--wav", voice_wav, "--work-dir", work)
         call("render_layers.py", "--config", cfg_path, "--schedule", sched_dubbed, "--out-dir", layers)
-        out = os.path.join(out_dir, out_name(prof["dub_zh"]))
-        call("compose.py", "--config", cfg_path, "--schedule", sched_dubbed, "--layers", layers,
-             "--variant", "dubbed", "--wav", voice_wav, "--out", out)
-        outputs["dubbed"] = out
-
-    if a.variant in ("both", "original"):
-        if not os.path.exists(os.path.join(layers, "meta.json")):
-            call("render_layers.py", "--config", cfg_path, "--schedule", sched_original, "--out-dir", layers)
-        out = os.path.join(out_dir, out_name("原配音"))  # 音轨=源片原语言，绝不生成目标语言配音
-        call("compose.py", "--config", cfg_path, "--schedule", sched_original, "--layers", layers,
-             "--variant", "original", "--out", out)
-        outputs["original"] = out
+        # 一次解码同时输出两版，批量时省一半时间
+        call("compose.py", "--config", cfg_path, "--schedule", sched_dubbed,
+             "--schedule-original", sched_original, "--layers", layers, "--variant", "both",
+             "--wav", voice_wav, "--dubbed-out", out_dub, "--original-out", out_orig)
+        outputs = dict(dubbed=out_dub, original=out_orig)
+    else:
+        if a.variant == "dubbed":
+            call("tts.py", "--config", cfg_path, "--schedule", sched_dubbed,
+                 "--wav", voice_wav, "--work-dir", work)
+            call("render_layers.py", "--config", cfg_path, "--schedule", sched_dubbed, "--out-dir", layers)
+            call("compose.py", "--config", cfg_path, "--schedule", sched_dubbed, "--layers", layers,
+                 "--variant", "dubbed", "--wav", voice_wav, "--out", out_dub)
+            outputs["dubbed"] = out_dub
+        else:
+            if not os.path.exists(os.path.join(layers, "meta.json")):
+                call("render_layers.py", "--config", cfg_path, "--schedule", sched_original, "--out-dir", layers)
+            call("compose.py", "--config", cfg_path, "--schedule", sched_original, "--layers", layers,
+                 "--variant", "original", "--out", out_orig)
+            outputs["original"] = out_orig
 
     for k, v in outputs.items():
         print(f"{k}: {v}")
