@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """交付前校验：无残留中文、CTA/字幕位置、时长/音量、配音覆盖"""
-import argparse, os, subprocess, sys
+import argparse, hashlib, os, subprocess, sys
 import cv2, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import load_json, probe_video, lang_profile, extract_wav
@@ -58,6 +58,12 @@ def loudness(path, label):
     print(f"[{label}] 音量:", "; ".join(lines))
 
 
+def audio_md5(path):
+    out = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-map", "0:a",
+                                   "-c", "copy", "-f", "md5", "-"], stderr=subprocess.DEVNULL).decode()
+    return out.strip()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -65,6 +71,15 @@ def main():
     ap.add_argument("--original", required=True)
     a = ap.parse_args()
     cfg = load_json(a.config)
+    src_md5 = audio_md5(cfg["src"])
+    orig_md5 = audio_md5(a.original)
+    dub_md5 = audio_md5(a.dubbed)
+    print(f"[音轨核对] 源片={src_md5}")
+    print(f"[音轨核对] 原声版={orig_md5} {'✅ 与源片一致（原语言配音）' if orig_md5 == src_md5 else '❌ 不一致！'}")
+    print(f"[音轨核对] 配音版={dub_md5} {'✅ 已换成目标语言配音' if dub_md5 != src_md5 else '❌ 未换音轨！'}")
+    if orig_md5 != src_md5 or dub_md5 == src_md5:
+        print("[失败] 音轨版本不符合要求")
+        sys.exit(1)
     for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
         if not os.path.exists(path):
             raise SystemExit(f"缺少成片: {path}")

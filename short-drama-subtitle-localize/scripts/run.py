@@ -61,7 +61,7 @@ def main():
     if a.variant in ("both", "original"):
         if not os.path.exists(os.path.join(layers, "meta.json")):
             call("render_layers.py", "--config", cfg_path, "--schedule", sched_original, "--out-dir", layers)
-        out = os.path.join(out_dir, f"{stem}_{lang}_原声版.mp4")
+        out = os.path.join(out_dir, f"{stem}_原声版.mp4")  # 原声版不带语种后缀：音轨=源片原语言，绝不配音
         call("compose.py", "--config", cfg_path, "--schedule", sched_original, "--layers", layers,
              "--variant", "original", "--out", out)
         outputs["original"] = out
