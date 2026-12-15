@@ -19,7 +19,22 @@ def synth_all(jobs, cache_dir):
             tag = hashlib.md5(f"{text}|{voice}|{rate}".encode("utf-8")).hexdigest()[:10]
             path = os.path.join(cache_dir, f"{key}_{tag}.mp3")
             if not (os.path.exists(path) and os.path.getsize(path) > 1200):
-                await edge_tts.Communicate(text, voice, rate=f"{rate:+d}%").save(path)
+                last_err = None
+                for attempt in range(4):
+                    try:
+                        await edge_tts.Communicate(text, voice, rate=f"{rate:+d}%").save(path)
+                        last_err = None
+                        break
+                    except Exception as e:
+                        last_err = e
+                        print(f"  [TTS 重试 {attempt+1}] {key} {type(e).__name__}")
+                        try:
+                            if os.path.exists(path): os.remove(path)
+                        except OSError:
+                            pass
+                        await asyncio.sleep(2 + attempt * 2)
+                if last_err is not None:
+                    raise RuntimeError(f"TTS 合成失败 {key}: {last_err}")
             paths[key] = path
     paths = {}
     asyncio.run(run())
