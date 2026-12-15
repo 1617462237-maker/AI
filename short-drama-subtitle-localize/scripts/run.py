@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """一键跑双版本：改配音版 + 原声版"""
-import argparse, os, subprocess, sys
+import argparse, datetime, os, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import load_json, save_json, probe_video
+from common import load_json, save_json, probe_video, lang_profile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -48,12 +48,23 @@ def main():
         orig_sched.append(item)
     save_json(sched_original, dict(sched=orig_sched))
 
+    # 导出命名：国内素材-<原配音|XX配音>-小剧场-<YYMMDD>-SYY-<语言>.mp4
+    naming = cfg.get("naming", {})
+    prefix = naming.get("prefix", "国内素材")
+    category = naming.get("category", "小剧场")
+    operator = naming.get("operator", "SYY")
+    date = naming.get("date") or datetime.datetime.now().strftime("%y%m%d")
+    prof = lang_profile(cfg["lang"])
+    lang_label = prof["label_zh"]
+    def out_name(variant_zh):
+        return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{lang_label}.mp4"
+
     outputs = {}
     if a.variant in ("both", "dubbed"):
         call("tts.py", "--config", cfg_path, "--schedule", sched_dubbed,
              "--wav", voice_wav, "--work-dir", work)
         call("render_layers.py", "--config", cfg_path, "--schedule", sched_dubbed, "--out-dir", layers)
-        out = os.path.join(out_dir, f"{stem}_{lang}_配音版.mp4")
+        out = os.path.join(out_dir, out_name(prof["dub_zh"]))
         call("compose.py", "--config", cfg_path, "--schedule", sched_dubbed, "--layers", layers,
              "--variant", "dubbed", "--wav", voice_wav, "--out", out)
         outputs["dubbed"] = out
@@ -61,7 +72,7 @@ def main():
     if a.variant in ("both", "original"):
         if not os.path.exists(os.path.join(layers, "meta.json")):
             call("render_layers.py", "--config", cfg_path, "--schedule", sched_original, "--out-dir", layers)
-        out = os.path.join(out_dir, f"{stem}_原声版.mp4")  # 原声版不带语种后缀：音轨=源片原语言，绝不配音
+        out = os.path.join(out_dir, out_name("原配音"))  # 音轨=源片原语言，绝不生成目标语言配音
         call("compose.py", "--config", cfg_path, "--schedule", sched_original, "--layers", layers,
              "--variant", "original", "--out", out)
         outputs["original"] = out

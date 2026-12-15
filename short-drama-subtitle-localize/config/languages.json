@@ -1,30 +1,50 @@
 {
   "th": {
-    "voices": {"female": "th-TH-PremwadeeNeural", "male": "th-TH-NiwatNeural"},
+    "voices": {
+      "female": "th-TH-PremwadeeNeural",
+      "male": "th-TH-NiwatNeural"
+    },
     "font": "Leelawadee UI",
     "cta": "คลิกเพื่อดูตอนต่อไปฟรี",
     "rate": 48,
-    "whisper_lang": "th"
+    "whisper_lang": "th",
+    "label_zh": "泰语",
+    "dub_zh": "泰国配音"
   },
   "id": {
-    "voices": {"female": "id-ID-GadisNeural", "male": "id-ID-ArdiNeural"},
+    "voices": {
+      "female": "id-ID-GadisNeural",
+      "male": "id-ID-ArdiNeural"
+    },
     "font": "Tahoma",
     "cta": "Klik untuk menonton episode berikutnya secara gratis",
     "rate": 20,
-    "whisper_lang": "id"
+    "whisper_lang": "id",
+    "label_zh": "印尼语",
+    "dub_zh": "印尼配音"
   },
   "en": {
-    "voices": {"female": "en-US-JennyNeural", "male": "en-US-GuyNeural"},
+    "voices": {
+      "female": "en-US-JennyNeural",
+      "male": "en-US-GuyNeural"
+    },
     "font": "Arial",
     "cta": "Click to watch the next episode for free",
     "rate": 0,
-    "whisper_lang": "en"
+    "whisper_lang": "en",
+    "label_zh": "英语",
+    "dub_zh": "英语配音"
   },
   "es": {
-    "voices": {"female": "es-ES-ElviraNeural", "male": "es-ES-AlvaroNeural"},
+    "voices": {
+      "female": "es-ES-ElviraNeural",
+      "male": "es-ES-AlvaroNeural"
+    },
     "font": "Arial",
     "cta": "Haz clic para ver el siguiente episodio gratis",
     "rate": 0,
-    "whisper_lang": "es"
+    "whisper_lang": "es",
+    "label_zh": "西语",
+    "dub_zh": "西语配音"
   }
 }
