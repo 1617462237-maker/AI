@@ -81,10 +81,8 @@ def clean_name(s):
 
 ```
 post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:0, durationMax:150, startRepeatLimit:2, outputCount:0, playSpeed:1.2, ...}
-
-> 时长范围 **最短 0 秒、最长 150 秒**（2026-12-15 用户改：原 10~120）。
 ```
-参数与建任务一致。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
+**时长范围：最短 0 秒、最长 150 秒**（2026-12-15 用户改，原 10~120）。参数与建任务一致。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
 
 **入库**：
 ```
