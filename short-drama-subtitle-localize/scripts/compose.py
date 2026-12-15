@@ -10,9 +10,10 @@ from common import load_json, probe_video, region_mask
 
 
 def load_layer(path):
-    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    # Windows 中文路径下 cv2.imread 会失败，必须用 fromfile + imdecode
+    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     if img is None:
-        raise SystemExit(f"图层不存在: {path}")
+        raise SystemExit(f"图层不存在或解码失败: {path}")
     return img[:, :, :3].astype(np.float32), img[:, :, 3:4].astype(np.float32) / 255.0
 
 
