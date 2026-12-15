@@ -136,6 +136,7 @@
     "prefix": "国内素材",
     "category": "小剧场",
     "operator": "SYY",
-    "subdir": false
+    "subdir": false,
+    "episode_suffix": true
   }
 }

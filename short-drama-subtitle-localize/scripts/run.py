@@ -66,8 +66,12 @@ def main():
     date = naming.get("date") or datetime.datetime.now().strftime("%y%m%d")
     prof = lang_profile(cfg["lang"])
     lang_label = prof["label_zh"]
+    ep = ""
+    if naming.get("episode_suffix", False):
+        m = re.search(r"Sub[_-]?(\d+)", stem) or (re.findall(r"\d+", stem)[-1:] and re.match(r"(\d+)", re.findall(r"\d+", stem)[-1]))
+        ep = f"-{m.group(1).zfill(2)}" if m else ""
     def out_name(variant_zh):
-        return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{lang_label}.mp4"
+        return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{lang_label}{ep}.mp4"
 
     outputs = {}
     out_dub = os.path.join(out_dir, out_name(prof["dub_zh"]))
