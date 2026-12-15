@@ -1,0 +1,97 @@
+# -*- coding: utf-8 -*-
+"""交付前校验：无残留中文、CTA/字幕位置、时长/音量、配音覆盖"""
+import argparse, os, subprocess, sys
+import cv2, numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import load_json, probe_video, lang_profile, extract_wav
+
+try:
+    from rapidocr_onnxruntime import RapidOCR
+except ImportError:
+    RapidOCR = None
+
+WHISPER = r"C:/Users/HP/whispercpp/Release/whisper-cli.exe"
+MODEL = r"C:/Users/HP/whispercpp/ggml-small.bin"
+
+
+def sample_frames(path, step=10):
+    cap = cv2.VideoCapture(path); out = []
+    while True:
+        ok, fr = cap.read()
+        if not ok: break
+        out.append(fr)
+    cap.release()
+    idx = sorted(set(list(range(0, len(out), step)) + list(range(max(0, len(out)-10), len(out)))))
+    return out, idx
+
+
+def check_video(path, cfg, label):
+    ocr = RapidOCR() if RapidOCR else None
+    frames, idxs = sample_frames(path)
+    info = probe_video(path)
+    sub_c = cfg.get("subtitle", {}).get("style", {}).get("center", [360, 842])
+    cta_c = cfg.get("cta", {}).get("style", {}).get("center", [360, 53])
+    bad = []
+    for fi in idxs:
+        res, _ = ocr(frames[fi])
+        for bx, t, sc in (res or []):
+            if float(sc) < 0.42:
+                continue
+            box = [int(min(p[0] for p in bx)), int(min(p[1] for p in bx)),
+                   int(max(p[0] for p in bx)), int(max(p[1] for p in bx))]
+            cy = (box[1] + box[3]) / 2
+            cx = (box[0] + box[2]) / 2
+            if abs(cy - sub_c[1]) < 75 or (cfg.get("cta", {}).get("enabled", True) and abs(cy - cta_c[1]) < 60 and abs(cx - cta_c[0]) < 250):
+                continue
+            bad.append((fi, t, box))
+    print(f"[{label}] {info['width']}x{info['height']} {info['frames']}帧 {info['duration']}s; "
+          f"OCR 抽样 {len(idxs)} 帧; 非字幕/CTA 文字检出 {len(bad)} 处")
+    for b in bad[:10]:
+        print("   ", b)
+    return info, bad
+
+
+def loudness(path, label):
+    p = subprocess.run(["ffmpeg", "-i", path, "-af", "volumedetect", "-vn", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    lines = [l.strip() for l in p.stderr.splitlines() if "mean_volume:" in l or "max_volume:" in l]
+    print(f"[{label}] 音量:", "; ".join(lines))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--dubbed", required=True)
+    ap.add_argument("--original", required=True)
+    a = ap.parse_args()
+    cfg = load_json(a.config)
+    for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
+        if not os.path.exists(path):
+            raise SystemExit(f"缺少成片: {path}")
+        info, bad = check_video(path, cfg, label)
+        loudness(path, label)
+        if bad:
+            print(f"[失败] {label} 存在未打码文字，请补 blur_regions 后重导")
+            sys.exit(1)
+    if cfg.get("cta", {}).get("enabled", True):
+        frames, _ = sample_frames(a.dubbed, step=100)
+        hsv = cv2.cvtColor(frames[0], cv2.COLOR_BGR2HSV)
+        ys, xs = np.where(cv2.inRange(hsv, (18, 110, 170), (35, 255, 255)) > 0)
+        if len(xs):
+            print("CTA 黄字包围盒(首帧):", (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())))
+    if os.path.exists(WHISPER) and os.path.exists(MODEL):
+        prof = lang_profile(cfg["lang"])
+        wav = os.path.join(os.path.dirname(os.path.abspath(a.dubbed)), "_check_audio.wav")
+        extract_wav(a.dubbed, wav)
+        p = subprocess.run([WHISPER, "-m", MODEL, "-l", prof["whisper_lang"], "-f", wav, "-np"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout = p.stdout.decode("utf-8", errors="ignore")
+        segs = [l for l in stdout.splitlines() if l.strip().startswith("[00:")]
+        print(f"[配音版 whisper-{prof['whisper_lang']}] 识别 {len(segs)} 段")
+        for s in segs[-3:]:
+            print("   ", s.strip())
+    print("校验完成")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,30 @@
+{
+  "th": {
+    "voices": {"female": "th-TH-PremwadeeNeural", "male": "th-TH-NiwatNeural"},
+    "font": "Leelawadee UI",
+    "cta": "คลิกเพื่อดูตอนต่อไปฟรี",
+    "rate": 48,
+    "whisper_lang": "th"
+  },
+  "id": {
+    "voices": {"female": "id-ID-GadisNeural", "male": "id-ID-ArdiNeural"},
+    "font": "Tahoma",
+    "cta": "Klik untuk menonton episode berikutnya secara gratis",
+    "rate": 20,
+    "whisper_lang": "id"
+  },
+  "en": {
+    "voices": {"female": "en-US-JennyNeural", "male": "en-US-GuyNeural"},
+    "font": "Arial",
+    "cta": "Click to watch the next episode for free",
+    "rate": 0,
+    "whisper_lang": "en"
+  },
+  "es": {
+    "voices": {"female": "es-ES-ElviraNeural", "male": "es-ES-AlvaroNeural"},
+    "font": "Arial",
+    "cta": "Haz clic para ver el siguiente episodio gratis",
+    "rate": 0,
+    "whisper_lang": "es"
+  }
+}

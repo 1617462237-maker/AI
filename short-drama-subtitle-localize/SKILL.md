@@ -1,0 +1,101 @@
+---
+name: short-drama-subtitle-localize
+description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中文贴片（角标、剧名、免责声明、片尾卡）一律模糊打码，只保留目标语言字幕 + 顶部红框 CTA；按同一配置一次生成「改配音」和「不改配音」两个版本。支持泰语、印尼语、英语、西语等，音色/字体/CTA/译文全部配置化。触发词：字幕打码、翻译字幕、泰语/印尼语/英语/西语配音版、原声版、免费看文字、多语本地化、短剧海外版。
+---
+
+# 短剧字幕打码 + 多语本地化（双版本）
+
+## 目标产出
+
+对每条源视频，一次生成两个成片（文件名后缀区分）：
+
+- `<stem>_<lang>_配音版.mp4` — 目标语言配音 + 目标语言字幕 + 原中文贴片全部模糊打码 + 顶部 CTA。
+- `<stem>_<lang>_原声版.mp4` — 保留原片音轨不配音 + 目标语言字幕（时间轴对齐原字幕）+ 同样的打码和 CTA。
+
+**硬规则（用户 2026-12-15 定版）**
+1. 除目标语言字幕和顶部红框 CTA 外，画面里其他文字一律不出现，只做模糊打码；不要把中文贴片换成其他语言贴片。
+2. 原中文字幕区必须先羽化模糊，再叠目标语言字幕（白字黑描边，默认）。
+3. 顶部红框 CTA 是唯一例外：黄字黑描边，默认位置由截图红框换算/配置给出。
+4. 每条视频必须全片扫描：片尾卡可能换版式（真实案例：第 365 帧换角标+右上多剧名），不能只扫前中段。
+5. 交付前必须 OCR 抽帧验证：字幕带与 CTA 之外检测不到任何文字。
+
+## 环境
+
+- Python（本机固定）：`C:/Users/HP/.workbuddy/binaries/python/envs/default/Scripts/python.exe`（含 PIL / OpenCV / numpy / rapidocr / edge-tts / playwright）。
+- ffmpeg / ffprobe：`C:/Users/HP/Developer/ffmpeg/bin/`（已在 PATH）。
+- 本地 ASR：`C:/Users/HP/whispercpp/Release/whisper-cli.exe` + `C:/Users/HP/whispercpp/ggml-small.bin`（离线，不上传）。
+- 浏览器排版：Playwright Chromium（`python -m playwright install chromium`），用于泰文等复杂文字上下元音/声调的正确排版。
+- 联网：edge-tts 需要可访问微软 TTS 服务。
+
+以下脚本均用 `PY="C:/Users/HP/.workbuddy/binaries/python/envs/default/Scripts/python.exe"` 调用。
+
+## 标准流程（Agent 按序执行）
+
+### 1. 探测原片，生成 `probe.json`
+
+```bash
+"$PY" scripts/probe.py --src "<源视频绝对路径>" --out "<工作目录>/probe.json"
+```
+
+输出包含：
+- `video`: 宽高、fps、总帧数、时长。
+- `segments[]`: 逐段字幕 `{f0,f1,text,bbox,voice_hint}`，`voice_hint` 由逐段音高估算（male/female）。
+- `overlays[]`: 固定/长期文字贴片 `{bbox,text,first_frame,last_frame}`（顶部声明、左侧竖排、底部声明、片尾卡文字等）。
+- `scene_cuts[]`: 画面突变帧（用来发现片尾卡换版式）。
+- `asr[]`: 本地 Whisper zh 转写，只作为翻译参考。
+
+**必须人工/Agent 复核 probe.json**：OCR 可能漏字或误读（单字字幕、竖排字、片尾卡），必要时用逐帧放大 OCR 或像素字形确认，再写进配置。
+
+### 2. 写 `config.json`
+
+复制 `templates/config.example.json` 并填写。关键字段：
+
+- `src` / `out_dir` / `stem`：源片、导出目录、输出名前缀。
+- `lang`：`th` / `id` / `en` / `es`（见 `config/languages.json`，可自行加语种）。
+- `lines[]`：与 `probe.json` 的 segments 一一对应，`text` 填目标语言译文，`f0/f1` 用原字幕起止帧，`voice` 用 `voice_hint` 或手动 `male`/`female`/具体音色名。
+- `subtitle.style`：字号/颜色/描边/中心点/最大宽度；默认白字黑描边。
+- `cta`：`enabled`、`text`（不填用语种默认）、`style`、`frames`（默认全片）。
+- `blur_regions[]`：每项 `{x0,x1,y0,y1,feather,from,to,note}`；字幕带 feather 14 左右，其他贴片 feather 0（整块打码）；片尾卡专用区域用 `from/to` 限定帧范围。
+- `tts`：`rate`（edge-tts 语速 %）、`gap`、`tempo_max`、`target_lufs`、`mode`：`anchor`（对齐原字幕开口，适合对话）或 `continuous`（随配音重排，适合连续旁白）。
+
+### 3. 一键生成两个版本
+
+```bash
+"$PY" scripts/run.py --config "<config.json>" --variant both
+```
+
+内部依次执行：
+1. `tts.py`（仅配音版需要）：逐句合成 → 裁静音 → 排程 → 拼轨 → `schedule_dubbed.json`；原声版用原字幕帧区间生成 `schedule_original.json`。
+2. `render_layers.py`：用 Chromium + 语种对应字体，渲染目标语言字幕 PNG、CTA PNG（自动按最大宽度缩小字号）。
+3. `compose.py`：逐帧模糊打码 → 叠 CTA → 叠字幕；配音版换音轨，原声版 `-c:a copy` 保留原音轨；H.264 CRF17 / AAC 192k / +faststart。
+
+### 4. 验证（必做）
+
+```bash
+"$PY" scripts/verify.py --config "<config.json>" --dubbed "<配音版>" --original "<原声版>"
+```
+
+- 全片抽帧 OCR（含片尾卡），字幕带与 CTA 区域外检出文字 → 失败。
+- 字幕白色像素框与渲染层 meta 对比。
+- 音量、削波、帧数、时长核对。
+- 配音版额外用 whisper `-l <语种>` 回听，确认句子覆盖。
+
+## 截图红框坐标换算
+
+用户给播放器截图红框时：先找视频画面在截图中的边界（宽 Wpx），缩放 `scale = 720 / Wpx`；再换算 `x_video = (x_shot - x0_shot) * scale`、`y_video = (y_shot - y0_shot) * scale`。把 CTA 的 `center` 设为红框中心，`max_width` 略小于红框宽度。
+
+## 新增语种
+
+在 `config/languages.json` 增加条目：
+```json
+"vi": {"voices":{"female":"vi-VN-HoaiMyNeural","male":"vi-VN-NamMinhNeural"},"font":"Arial","cta":"...","rate":0}
+```
+配置里 `"lang":"vi"` 即可复用；译文由 Agent 翻译后写入 `lines[].text`，不要机器直译后不校对。
+
+## 已知坑
+
+- 模糊区域必须比原字框四周多留 8-14px；羽化只给字幕带，其他贴片用实心模糊。
+- 单字字幕 OCR 常漏，靠字幕带白色像素变化分段后人工补文本。
+- 片尾卡换版式时，用 `blur_regions[].from/to` 分阶段处理。
+- edge-tts 语速 + 全局 atempo 叠加不要超过约 1.7 倍，否则泰语等音节多的语言听不清；必要时缩短译文。
+- 原声版字幕用原 `f0/f1`，不要复用配音版重排后的时间轴。

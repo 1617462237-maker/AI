@@ -1,0 +1,52 @@
+{
+  "src": "C:/苏月圆/0海外/国内素材/261215/素材/小孩倍感出门-二创参考04_Sub_03.00.mp4",
+  "out_dir": "C:/苏月圆/0海外/国内素材/261215/导出",
+  "stem": "小孩倍感出门-二创参考04_Sub_03.00",
+  "lang": "th",
+  "work_dir": "C:/Users/HP/WorkBuddy/spaces/2026_12_10_11-49-23/work/skill_03",
+  "total_frames": 411,
+  "subtitle": {
+    "style": {
+      "fill": "#FFFFFF",
+      "stroke": "#000000",
+      "stroke_width": 8,
+      "font_size": 44,
+      "max_width": 672,
+      "center": [360, 1010]
+    }
+  },
+  "cta": {
+    "enabled": true,
+    "text": "คลิกเพื่อดูตอนต่อไปฟรี",
+    "style": {
+      "fill": "#FFE600",
+      "stroke": "#000000",
+      "stroke_width": 6,
+      "font_size": 34,
+      "max_width": 320,
+      "center": [356, 53]
+    },
+    "frames": [0, null]
+  },
+  "blur_regions": [
+    {"x0": 0, "x1": 720, "y0": 960, "y1": 1060, "feather": 14, "from": 0, "to": 410, "note": "原中文字幕带"},
+    {"x0": 236, "x1": 492, "y0": 0, "y1": 68, "feather": 0, "from": 0, "to": 410, "note": "顶部声明"},
+    {"x0": 204, "x1": 516, "y0": 1216, "y1": 1280, "feather": 0, "from": 0, "to": 410, "note": "底部声明"},
+    {"x0": 0, "x1": 74, "y0": 138, "y1": 304, "feather": 0, "from": 0, "to": 364, "note": "正片左侧 0元免费看"},
+    {"x0": 0, "x1": 100, "y0": 4, "y1": 316, "feather": 0, "from": 365, "to": 410, "note": "片尾卡左侧 内容由AI生成"},
+    {"x0": 438, "x1": 720, "y0": 8, "y1": 100, "feather": 0, "from": 365, "to": 410, "note": "片尾卡右上 下山遇婉柔"}
+  ],
+  "tts": {
+    "mode": "continuous",
+    "rate": 48,
+    "gap": 0.07,
+    "tempo_max": 1.7,
+    "target_lufs": -15
+  },
+  "compose": {"blur_sigma": 24},
+  "lines": [
+    {"key": "S01", "f0": 0, "f1": 31, "text": "หนุ่มน้อยเอาแต่จ้องแม่หมูสีชมพูทุกวัน", "voice": "female"},
+    {"key": "S02", "f0": 32, "f1": 49, "text": "เพื่อฝึกเป่าลม", "voice": "female"},
+    {"key": "S03", "f0": 50, "f1": 66, "text": "นานวันเข้า", "voice": "female"}
+  ]
+}
