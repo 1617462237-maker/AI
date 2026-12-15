@@ -97,6 +97,9 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 ### 国内（简单）
 直接 `post_adint_push {materialIds:<27个>, targetDir:<.../国内/>, appendPusherSuffix:false}`。素材库已是空格版名，推上去就是对的。**不调用任何改名接口**。
 
+> **推送是异步任务（2026-12-15 踩坑）**：`post_adint_push` 返回 taskId，文件实际写入可能在 10~60 秒后执行。**必须 `get_task_task_id` 轮询该 taskId 到 `status=success` 之后，再做下一次改名**。若 push 后立刻 rename 回国内名/改国外名，推送任务执行时会读到改名后的名字 → 目录里的文件标识错位（国外目录出现 `-国内-` 名，或国内目录出现 `-国外-` 名）。踩过一次：10部推送后 5 部错位。
+> **重推修不了名字**：同一素材已在该目录时，push 会被去重跳过（不新增）。错了只能手动删掉错名文件后重推，或网盘手动改名（不能用 `post_adint_rename`）。诊断用 `get_task_task_id` 看 push 任务 title 里的 target 路径。
+
 ### 国外（关键：改素材库名再推，绝不推送后改名）
 ```
 1. put_material 把这批素材名改成"国外"版（原片-<剧名(中英文)>-SYY-<日期>-国外-N）
