@@ -68,16 +68,20 @@ def clean_name(s):
 - **副本减集数**：素材全传（必须与源分析那批一致，否则报"原片与本次分析使用的视频不一致"），在时间轴上删掉多余集数的标记即可（`trim_markers` 的 `max_ep` 参数就是干这个的），不重新分析、不新建任务。
 - 改名用 `put_tool_highlight_fragment_task_id_title`，参数是 `taskName`（不是 `title`，传错报 422）。这是唯一允许的"事后改名"，因为不涉及视频。
 
-## 五、裁剪（首次 clip 前，全部剧种）
+## 五、裁剪 + 开始剪辑（第二步「开始剪辑」里面做；先等第一步「开始分析」100%）
 
-用 `put_tool_highlight_fragment_task_id_markers` 写标记（等价于平台批量裁剪）。
+**顺序（2026-12-16 用户纠错）**：裁剪不是能提前做的独立步骤，它是第二步「开始剪辑」面板里的一步。整条次序是：
 
-- **片头固定 0.3 秒**。
-- **片尾先测再填**：下载第一集原片，`python static_tail.py <第一集.mp4> 20`，读出结尾静止时长 T。裁剪值 = T − 0.5（停 3 秒填 2.5）。≤0.5 秒不裁。保留的 0.5 秒在静止段**前段**。
-- `trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)` 会：抬 start 到 head、回退 end 到 dur-tail、删掉 videoIndex>max_ep 的标记、重算 globalTime、配对校验。
-- 已渲染完的任务再 clip 会卡 5%，等于废掉。只做一次。
+1. **第一步「开始分析」**：等 `get_task_task_id` 的 analyze 进度条跑到 100%、`highlightFragment.markers` 出来后，才能做后面的事。分析没跑完（卡 90%）时 markers 还没生成/不全 —— 什么都别做，等。
+2. **第二步「开始剪辑」**（按这个顺序，同一轮做完，中间别停、别拆开）：
+   - **批量裁剪**：`put_tool_highlight_fragment_task_id_markers {task_id, markers, clips, masks}` 写回裁剪后的标记
+     - **片头固定 0.3 秒**（抬 start 到 0.3）
+     - **片尾先测再填**：`python scripts/static_tail.py <第一集.mp4> 20` 读结尾静止时长 T，裁剪值 = T − 0.5（停 3 秒填 2.5），≤0.5 秒不裁（保留的 0.5 秒在静止段前段）
+     - `trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)`：抬 start、回退 end 到 dur−tail、删 videoIndex>15 的标记、重算 globalTime、配对校验
+   - 紧接着**开始剪辑**：`post_tool_highlight_fragment_task_id_clip {...}`（参数见六）
+3. 裁剪只做一次（已渲染完的任务再 clip 会卡 5% 等于废掉）。**分析没跑完就去调裁剪/剪辑 = 逻辑错，白做（没用上）**。
 
-## 六、剪辑 + 入库
+## 六、剪辑 + 入库（紧接五的第二步「开始剪辑」：裁剪写完标记后同一轮提交）
 
 ```
 post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:0, durationMax:150, startRepeatLimit:2, outputCount:30, playSpeed:1.15, durationFilterManual:true, startRepeatFilterManual:true, outputCountFilterManual:true, ...}
