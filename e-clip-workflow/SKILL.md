@@ -124,6 +124,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 西语国外 | `2130118922315313152` | 西语-syy-国外 | index 0（只填正文不带《》） |
 | 西语国内 | `2130111249410764800` | 西语模板-syy-国内 | index 2 |
 | 印尼语 | `2130933288644661248` | 印尼语-syy | index 2 |
+| 泰语 | `2133123566189170688` | 泰语-syy（2026-12-16 用户指定） | index 0 = 「剧名字幕」槽（content 原是 《剧名》） |
 
 - 平台自带模板直接采用，不改、不新建。
 - **别信 `detectedLanguage`**：实测印尼语剧被标成 `en`。用字幕文件判断——下载 `highlightFragment.subtitleUrl`，看 `cues[].text` 原文。
@@ -215,6 +216,8 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 复制别人的任务后输出过百（102 条） | 复制任务带"人工"标记（sourceTag 人工）+ 之前 `outputCount:0` + 三个 `FilterManual:false`（不作用于人工锚点）→ 截不住。**必须 `outputCount:50` + `durationFilterManual/startRepeatFilterManual/outputCountFilterManual:true`**（这三个接口默认就是 true，别传 false）。 |
 | 已出片太多要重来 | 「重新剪辑」= 对同一 task 再调一次 clip、**不传 overwriteVersion** → 新增一版，输出的 `version=2`（V2）。取 `version==2` 的 outputId 去 `outputs_save`，V1 的不要。 |
 | 复制旧批次脚本改新日期 | 三处容易漏改：`ROOT`（/海外漫剧/新剧/<date>/）、`DATE`（namePrefix 里的日期段）、核对过滤串 `SYY-<date>`。漏了 ROOT → 0/5 缺目录；漏了过滤 → 核对 0 通过。 |
+| 任务 awaiting_review 但 `markers=[]`（只有 ai_filler clips，summary.markerCount 184 是假数） | 标记损坏。硬提交 clip 会 failed：`任务标记（markers）已损坏，请重新分析`；analyze 报「不是待分析状态」、retry 也还是同一错。**旧任务别用了 → 新建任务（post_tool_highlight_fragment）走正常分析**（20h/15i 批实测，新任务 analyze 到 100% 后 markers 正常）。 |
+| 模板不确定（语种/槽位） | **先问用户**（2026-12-16 用户定：不确定的东西先询问，长期规则）。泰语模板用 `泰语-syy`（不是 泰语-免费看-竖屏/横屏），剧名填 index 0「剧名字幕」。 |
 | 剧目清单/素材库/团队任务都搜不到某剧 | 未上架。`get_material_drama_options` 无该名、`get_material_list keyword` total 0、团队任务 0 → 记为 skipped，别硬剪；等用户说上架了再重跑匹配。注意 vendor 要用清单的 vendor 才查得到素材。 |
 | clip 提交后状态不动、clipParams 仍是旧值 | 先查原始报错：**任务名超过 100 字符会被拒**（长英文剧名+中文名很容易超）。`taskName` 截到 ≤100（按空格截断），`put_tool_highlight_fragment_task_id_title` 同步改短，再提交。别误判成团队任务坑 |
 
