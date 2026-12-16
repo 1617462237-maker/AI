@@ -141,11 +141,16 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 **只动本次指定的剧**：素材库/网盘里其他剧的文件一概不碰。
 
+**目录名格式会变（2026-12-16 起）**：261216 的剧文件夹改成 `中文剧名-译名`（带横杠），如 `没有你的平安夜-Nochebuena sin ti`、`一美元租来的爸爸-La Niña que Compró un Papá`、`直到面具落下-Tampan… sampai topengnya jatuh`；同一个日期里也可能有旧的 `中文名英文名` 无横杠格式。**统一按「中文剧名子串」匹配**（`cn in name`），两种都命中。
+**同目录可能有别人放的同剧文件**（如 HCC 的 `原片-…-HCC-261216-国内-N`）：核对/统计只认自己前缀 `-SYY-<date>-`，别人的不要动、也不计入条数。
+**跨天没推出去的剧**（前一天剪完没文件夹）：第二天文件夹建好后，用 `put_material` 把名字里的日期段改成当天日期（如 `-SYY-261215-` → `-SYY-261216-`，安全），再按正常流程推当天目录。不用重剪。
+
 **推送前先查目标文件夹是否已有本批文件**（2026-12-14 踩坑）：命名前缀变了（如 US- → 剧名开头）时，同名覆盖不成立，直接推会产生两套重复。若目标文件夹已有旧命名文件，先让用户清空，或确认能同名覆盖，再推。
 
 ## 十、核对收尾
 
 - 素材库、国内目录、国外目录各核对条数、编号连续、无下划线、国内/国外标识正确。
+- 目录里可能混着别人的同剧文件（HCC 等）：**只筛自己前缀 `-SYY-<date>-` 再核对**，别把别人的算进去。
 - 素材库只留国内名一份。
 - 交付汇报：不用表格、不写 md 清单，直接在对话里文字说明条数、命名、目录、标识。
 - **后台任务不弹新对话**：监控/自动检查一律后台静默跑，结果回当前对话，不建弹窗自动化。
@@ -202,6 +207,11 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | REST 查素材返回 0 条、误以为未上架 | **vendor 必须用剧目清单 `get_material_drama_options` 返回的 vendor 值**（如"网眼"），传空字符串查不到素材。素材没上架时 dramaId 存在但 rows=0；先核对 vendor 再下结论 |
 | clip 报"集群渲染服务不可用"failed | 平台侧临时故障，任务和标记都在，**重新提交一次 clip** 通常成功（狼族错嫁实测重提交后 2 分钟出片） |
 | 团队任务被他人 running 占着 | 不能抢、复制会提示"任务正在执行中"；直接新建任务（mids 用自己查的前15集） |
+| `用户token已失效，请重新登录` | JWT 7 天过期（`session_ttl_minutes:10080`）。让用户重新登录把新 Bearer 发来：写 `ec_probe/token.txt`（只放 JWT，不带 Bearer）+ `~/.workbuddy/mcp.json` 里 e-create 的 `headers.Authorization = "Bearer <jwt>"`（两处都要改），改完 `get_material_drama_options` 试通。 |
+| 复制别人的任务后输出过百（102 条） | 复制任务带"人工"标记（sourceTag 人工）+ 之前 `outputCount:0` + 三个 `FilterManual:false`（不作用于人工锚点）→ 截不住。**必须 `outputCount:30` + `durationFilterManual/startRepeatFilterManual/outputCountFilterManual:true`**（这三个接口默认就是 true，别传 false）。 |
+| 已出片太多要重来 | 「重新剪辑」= 对同一 task 再调一次 clip、**不传 overwriteVersion** → 新增一版，输出的 `version=2`（V2）。取 `version==2` 的 outputId 去 `outputs_save`，V1 的不要。 |
+| 复制旧批次脚本改新日期 | 三处容易漏改：`ROOT`（/海外漫剧/新剧/<date>/）、`DATE`（namePrefix 里的日期段）、核对过滤串 `SYY-<date>`。漏了 ROOT → 0/5 缺目录；漏了过滤 → 核对 0 通过。 |
+| 剧目清单/素材库/团队任务都搜不到某剧 | 未上架。`get_material_drama_options` 无该名、`get_material_list keyword` total 0、团队任务 0 → 记为 skipped，别硬剪；等用户说上架了再重跑匹配。注意 vendor 要用清单的 vendor 才查得到素材。 |
 | clip 提交后状态不动、clipParams 仍是旧值 | 先查原始报错：**任务名超过 100 字符会被拒**（长英文剧名+中文名很容易超）。`taskName` 截到 ≤100（按空格截断），`put_tool_highlight_fragment_task_id_title` 同步改短，再提交。别误判成团队任务坑 |
 
 ## 十三、参考
