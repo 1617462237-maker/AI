@@ -62,7 +62,7 @@ description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中
 - `subtitle.style`：字号/颜色/描边/中心点/最大宽度；默认白字黑描边。
 - `cta`：`enabled`、`text`（不填用语种默认）、`style`、`frames`（默认全片）。
 - `blur_regions[]`：每项 `{x0,x1,y0,y1,feather,from,to,note}`；字幕带 feather 14 左右，其他贴片 feather 0（整块打码）；片尾卡专用区域用 `from/to` 限定帧范围。
-- `tts`：`rate`（edge-tts 语速 %）、`gap`、`tempo_max`、`target_lufs`、`mode`：`anchor`（对齐原字幕开口，适合对话）或 `continuous`（随配音重排，适合连续旁白）。
+- `tts`：`rate`（edge-tts 基准语速 %）、`gap`、`tempo_max`、`max_line_tempo`、`target_lufs`、`mode`：**默认用 `align`**——先用能量 VAD 定位原片每句真实开口/收声，逐句单独合成（先按目标时长改 edge-tts 语速，再用 atempo 0.85~1.35 精修），每句固定落在原声开口位置，互不压句；`anchor`（对齐原字幕起点顺延）和 `continuous`（从 0s 连排）仅备用，会与画面原声错位，别用于批量。
 
 ### 3. 一键生成两个版本
 
@@ -85,6 +85,8 @@ description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中
 - 字幕白色像素框与渲染层 meta 对比。
 - 音量、削波、帧数、时长核对。
 - 配音版额外用 whisper `-l <语种>` 回听，确认句子覆盖。
+- 对位检查：`"$PY" scripts/check_alignment.py --schedule <work>/schedule_dubbed.json`，要求每句开口偏差 ≤0.12s、收声偏差 ≤0.25s（泰文偏长时可借下一句前的静音，不压下一句开口，记为“借空档”通过）；有 FAIL 就重做该句。
+- `align` 模式下若某句原声窗口过短、泰文即使加速也塞不下（会压到下一句开口），脚本会自动把该句和下一句合并成一条再重排。
 
 ## 截图红框坐标换算
 

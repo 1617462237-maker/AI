@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """一键跑双版本：改配音版 + 原声版"""
-import argparse, datetime, os, subprocess, sys
+import argparse, datetime, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import load_json, save_json, probe_video, lang_profile
 
@@ -68,7 +68,10 @@ def main():
     lang_label = prof["label_zh"]
     ep = ""
     if naming.get("episode_suffix", False):
-        m = re.search(r"Sub[_-]?(\d+)", stem) or (re.findall(r"\d+", stem)[-1:] and re.match(r"(\d+)", re.findall(r"\d+", stem)[-1]))
+        m = re.search(r"Sub[_-]?(\d+)", stem)
+        if not m:
+            nums = re.findall(r"\d+", stem)
+            m = re.match(r"(\d+)", nums[-1]) if nums else None
         ep = f"-{m.group(1).zfill(2)}" if m else ""
     def out_name(variant_zh):
         return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{lang_label}{ep}.mp4"

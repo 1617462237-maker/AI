@@ -100,11 +100,12 @@
     }
   ],
   "tts": {
-    "mode": "continuous",
+    "mode": "align",
     "rate": 48,
     "gap": 0.07,
     "tempo_max": 1.7,
-    "target_lufs": -15
+    "target_lufs": -15,
+    "max_line_tempo": 1.45
   },
   "compose": {
     "blur_sigma": 24
