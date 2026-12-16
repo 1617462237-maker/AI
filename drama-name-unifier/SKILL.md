@@ -16,6 +16,7 @@ agent_created: true
 - 合并后两套文件序号都从 01 起，必须重排才不撞号。
 
 裂变本身（出片、按剧名建初版文件夹）由 `video-fission-derivative` 负责，本 skill 只做收尾归并。
+无剧名源（`drama-N`、`黄楚楚-xxx`、`印尼素材1212`、`天才崛起的电台` 等）要统一改成同一个剧名段（如「印尼素材」）+ 平铺汇总 + 重编号，用 `drama-alias-unifier`，不是本 skill。
 
 > 2026-12-14 起归并器已**并入** `video-fission-derivative/scripts/unify_drama.py`，那边的 pipeline 加 `--unify` 就能在裂变后自动跑一遍（规则与本 skill 完全一致）。本 skill 仍保留，用于对**已有目录**单独做归并、或需要人工改 plan 后执行。两边脚本是同一份代码，改规则必须同步，否则行为会分叉。
 > 2026-12-14 v2.11：文件名段序改为 `类型-手法-剧名-日期-缩写-序号`（例 `视频裂变衍生-加速+抽帧-Stop Pretending停止伪装，这个男人是我的-261214-SYY-19.mp4`），解析统一走 `naming.parse_stem`，新旧两种段序都认。
