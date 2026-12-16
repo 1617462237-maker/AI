@@ -80,9 +80,11 @@ def clean_name(s):
 ## 六、剪辑 + 入库
 
 ```
-post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:0, durationMax:150, startRepeatLimit:2, outputCount:0, playSpeed:1.2, ...}
+post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:0, durationMax:150, startRepeatLimit:2, outputCount:30, playSpeed:1.15, durationFilterManual:true, startRepeatFilterManual:true, outputCountFilterManual:true, ...}
 ```
-**时长范围：最短 0 秒、最长 150 秒**（2026-12-15 用户改，原 10~120）。参数与建任务一致。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
+**时长范围：最短 0 秒、最长 150 秒**（2026-12-15 用户改，原 10~120）。
+**2026-12-16 用户改**：`outputCount:30`（视频输出数量=30 封顶，复制别人的任务也受它限制；之前 outputCount=0 不限量 + 三个 FilterManual 传 False 导致人工标记任务出过 102 条）、`playSpeed:1.15`（原 1.2）、三个筛选开关 `durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全部 **true**（默认开；= 筛选也作用于人工锚点。这三个字段接口默认就是 True，不要再传 False）。
+**重新剪辑（生成 V2）**：对已出片的任务再调一次 `post_tool_highlight_fragment_task_id_clip`（**不传 overwriteVersion** → 新增一版），新输出的 `version` 字段=2；旧的 v1 输出还在，取 V2 的。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
 
 **入库**：
 ```
