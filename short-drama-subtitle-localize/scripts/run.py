@@ -67,7 +67,9 @@ def main():
     prof = lang_profile(cfg["lang"])
     lang_label = prof["label_zh"]
     ep = ""
-    if naming.get("episode_suffix", False):
+    if naming.get("episode"):
+        ep = "-" + str(naming["episode"])
+    elif naming.get("episode_suffix", False):
         m = re.search(r"Sub[_-]?(\d+)", stem)
         if not m:
             nums = re.findall(r"\d+", stem)
@@ -80,7 +82,15 @@ def main():
     out_dub = os.path.join(out_dir, out_name(prof["dub_zh"]))
     out_orig = os.path.join(out_dir, out_name("原配音"))  # 音轨=源片原语言，绝不生成目标语言配音
 
-    if a.variant == "both":
+    if a.variant == "both" and not cfg["lines"]:
+        # 无对白素材：不生成配音，直接用源片音轨出两版（只打码 + CTA + 目标语字幕层为空）
+        call("render_layers.py", "--config", cfg_path, "--schedule", sched_original, "--out-dir", layers)
+        call("compose.py", "--config", cfg_path, "--schedule", sched_original, "--layers", layers,
+             "--variant", "original", "--out", out_dub)
+        call("compose.py", "--config", cfg_path, "--schedule", sched_original, "--layers", layers,
+             "--variant", "original", "--out", out_orig)
+        outputs = dict(dubbed=out_dub, original=out_orig)
+    elif a.variant == "both":
         call("tts.py", "--config", cfg_path, "--schedule", sched_dubbed,
              "--wav", voice_wav, "--work-dir", work)
         call("render_layers.py", "--config", cfg_path, "--schedule", sched_dubbed, "--out-dir", layers)

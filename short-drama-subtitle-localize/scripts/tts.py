@@ -159,7 +159,7 @@ def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir):
     trim_silence(mp3, tmp_wav)
     d0 = wav_duration(tmp_wav)
     rate_used, atempo_used = rate0, 1.0
-    if target_dur > 0.2 and (d0 > target_dur * 1.04 or d0 < target_dur * 0.86):
+    if target_dur > 0.2 and d0 > target_dur * 1.04:   # 配音偏长才压缩；偏短不拉长（窗口可能含静音/音效，保持自然语速）
         need = (1 + rate0 / 100.0) * (d0 / target_dur)
         r1 = int(np.clip(round((need - 1) * 100), -30, 80))
         if abs(r1 - rate0) >= 4:
@@ -177,7 +177,7 @@ def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir):
     # atempo 精修（用临时文件 + os.replace 覆盖，不删文件）
     final_tmp = wav + ".fit.wav"
     if target_dur > 0.2:
-        tempo = float(np.clip(d0 / target_dur, 0.85, 1.30))
+        tempo = float(np.clip(d0 / target_dur, 1.0, 1.30))
         if abs(tempo - 1.0) > 0.025:
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", tmp_wav, "-af", f"atempo={tempo:.4f}",
                             "-ar", str(SR), "-ac", "1", "-c:a", "pcm_s16le", final_tmp], check=True)

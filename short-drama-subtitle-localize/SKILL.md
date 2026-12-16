@@ -57,7 +57,8 @@ description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中
 复制 `templates/config.example.json` 并填写。关键字段：
 
 - `src` / `out_dir` / `stem`：源片、导出目录、输出名前缀。
-- `lang`：`th` / `id` / `en` / `es`（见 `config/languages.json`，可自行加语种）。
+- `lang`：`th` / `id` / `en` / `es` / `es-MX`（墨西哥西语，音色 es-MX-DaliaNeural / es-MX-JorgeNeural，label=墨西哥语，dub=墨西哥配音）等（见 `config/languages.json`，可自行加语种）。
+- `naming.episode`：显式指定文件名末尾的序号（如 `"07"` → `-07`），批量时源文件名不含规范剧集号时优先用它，避免自动解析撞号。
 - `lines[]`：与 `probe.json` 的 segments 一一对应，`text` 填目标语言译文，`f0/f1` 用原字幕起止帧，`voice` 用 `voice_hint` 或手动 `male`/`female`/具体音色名。
 - `subtitle.style`：字号/颜色/描边/中心点/最大宽度；默认白字黑描边。
 - `cta`：`enabled`、`text`（不填用语种默认）、`style`、`frames`（默认全片）。

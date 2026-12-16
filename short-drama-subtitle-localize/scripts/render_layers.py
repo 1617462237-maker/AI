@@ -88,6 +88,19 @@ def main():
             s["key"] = s.get("key", f"L{i+1:02d}")
             s["size"] = res["size"]; s["bbox"] = res["bbox"]
             print(f'{s["key"]} size={res["size"]:.1f} bbox={[round(v) for v in res["bbox"]]} frames={s["sub_f0"]}-{s["sub_f1"]}')
+        # 合并句后 sched 可能缺某些原始句 key，但原声版字幕时间轴仍会用到 → 补渲染
+        rendered = {s.get("key") for s in sched}
+        for ln in cfg.get("lines", []):
+            k = ln.get("key")
+            if not k or k in rendered:
+                continue
+            job = dict(text=ln["text"], size=sub_style["font_size"], weight="bold",
+                       maxW=sub_style["max_width"], stroke=sub_style["stroke_width"],
+                       fillColor=sub_style["fill"], strokeColor=sub_style["stroke"],
+                       tx=sub_style["center"][0], ty=sub_style["center"][1],
+                       W=W, H=H, font=font)
+            res = save_layer(page.evaluate(JS_TEXT, job), a.out_dir, k)
+            print(f'extra {k} size={res["size"]:.1f} bbox={[round(v) for v in res["bbox"]]}')
         if cta_on:
             job = dict(text=cta_text, size=cta_style["font_size"], weight="bold",
                        maxW=cta_style["max_width"], stroke=cta_style["stroke_width"],

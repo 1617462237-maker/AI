@@ -46,5 +46,17 @@
     "whisper_lang": "es",
     "label_zh": "西语",
     "dub_zh": "西语配音"
+  },
+  "es-MX": {
+    "voices": {
+      "female": "es-MX-DaliaNeural",
+      "male": "es-MX-JorgeNeural"
+    },
+    "font": "Arial",
+    "cta": "¡Mira el siguiente episodio gratis!",
+    "rate": 10,
+    "whisper_lang": "es",
+    "label_zh": "墨西哥语",
+    "dub_zh": "墨西哥配音"
   }
 }
