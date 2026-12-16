@@ -58,6 +58,26 @@ python scripts/run_material.py \
 
 脚本输出：命中条数、新增下载数、跳过数、迁移数、失败数，以及每个日期目录的文件数。
 
+## 每日一条龙（daily_auto.py，2026-12-16 新增）
+
+用户 2026-12-16 定的当天目录结构和全流程，一个命令跑完：
+
+```bash
+python scripts/daily_auto.py                # 跑今天
+python scripts/daily_auto.py --date 261216  # 指定日期
+python scripts/daily_auto.py --skip-download  # 已下好素材，只跑裂变
+```
+
+1. 建目录：`<base>/<YYMMDD>/裂变/下载素材/`、`<base>/<YYMMDD>/裂变/裂变导出/`（base 默认 `C:/苏月圆/0海外/WorkBuddy视频复刻`）
+2. 下载（滚动口径）：前 2 天消耗 >=100 + 当天消耗 >=50；个别失败不中断
+3. 把下载素材硬链接到 `<base>/<YYMMDD>/_待裂变/` 当裂变源（避免输出目录混进扫描）
+4. 调 `video-fission-derivative/scripts/pipeline.py ... --skip-existing --unify`：
+   n=5、date-tag=YYMMDD、variant-tag=视频裂变衍生-SYY（自动出 国内/国外 两份 + 子文件夹）
+5. 成功后删 `_待裂变`，打印下载条数 / 裂变条数 / 剧文件夹数
+
+- 登录态过期会先自动试 `refresh_token.py`（需要带 playwright 的解释器，脚本里已候选 `envs/default/Scripts/python.exe`）；失败再提示手动。
+- 裂变完如需人工归并修正（合并同剧异名、把「印尼素材 / 印尼素材1212」这类被自动合并的拆回），用 `unify_drama.py apply`。
+
 ## 结果核对
 
 1. 每个子目录条目数 + 总大小，和脚本摘要对得上。
