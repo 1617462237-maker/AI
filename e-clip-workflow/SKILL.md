@@ -84,10 +84,10 @@ def clean_name(s):
 ## 六、剪辑 + 入库（紧接五的第二步「开始剪辑」：裁剪写完标记后同一轮提交）
 
 ```
-post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:0, durationMax:150, startRepeatLimit:2, outputCount:30, playSpeed:1.15, durationFilterManual:true, startRepeatFilterManual:true, outputCountFilterManual:true, ...}
+post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:0, durationMax:150, startRepeatLimit:2, outputCount:50, playSpeed:1.15, durationFilterManual:true, startRepeatFilterManual:true, outputCountFilterManual:true, ...}
 ```
 **时长范围：最短 0 秒、最长 150 秒**（2026-12-15 用户改，原 10~120）。
-**2026-12-16 用户改**：`outputCount:30`（视频输出数量=30 封顶，复制别人的任务也受它限制；之前 outputCount=0 不限量 + 三个 FilterManual 传 False 导致人工标记任务出过 102 条）、`playSpeed:1.15`（原 1.2）、三个筛选开关 `durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全部 **true**（默认开；= 筛选也作用于人工锚点。这三个字段接口默认就是 True，不要再传 False）。
+**2026-12-16 用户改**：`outputCount:50`（视频输出数量=50 封顶，复制别人的任务也受它限制；之前 outputCount=0 不限量 + 三个 FilterManual 传 False 导致人工标记任务出过 102 条）、`playSpeed:1.15`（原 1.2；outputCount 30→50 2026-12-16 下午 用户再改）、三个筛选开关 `durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全部 **true**（默认开；= 筛选也作用于人工锚点。这三个字段接口默认就是 True，不要再传 False）。
 **重新剪辑（生成 V2）**：对已出片的任务再调一次 `post_tool_highlight_fragment_task_id_clip`（**不传 overwriteVersion** → 新增一版），新输出的 `version` 字段=2；旧的 v1 输出还在，取 V2 的。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
 
 **入库**：
@@ -212,7 +212,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | clip 报"集群渲染服务不可用"failed | 平台侧临时故障，任务和标记都在，**重新提交一次 clip** 通常成功（狼族错嫁实测重提交后 2 分钟出片） |
 | 团队任务被他人 running 占着 | 不能抢、复制会提示"任务正在执行中"；直接新建任务（mids 用自己查的前15集） |
 | `用户token已失效，请重新登录` | JWT 7 天过期（`session_ttl_minutes:10080`）。让用户重新登录把新 Bearer 发来：写 `ec_probe/token.txt`（只放 JWT，不带 Bearer）+ `~/.workbuddy/mcp.json` 里 e-create 的 `headers.Authorization = "Bearer <jwt>"`（两处都要改），改完 `get_material_drama_options` 试通。 |
-| 复制别人的任务后输出过百（102 条） | 复制任务带"人工"标记（sourceTag 人工）+ 之前 `outputCount:0` + 三个 `FilterManual:false`（不作用于人工锚点）→ 截不住。**必须 `outputCount:30` + `durationFilterManual/startRepeatFilterManual/outputCountFilterManual:true`**（这三个接口默认就是 true，别传 false）。 |
+| 复制别人的任务后输出过百（102 条） | 复制任务带"人工"标记（sourceTag 人工）+ 之前 `outputCount:0` + 三个 `FilterManual:false`（不作用于人工锚点）→ 截不住。**必须 `outputCount:50` + `durationFilterManual/startRepeatFilterManual/outputCountFilterManual:true`**（这三个接口默认就是 true，别传 false）。 |
 | 已出片太多要重来 | 「重新剪辑」= 对同一 task 再调一次 clip、**不传 overwriteVersion** → 新增一版，输出的 `version=2`（V2）。取 `version==2` 的 outputId 去 `outputs_save`，V1 的不要。 |
 | 复制旧批次脚本改新日期 | 三处容易漏改：`ROOT`（/海外漫剧/新剧/<date>/）、`DATE`（namePrefix 里的日期段）、核对过滤串 `SYY-<date>`。漏了 ROOT → 0/5 缺目录；漏了过滤 → 核对 0 通过。 |
 | 剧目清单/素材库/团队任务都搜不到某剧 | 未上架。`get_material_drama_options` 无该名、`get_material_list keyword` total 0、团队任务 0 → 记为 skipped，别硬剪；等用户说上架了再重跑匹配。注意 vendor 要用清单的 vendor 才查得到素材。 |
