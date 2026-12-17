@@ -2,6 +2,7 @@
 """准备阶段：读批量清单 → 归一化 → 快速定位 → 字幕带 OCR 取台词 → 翻译 → 生成 config.json。
 只处理固定字幕带，不再全片 OCR；每条有自己的 layout。"""
 import argparse, concurrent.futures, glob, json, os, re, subprocess, sys, time, urllib.request
+import numpy as np
 from common import get_ocr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -586,11 +587,12 @@ def main():
     landscape = H < W
     fs = 44 if H > W else 36
     stroke = 8 if H > W else 6
-    # 字幕中心：横屏默认用基础配置 subtitle_center_y（红框位置，1280x720 约 640）；竖屏用 layout 定位
+    # 字幕中心：横屏默认用基础配置 subtitle_center_y（红框位置，1280x720 约 640）；
+    # 竖屏优先用**实际字幕文字框**的中心 —— layout 的 band 会被画面里的水印/角标撑大，
+    # 用它算中点会出现字幕跑到画面中间的情况（实测偏差可达 300px）。
     scy = base.get("subtitle_center_y")
     if scy is None and landscape:
         scy = int(H * 0.89)   # 1280x720 → 640，对应播放器截图红框
-    cy = int(scy) if scy is not None else layout["subtitle_center"][1]
     maxw = int(W * 0.90)
 
     regions = []
@@ -598,6 +600,12 @@ def main():
     tight = base.get("mask_mode", "tight") != "full"
     sub_boxes = [s["bbox"] for s in segs
                  if s.get("bbox") and len(s["bbox"]) == 4 and s["bbox"][2] > s["bbox"][0] and s["bbox"][3] > s["bbox"][1]]
+    if scy is not None:
+        cy = int(scy)
+    elif sub_boxes:
+        cy = int(np.median([(b[1] + b[3]) / 2 for b in sub_boxes]))
+    else:
+        cy = layout["subtitle_center"][1]
     if tight and sub_boxes:
         for s in segs:
             b = s.get("bbox") or [0, 0, 0, 0]
