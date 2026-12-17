@@ -298,15 +298,20 @@ def cmd_check(args):
         if args.name and p["drama"] != args.name:
             problems.append(f"剧名段不符({p['drama']}): {f.name}")
     print(f"文件 {len(files)} 个; 剧名段: {dict(dramas)}")
+    all_nums = [n for nums in by_reg.values() for n in nums]
+    unique_nums = set(all_nums)
+    max_n = max(unique_nums) if unique_nums else 0
+    miss_all = sorted(set(range(1, max_n + 1)) - unique_nums)
+    print(f"编号[全体]: 不同编号 {len(unique_nums)} 个, 1..{max_n}, 缺号 {len(miss_all)}")
+    if miss_all:
+        problems.append(f"缺号: {miss_all[:5]}")
+    # 分地区检查重复（跨地区同号是允许的——同一变体国内/国外共用；无地区文件归 '' 组）
     for reg, nums in sorted(by_reg.items()):
         dup = [k for k, v in Counter(nums).items() if v > 1]
-        missing = sorted(set(range(1, max(nums) + 1)) - set(nums)) if nums else []
         label = reg or "无地区"
-        print(f"编号[{label}]: 1..{max(nums) if nums else 0}, 重复 {len(dup)}, 缺号 {len(missing)}")
+        print(f"  编号[{label}]: {len(nums)} 条, 范围 1..{max(nums)}, 重复 {len(dup)}")
         if dup:
             problems.append(f"编号重复[{label}]: {dup[:5]}")
-        if missing:
-            problems.append(f"缺号[{label}]: {missing[:5]}")
     print(f"子目录: {sorted(sub_dirs)}")
     print(f"问题: {len(problems)}")
     for p_ in problems[:10]:
