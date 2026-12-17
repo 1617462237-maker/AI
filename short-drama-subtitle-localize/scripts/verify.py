@@ -77,7 +77,20 @@ def main():
     print(f"[音轨核对] 源片={src_md5}")
     print(f"[音轨核对] 原声版={orig_md5} {'✅ 与源片一致（原语言配音）' if orig_md5 == src_md5 else '❌ 不一致！'}")
     print(f"[音轨核对] 配音版={dub_md5} {'✅ 已换成目标语言配音' if dub_md5 != src_md5 else '❌ 未换音轨！'}")
-    if orig_md5 != src_md5 or dub_md5 == src_md5:
+    def pcm_md5(path, seconds):
+        out = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-t", f"{seconds:.3f}",
+                                       "-vn", "-ac", "1", "-ar", "16000", "-f", "md5", "-"],
+                                      stderr=subprocess.DEVNULL).decode().strip()
+        return out
+
+    orig_ok = orig_md5 == src_md5
+    if not orig_ok:
+        # 归一化视频音轨可能比视频时长略长，成片按 -t 裁到视频时长；比对前 90% 解码 PCM
+        dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                             "-of", "csv=p=0", a.original]).decode().strip())
+        orig_ok = pcm_md5(cfg["src"], max(1.0, dur - 1.0)) == pcm_md5(a.original, max(1.0, dur - 1.0))
+        print(f"[音轨核对] 原声版前段PCM一致（尾部按视频时长裁剪）: {orig_ok}")
+    if not orig_ok or dub_md5 == src_md5:
         print("[失败] 音轨版本不符合要求")
         sys.exit(1)
     for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:

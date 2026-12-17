@@ -16,12 +16,16 @@ def call(script, *args):
     subprocess.run(cmd, check=True)
 
 
-def translate(texts):
+CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def translate(texts, target="西班牙语"):
     if not texts:
         return []
     models = json.load(open(MODELS, encoding="utf-8"))
     m = next(x for x in models if x["id"] == MODEL_ID)
-    prompt = ("把下面每行台词翻译成目标语言，口语简短、适合配音朗读；"
+    prompt = (f"把下面每行台词翻译成{target}，口语简短、适合配音朗读；"
+              f"输出必须是{target}文字，不要输出中文；"
               "只输出 JSON 数组，顺序与输入一致，不要解释：\n" + json.dumps(texts, ensure_ascii=False))
     body = dict(model=MODEL_ID, messages=[{"role": "user", "content": prompt}],
                 temperature=0.2, max_tokens=1800)
@@ -37,7 +41,12 @@ def translate(texts):
             mm = re.search(r"\[.*\]", content, re.S)
             arr = json.loads(mm.group(0) if mm else content)
             if isinstance(arr, list) and len(arr) == len(texts):
-                return [str(x).strip() for x in arr]
+                arr = [str(x).strip() for x in arr]
+                # 非中文目标若返回中文，视为失败重试
+                if "中文" not in target and "汉语" not in target and any(CJK.search(x) for x in arr):
+                    last = "translation contains Chinese"
+                else:
+                    return arr
             last = f"len mismatch {len(arr) if isinstance(arr, list) else type(arr)}"
         except Exception as e:
             last = f"{type(e).__name__}: {str(e)[:80]}"
@@ -97,6 +106,37 @@ def band_ocr(src, band, fps, n, out_json, step=8):
     return segs
 
 
+def asr_segments(src, work, fps, n):
+    """Whisper 兜底：无 OCR 字幕段时用本地 ASR 切片（源语言台词）"""
+    import subprocess
+    exe = r"C:/Users/HP/whispercpp/Release/whisper-cli.exe"
+    model = r"C:/Users/HP/whispercpp/ggml-small.bin"
+    wav = os.path.join(work, "asr.wav")
+    if not (os.path.exists(exe) and os.path.exists(model)):
+        return []
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vn", "-ac", "1", "-ar", "16000", wav], check=True)
+    out = os.path.join(work, "asr")
+    subprocess.run([exe, "-m", model, "-l", "auto", "-f", wav, "-oj", "-of", out, "-np"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = out + ".json"
+    if not os.path.exists(p):
+        return []
+    d = json.load(open(p, encoding="utf-8"))
+    segs = []
+    for s in d.get("transcription", []):
+        t = re.sub(r"\s+", " ", s.get("text", "")).strip(" -–—")
+        # 去掉纯音效标注
+        t2 = re.sub(r"\[[^\]]*\]|\([^)]*\)|♪", " ", t)
+        t2 = re.sub(r"\s+", " ", t2).strip(" .,!?…")
+        if len(t2) < 2:
+            continue
+        a0 = s["offsets"]["from"] / 1000.0
+        a1 = s["offsets"]["to"] / 1000.0
+        segs.append(dict(f0=int(round(a0 * fps)), last=max(int(round(a0 * fps)) + 2, int(round(a1 * fps)) - 1),
+                         text=t2, bbox=[0, 0, 0, 0], from_asr=True))
+    return segs
+
+
 def sim_text(a, b):
     import difflib
     return difflib.SequenceMatcher(None, re.sub(r"\W+", "", a.lower()), re.sub(r"\W+", "", b.lower())).ratio()
@@ -131,14 +171,23 @@ def main():
     if not os.path.exists(segs_path):
         band_ocr(norm_path, layout.get("band"), layout["video"]["fps"], layout["video"]["frames"], segs_path)
     segs = json.load(open(segs_path, encoding="utf-8"))["segments"]
+    if not segs:
+        print("字幕带 OCR 无结果，启用 ASR 兜底")
+        segs = asr_segments(norm_path, work, layout["video"]["fps"], layout["video"]["frames"])
+        json.dump(dict(segments=segs), open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     # 4) 翻译
+    from common import lang_profile
+    prof = lang_profile(base["lang"])
+    target = "西班牙语（墨西哥）" if base["lang"] == "es-MX" else (
+        "印尼语" if base["lang"] == "id" else "英语" if base["lang"] == "en" else
+        "西班牙语" if base["lang"].startswith("es") else "泰语" if base["lang"] == "th" else prof["label_zh"])
     cache_path = os.path.join(work, "translations.json")
     cache = json.load(open(cache_path, encoding="utf-8")) if os.path.exists(cache_path) else {}
     todo = [s["text"] for s in segs if s["text"] and s["text"] not in cache]
     for i in range(0, len(todo), 20):
         batch = todo[i:i + 20]
-        arr = translate(batch)
+        arr = translate(batch, target)
         for k, v in zip(batch, arr):
             cache[k] = v
         json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)

@@ -100,8 +100,10 @@ def main():
              max(x[2] for x in boxes), max(x[3] for x in boxes)]
         cy = (b[1] + b[3]) / 2
         bh = b[3] - b[1]; bw = b[2] - b[0]
-        static = (len(uniq) <= 2 and occ >= max(2, 0.06 * len(picks)))
-        is_dialogue = (len(uniq) >= 2 and 0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and bw >= 0.14 * W)
+        # 画面中下部的宽文字块优先当字幕（即使采样里只出现 1-2 种文本）
+        in_sub_zone = 0.42 * H <= cy <= 0.95 * H and bh <= 0.25 * H and bw >= 0.15 * W and b[0] < 0.30 * W and b[2] > 0.70 * W
+        is_dialogue = in_sub_zone or (len(uniq) >= 2 and 0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and bw >= 0.14 * W)
+        static = (not is_dialogue and len(uniq) <= 2 and occ >= max(2, 0.06 * len(picks)))
         if static or (occ >= max(2, 0.06 * len(picks)) and not is_dialogue):
             best = max(set(texts), key=texts.count)
             overlays.append(dict(bbox=b, text=best, first_frame=min(frames), last_frame=max(frames),
@@ -114,6 +116,10 @@ def main():
         y0 = max(0, int(np.percentile([c["bbox"][1] for c in dyn_lower], 5)) - 10)
         y1 = min(H, int(np.percentile([c["bbox"][3] for c in dyn_lower], 95)) + 10)
         band = [y0, y1]
+    else:
+        # 兜底：中部偏下常见字幕带（不共用坐标，只是没定位到时的保守默认）
+        band = [int(H * 0.58), int(H * 0.86)]
+        print("WARN: 未定位到字幕带，使用兜底默认（建议人工复核）")
     sub_center = [W // 2, int((band[0] + band[1]) / 2)] if band else [W // 2, int(H * 0.77)]
 
     # 片尾卡：最后 25% 才出现的贴片单独标记

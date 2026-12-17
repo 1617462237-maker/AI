@@ -108,7 +108,8 @@
     "max_line_tempo": 1.45
   },
   "compose": {
-    "blur_sigma": 24
+    "blur_sigma": 24,
+    "fast_blur": true
   },
   "lines": [
     {
@@ -139,5 +140,6 @@
     "operator": "SYY",
     "subdir": false,
     "episode_suffix": true
-  }
+  },
+  "fps": 25
 }
