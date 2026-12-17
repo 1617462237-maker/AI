@@ -2,61 +2,71 @@
   "th": {
     "voices": {
       "female": "th-TH-PremwadeeNeural",
-      "male": "th-TH-NiwatNeural"
+      "male": "th-TH-NiwatNeural",
+      "child": "th-TH-PremwadeeNeural"
     },
     "font": "Leelawadee UI",
     "cta": "คลิกเพื่อดูตอนต่อไปฟรี",
     "rate": 48,
     "whisper_lang": "th",
     "label_zh": "泰语",
-    "dub_zh": "泰国配音"
+    "dub_zh": "泰国配音",
+    "child_pitch": "+55Hz"
   },
   "id": {
     "voices": {
       "female": "id-ID-GadisNeural",
-      "male": "id-ID-ArdiNeural"
+      "male": "id-ID-ArdiNeural",
+      "child": "id-ID-GadisNeural"
     },
     "font": "Tahoma",
     "cta": "Klik untuk menonton episode berikutnya secara gratis",
     "rate": 20,
     "whisper_lang": "id",
     "label_zh": "印尼语",
-    "dub_zh": "印尼配音"
+    "dub_zh": "印尼配音",
+    "child_pitch": "+55Hz"
   },
   "en": {
     "voices": {
       "female": "en-US-JennyNeural",
-      "male": "en-US-GuyNeural"
+      "male": "en-US-GuyNeural",
+      "child": "en-US-JennyNeural"
     },
     "font": "Arial",
     "cta": "Click to watch the next episode for free",
     "rate": 0,
     "whisper_lang": "en",
     "label_zh": "英语",
-    "dub_zh": "英语配音"
+    "dub_zh": "英语配音",
+    "child_pitch": "+55Hz"
   },
   "es": {
     "voices": {
       "female": "es-ES-ElviraNeural",
-      "male": "es-ES-AlvaroNeural"
+      "male": "es-ES-AlvaroNeural",
+      "child": "es-ES-ElviraNeural"
     },
     "font": "Arial",
     "cta": "Haz clic para ver el siguiente episodio gratis",
     "rate": 0,
     "whisper_lang": "es",
     "label_zh": "西语",
-    "dub_zh": "西语配音"
+    "dub_zh": "西语配音",
+    "child_pitch": "+55Hz"
   },
   "es-MX": {
     "voices": {
       "female": "es-MX-DaliaNeural",
-      "male": "es-MX-JorgeNeural"
+      "male": "es-MX-JorgeNeural",
+      "child": "es-MX-DaliaNeural"
     },
     "font": "Arial",
     "cta": "¡Mira el siguiente episodio gratis!",
     "rate": 10,
     "whisper_lang": "es",
     "label_zh": "墨西哥语",
-    "dub_zh": "墨西哥配音"
+    "dub_zh": "墨西哥配音",
+    "child_pitch": "+55Hz"
   }
 }

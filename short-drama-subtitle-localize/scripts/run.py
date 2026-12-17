@@ -101,6 +101,9 @@ def main():
              "--variant", "original", "--out", out_orig)
         outputs = dict(dubbed=out_dub, original=out_orig)
     elif a.variant == "both":
+        # 保留原片背景音：若开启且尚未分离，则本条先分离（批量时外层已预分离，会自动跳过）
+        if cfg.get("tts", {}).get("keep_bgm", True) and not os.path.exists(os.path.join(work, "no_vocals.wav")):
+            call("separate.py", "--src", cfg["src"], "--work-dir", work)
         call("tts.py", "--config", cfg_path, "--schedule", sched_dubbed,
              "--wav", voice_wav, "--work-dir", work)
         call("render_layers.py", "--config", cfg_path, "--schedule", sched_dubbed, "--out-dir", layers)

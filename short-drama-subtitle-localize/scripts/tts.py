@@ -19,17 +19,19 @@ VAD_SR = 16000
 
 
 def synth_all(jobs, cache_dir):
-    """jobs: [(key, text, voice, rate)]"""
+    """jobs: [(key, text, voice, rate, pitch)] pitch 可选（童声用 +Hz）"""
     os.makedirs(cache_dir, exist_ok=True)
     async def run():
-        for key, text, voice, rate in jobs:
-            tag = hashlib.md5(f"{text}|{voice}|{rate}".encode("utf-8")).hexdigest()[:10]
+        for job in jobs:
+            key, text, voice, rate = job[:4]
+            pitch = job[4] if len(job) > 4 else "+0Hz"
+            tag = hashlib.md5(f"{text}|{voice}|{rate}|{pitch}".encode("utf-8")).hexdigest()[:10]
             path = os.path.join(cache_dir, f"{key}_{tag}.mp3")
             if not (os.path.exists(path) and os.path.getsize(path) > 1200):
                 last_err = None
                 for attempt in range(4):
                     try:
-                        await edge_tts.Communicate(text, voice, rate=f"{rate:+d}%").save(path)
+                        await edge_tts.Communicate(text, voice, rate=f"{rate:+d}%", pitch=pitch).save(path)
                         last_err = None
                         break
                     except Exception as e:
@@ -152,7 +154,7 @@ def align_targets(lines, fps, total_frames, ivs):
     return res
 
 
-def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir):
+def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir, pitch="+0Hz"):
     """单句合成并按目标时长适配：先改 edge-tts rate，再用 atempo 精修。返回 (wav_path, dur, rate, atempo)"""
     rate0 = int(base_rate)
     tmp_wav = wav + ".raw.wav"
@@ -164,7 +166,7 @@ def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir):
         r1 = int(np.clip(round((need - 1) * 100), -30, 80))
         if abs(r1 - rate0) >= 4:
             # 需要新语速：重新合成（走缓存）
-            jobs = [(key + "_r", text, voice, r1)]
+            jobs = [(key + "_r", text, voice, r1, pitch)]
             tmp_cache = os.path.join(cache_dir, "fit")
             p1 = synth_all(jobs, tmp_cache)[key + "_r"]
             tmp2 = wav + ".r1.wav"
@@ -223,7 +225,17 @@ def main():
         return
 
     cache = os.path.join(a.work_dir, "tts_cache")
-    voices = [resolve_voice(ln.get("voice"), prof, ln.get("voice_hint")) for ln in lines]
+    voices = []
+    pitches = []
+    child_pitch = str(prof.get("child_pitch", "+55Hz"))
+    for ln in lines:
+        role = ln.get("voice") or ln.get("voice_hint")
+        if role == "child":
+            voices.append(resolve_voice("child", prof) if "child" in prof["voices"] else resolve_voice("female", prof))
+            pitches.append(child_pitch)
+        else:
+            voices.append(resolve_voice(role, prof, ln.get("voice_hint")))
+            pitches.append("+0Hz")
 
     # ============ 对齐原声模式 ============
     if mode == "align":
@@ -232,13 +244,14 @@ def main():
         for i, ln in enumerate(lines):
             item = dict(ln)
             item["_voice"] = voices[i]
+            item["_pitch"] = pitches[i]
             item["key"] = ln.get("key", f"S{i+1:02d}")
             work.append(item)
         print(f"[align] 原声语音段 {len(ivs)} 个，字幕句 {len(work)} 句")
         fitted = []
         for round_i in range(8):
             targets = align_targets(work, fps, total_frames, ivs)
-            jobs0 = [(f"F{round_i}_{i}", w["text"], w["_voice"], rate) for i, w in enumerate(work)]
+            jobs0 = [(f"F{round_i}_{i}", w["text"], w["_voice"], rate, w.get("_pitch", "+0Hz")) for i, w in enumerate(work)]
             paths0 = synth_all(jobs0, cache)
             fitted = []
             for i, ln in enumerate(work):
@@ -246,7 +259,8 @@ def main():
                 target_dur = max(0.25, t_e - t_s)
                 wav = os.path.join(cache, f"F{round_i}_{i}.wav")
                 wav, dur, rate_used, atempo_used = fit_line_wav(
-                    paths0[f"F{round_i}_{i}"], wav, target_dur, rate, ln["_voice"], ln["text"], f"F{round_i}_{i}", cache)
+                    paths0[f"F{round_i}_{i}"], wav, target_dur, rate, ln["_voice"], ln["text"], f"F{round_i}_{i}", cache,
+                    ln.get("_pitch", "+0Hz"))
                 next_on = targets[i + 1][0] if i + 1 < len(work) else duration - 0.05
                 allowed = max(0.25, next_on - 0.05 - t_s)
                 if dur > allowed + 0.01:
@@ -291,9 +305,46 @@ def main():
             mix[st:en] += seg
         raw_wav = os.path.join(a.work_dir, "voice_raw.wav")
         write_wav_mono(raw_wav, mix)
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", raw_wav,
-                        "-af", f"atrim=0:{duration:.3f},loudnorm=I={target_lufs}:TP=-1.5:LRA=11",
-                        "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", a.wav], check=True)
+
+        # 保留原片背景音：no_vocals 垫底，人声段 BGM 闪避（压到 duck 倍），再叠加目标语言配音
+        bgm_path = os.path.join(a.work_dir, "no_vocals.wav")
+        keep_bgm = bool(tts_cfg.get("keep_bgm", True)) and os.path.exists(bgm_path)
+        if keep_bgm:
+            duck = float(tts_cfg.get("bgm_duck", 0.28))
+            bgm_wav = os.path.join(a.work_dir, "_bgm16k.wav")
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", bgm_path,
+                            "-t", f"{duration:.3f}", "-ar", str(SR), "-ac", "1", "-c:a", "pcm_s16le", bgm_wav],
+                           check=True)
+            bgm = read_wav_mono(bgm_wav)
+            m = len(bgm)
+            gain = np.ones(m, dtype=np.float32)
+            # 人声段及前后各 0.15s 渐入渐出压低背景，避免盖过配音
+            ramp = int(0.15 * SR)
+            for f in fitted:
+                s0 = max(0, int(round((f["start"] - 0.15) * SR)))
+                s1 = min(m, int(round(f["start"] * SR)))
+                e0 = max(0, int(round((f["start"] + f["dur"]) * SR)))
+                e1 = min(m, int(round((f["start"] + f["dur"] + 0.20) * SR)))
+                if s1 > s0:
+                    gain[s0:s1] = np.minimum(gain[s0:s1], np.linspace(1.0, duck, s1 - s0, dtype=np.float32))
+                mid = np.clip(gain[e0:e1], duck, 1.0)
+                if e1 > e0:
+                    gain[e0:e1] = duck + (1.0 - duck) * np.linspace(0, 1, e1 - e0, dtype=np.float32) * (mid / max(mid.max(), 1e-6))
+            bgm = bgm * gain
+            n2 = max(n, len(bgm))
+            final = np.zeros(n2, dtype=np.float32)
+            final[:len(bgm)] += bgm
+            final[:len(mix)] += mix * float(tts_cfg.get("voice_gain", 1.15))
+            bgm_mix = os.path.join(a.work_dir, "voice_with_bgm.wav")
+            write_wav_mono(bgm_mix, final)
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", bgm_mix,
+                            "-af", f"atrim=0:{duration:.3f},loudnorm=I={target_lufs}:TP=-1.5:LRA=11",
+                            "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", a.wav], check=True)
+            print(f"[BGM] 原片背景音已保留，人声段闪避到 {duck:.2f}")
+        else:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", raw_wav,
+                            "-af", f"atrim=0:{duration:.3f},loudnorm=I={target_lufs}:TP=-1.5:LRA=11",
+                            "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", a.wav], check=True)
 
         sched = []
         max_start_err = max_end_err = 0.0
@@ -308,7 +359,7 @@ def main():
             max_start_err = max(max_start_err, abs(f["start"] - f["orig_start"]))
             max_end_err = max(max_end_err, abs(end - f["orig_end"]))
         for i, s in enumerate(sched):
-            s["sub_f0"] = 0 if i == 0 else max(0, s["f_start"] - 1)
+            s["sub_f0"] = max(0, s["f_start"] - 1)  # 字幕严格按本句配音开口，第一句也不从0开始
         for i, s in enumerate(sched):
             tail = s["f_end"] + 8
             s["sub_f1"] = min(tail, sched[i+1]["sub_f0"] - 1, total_frames - 1) if i + 1 < len(sched) else min(tail, total_frames - 1)
@@ -324,7 +375,7 @@ def main():
     # ============ 旧模式：continuous / anchor ============
     jobs = []
     for i, ln in enumerate(lines):
-        jobs.append((f"L{i+1:02d}", ln["text"], voices[i], rate))
+        jobs.append((f"L{i+1:02d}", ln["text"], voices[i], rate, pitches[i]))
     paths = synth_all(jobs, cache)
 
     durs, wavs = [], []
@@ -373,7 +424,7 @@ def main():
                     f_start=int(round(s["start"]*fps)), f_end=int(round(s["end"]*fps)))
         sched.append(item)
     for i, s in enumerate(sched):
-        s["sub_f0"] = 0 if i == 0 else max(0, s["f_start"] - 1)
+        s["sub_f0"] = max(0, s["f_start"] - 1)  # 字幕严格按本句配音开口，第一句也不从0开始
     for i, s in enumerate(sched):
         tail = s["f_end"] + 8
         s["sub_f1"] = min(tail, sched[i+1]["sub_f0"] - 1, total_frames - 1) if i + 1 < len(sched) else min(tail, total_frames - 1)

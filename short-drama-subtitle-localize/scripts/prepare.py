@@ -142,6 +142,64 @@ def sim_text(a, b):
     return difflib.SequenceMatcher(None, re.sub(r"\W+", "", a.lower()), re.sub(r"\W+", "", b.lower())).ratio()
 
 
+def line_f0(wav_path, t0, t1, sr=16000):
+    """一句语音的基频中位数（自相关法）"""
+    import wave
+    import numpy as np
+    if not os.path.exists(wav_path):
+        return None
+    w = wave.open(wav_path)
+    x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    w.close()
+    seg = x[int(t0 * sr):int(t1 * sr)]
+    out = []
+    for i in range(0, len(seg) - 1024, 256):
+        fr = seg[i:i + 1024]
+        if np.sqrt((fr ** 2).mean()) < 0.025:
+            continue
+        f = fr - fr.mean()
+        ac = np.correlate(f, f, 'full')[1023:]
+        if ac[0] <= 0:
+            continue
+        ac = ac / ac[0]
+        lo, hi = int(sr / 400), int(sr / 70)
+        sl = ac[lo:hi]
+        if len(sl) == 0:
+            continue
+        k = int(np.argmax(sl)) + lo
+        if ac[k] > 0.5:
+            out.append(sr / k)
+    return float(np.median(out)) if out else None
+
+
+def assign_voices(src, segs, fps, work=None):
+    """按原片逐句基频区分男/女/童；返回与 segs 等长的 voice 列表。
+    阈值：绝对分界男<150、童>230；中间 150-230 按全片中位再判（高于中位+22 视为童）。"""
+    import numpy as np
+    work = work or os.path.dirname(os.path.abspath(src))
+    wav16 = os.path.join(work, "src_audio16k.wav")
+    if not os.path.exists(wav16):
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vn", "-ac", "1", "-ar", "16000", wav16],
+                       check=True)
+    vals = [line_f0(wav16, s["f0"] / fps, (s["last"] + 1) / fps) for s in segs]
+    known = [v for v in vals if v]
+    if not known:
+        return ["female"] * len(segs)
+    med = float(np.median(known))
+    roles = []
+    for v in vals:
+        if v is None:
+            roles.append("female")
+        elif v < 150:
+            roles.append("male")
+        elif v > 230 or v > med + 22:
+            roles.append("child")
+        else:
+            roles.append("female")
+    print("VOICES f0:", [round(v) if v else None for v in vals], "median", round(med), "->", roles)
+    return roles
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True, help="基础配置 JSON（含 src/out_dir/lang/work_dir/naming/tts 等）")
@@ -198,16 +256,42 @@ def main():
     info = layout["video"]
     W, H = info["width"], info["height"]
     band = layout.get("band")
+    landscape = H < W
     fs = 44 if H > W else 36
     stroke = 8 if H > W else 6
-    cy = layout["subtitle_center"][1]
+    # 字幕中心：横屏默认用基础配置 subtitle_center_y（红框位置，1280x720 约 640）；竖屏用 layout 定位
+    scy = base.get("subtitle_center_y")
+    if scy is None and landscape:
+        scy = int(H * 0.89)   # 1280x720 → 640，对应播放器截图红框
+    cy = int(scy) if scy is not None else layout["subtitle_center"][1]
     maxw = int(W * 0.90)
 
     regions = []
-    if band:
-        fth = 12 if H > W else 10
-        regions.append(dict(x0=0, x1=W, y0=band[0], y1=band[1], feather=fth,
-                            **{"from": 0, "to": info["frames"] - 1, "note": "字幕带"}))
+    # 打码：不再整条字幕带全程糊。按每句字幕实际文字框 + 只在说话那几秒打码。
+    tight = base.get("mask_mode", "tight") != "full"
+    sub_boxes = [s["bbox"] for s in segs
+                 if s.get("bbox") and len(s["bbox"]) == 4 and s["bbox"][2] > s["bbox"][0] and s["bbox"][3] > s["bbox"][1]]
+    if tight and sub_boxes:
+        for s in segs:
+            b = s.get("bbox") or [0, 0, 0, 0]
+            if b[2] > b[0] and b[3] > b[1]:
+                x0, x1 = max(0, b[0] - 30), min(W, b[2] + 30)
+                y0, y1 = max(0, b[1] - 8), min(H, b[3] + 8)
+            else:
+                x0, x1, y0, y1 = 0, W, max(0, cy - 40), min(H, cy + 40)
+            regions.append(dict(x0=x0, x1=x1, y0=y0, y1=y1, feather=6,
+                                **{"from": max(0, int(s["f0"]) - 2),
+                                   "to": min(info["frames"] - 1, int(s["last"]) + 5),
+                                   "note": "字幕:" + str(s["text"])[:14]}))
+    elif band:
+        # ASR 兜底句没有文字框：仍按每句时间段打码，纵向收窄到字幕中心附近的窄带
+        fth = 10
+        half = max(22, int((band[1] - band[0]) * 0.22))
+        for s in segs:
+            regions.append(dict(x0=0, x1=W, y0=max(0, cy - half), y1=min(H, cy + half), feather=fth,
+                                **{"from": max(0, int(s["f0"]) - 2),
+                                   "to": min(info["frames"] - 1, int(s["last"]) + 5),
+                                   "note": "字幕(ASR):" + str(s["text"])[:12]}))
     e = 10
     for o in layout.get("overlays", []):
         b = o["bbox"]
@@ -219,13 +303,17 @@ def main():
                                "to": min(info["frames"] - 1, o["last_frame"] + 10),
                                "note": ("片尾卡" if o.get("is_endcard") else "贴片") + ":" + o["text"][:18]}))
 
+    # 按原片每句音高判定说话人：男(<145Hz) / 女(145-225Hz) / 童声(>225Hz)。
+    # 先逐句算基频，再用整体分布校正阈值，避免整片女声被误判成童声。
+    voices_by_line = assign_voices(norm_path, segs, info["fps"])
+
     lines = []
     for i, s in enumerate(segs):
         txt = cache.get(s["text"], s["text"])
         if not txt:
             continue
         lines.append(dict(key=f"S{i+1:02d}", f0=int(s["f0"]), f1=max(int(s["f0"]) + 2, int(s["last"])),
-                          text=txt, voice="female", zh=s["text"]))
+                          text=txt, voice=voices_by_line[i], zh=s["text"]))
 
     cfg = dict(base)
     cfg.update(src=norm_path, stem=stem, work_dir=work, total_frames=info["frames"],

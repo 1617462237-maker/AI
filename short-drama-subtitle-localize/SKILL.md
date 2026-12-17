@@ -125,3 +125,10 @@ description: 短剧/竖屏视频多语字幕本地化与打码：源视频先归
 - 片尾卡换版式时，用 `blur_regions[].from/to` 分阶段处理。
 - edge-tts 语速 + 全局 atempo 叠加不要超过约 1.7 倍，否则泰语等音节多的语言听不清；必要时缩短译文。
 - 原声版字幕用原 `f0/f1`，不要复用配音版重排后的时间轴。
+
+
+## 四项优化（2026-12-17）
+1. 字幕严格按配音开口/收声显示，不说话时无字幕（tts.py sub_f0 按 f_start，不再第一句从0帧起）。
+2. 打码按每句文字框 + 只在说话那几秒，不再整条字幕带全程糊（prepare.py mask_mode=tight）；compose.py 局部模糊外扩自适应，避免小字块糊成大团。横屏字幕位置可用 config.subtitle_center_y 指定（1280x720 红框约 640）。
+3. 保留原片背景音：tts.keep_bgm=true 时配音版音轨=demucs 分离的 no_vocals + 目标语配音，人声段 BGM 闪避到 bgm_duck(默认0.28)。separate.py 支持 pairs.txt 一次加载模型批量分离。
+4. 角色音色区分：prepare.py 按逐句基频分男(<150Hz)/女/童(>230Hz或高于中位22Hz)，config lines[].voice=male/female/child；童声用 languages.json 的 voices.child + child_pitch(+55Hz) 近似。

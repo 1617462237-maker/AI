@@ -76,7 +76,8 @@ def main():
     sigma = float(cfg.get("compose", {}).get("blur_sigma", 24))
     fast = bool(cfg.get("compose", {}).get("fast_blur", True))
     bs = 4 if fast and sigma >= 8 else 1   # 下采样倍数（近似大 sigma 模糊）
-    pad = max(6, int(sigma))
+    # 局部模糊外扩：按区域自适应，小块只外扩少量，避免小字块被糊成一大团
+    pad = max(6, min(18, int(sigma * 0.55)))
 
     # 每个打码区域保存自身 bbox + bbox 内 alpha（uint8），避免整幅蒙版运算
     masks = []
