@@ -7,10 +7,8 @@ import cv2, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import get_ocr, probe_video, save_json
 
-try:
-    from rapidocr_onnxruntime import RapidOCR
-except ImportError:
-    RapidOCR = None
+# OCR 延迟到 get_ocr() 内 import（需先注入 GPU 版 onnxruntime 路径）
+RapidOCR = True
 
 
 def norm(s):

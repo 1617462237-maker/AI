@@ -102,6 +102,7 @@ def region_mask(H, W, x0, x1, y0, y1, feather=0):
 
 
 _OCR_SINGLETON = None
+_DLL_HANDLES = []   # add_dll_directory 返回句柄必须持有，否则被 GC 回收后 DLL 搜索路径失效
 
 
 def get_ocr():
@@ -122,7 +123,7 @@ def get_ocr():
                     p = os.path.join(nv, sub, d)
                     if os.path.isdir(p):
                         try:
-                            os.add_dll_directory(p)
+                            _DLL_HANDLES.append(os.add_dll_directory(p))
                         except Exception:
                             pass
     from rapidocr_onnxruntime import RapidOCR

@@ -64,7 +64,6 @@ def band_ocr(src, band, fps, n, out_json, step=5):
     import cv2
     import difflib
     import numpy as np
-    from rapidocr_onnxruntime import RapidOCR
 
     ocr = get_ocr()
     y0, y1 = band if band else [int(n * 0.6), int(n * 0.9)]
@@ -266,7 +265,6 @@ def auto_leftover(src, regions, info, W, H, samples=20):
     直接生成打码区，替代人工逐条扫。只在多个抽样帧稳定出现（或高置信度）才收，
     避免把画面纹理/打码残影误判成文字。"""
     import cv2
-    from rapidocr_onnxruntime import RapidOCR
     ocr = get_ocr()
     n = info["frames"]
     step = max(1, n // samples)

@@ -5,10 +5,8 @@ import cv2, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import get_ocr, load_json, probe_video, lang_profile, extract_wav
 
-try:
-    from rapidocr_onnxruntime import RapidOCR
-except ImportError:
-    RapidOCR = None
+# OCR 延迟到 get_ocr() 内 import（需先注入 GPU 版 onnxruntime 路径）
+RapidOCR = True
 
 WHISPER = r"C:/Users/HP/whispercpp/Release/whisper-cli.exe"
 MODEL = r"C:/Users/HP/whispercpp/ggml-small.bin"
