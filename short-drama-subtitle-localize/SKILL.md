@@ -132,3 +132,9 @@ description: 短剧/竖屏视频多语字幕本地化与打码：源视频先归
 2. 打码按每句文字框 + 只在说话那几秒，不再整条字幕带全程糊（prepare.py mask_mode=tight）；compose.py 局部模糊外扩自适应，避免小字块糊成大团。横屏字幕位置可用 config.subtitle_center_y 指定（1280x720 红框约 640）。
 3. 保留原片背景音：tts.keep_bgm=true 时配音版音轨=demucs 分离的 no_vocals + 目标语配音，人声段 BGM 闪避到 bgm_duck(默认0.28)。separate.py 支持 pairs.txt 一次加载模型批量分离。
 4. 角色音色区分：prepare.py 按逐句基频分男(<150Hz)/女/童(>230Hz或高于中位22Hz)，config lines[].voice=male/female/child；童声用 languages.json 的 voices.child + child_pitch(+55Hz) 近似。
+
+
+## 字幕检测与角色音色统一（2026-12-17）
+- `prepare.py` 的 `band_ocr` 改为逐帧亮像素区间检测 + 多帧多裁剪 OCR 投票：短字幕不会漏（实测 90 原片 5 句补齐为 5 句），噪声区间（闪屏高光）会被空文本过滤掉。
+- `assign_voices` 改为说话人聚类：逐句测基频（优先用 demucs 分离后的 vocals16k.wav）→ 按音高相近（比值 ≤1.23）聚簇 → 每簇定一个角色（<150Hz male / >250Hz child / 其余 female），**同簇所有句子共用同一音色+音调，全片不变**。同一角色不会出现 female→child 中途换声。
+- 典型结果（90 竖屏）：f0 [330,276,217,237,202] → child×2 + female×3。
