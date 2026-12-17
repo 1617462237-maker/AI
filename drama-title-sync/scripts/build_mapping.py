@@ -140,6 +140,7 @@ def main():
             "原剧名": (rec or {}).get("原剧名"),
             "中文剧名": (rec or {}).get("中文剧名"),
             "record_id": (rec or {}).get("record_id"),
+            "语种": (rec or {}).get("语种"),
             "status": status,
             "note": "" if en == en_src else f"英文 {len(en_src)} 字 -> {len(en)} 字（{en}）",
         })
