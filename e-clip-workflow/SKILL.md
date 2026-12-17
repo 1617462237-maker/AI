@@ -76,8 +76,8 @@ def clean_name(s):
 2. **第二步「开始剪辑」**（按这个顺序，同一轮做完，中间别停、别拆开）：
    - **批量裁剪**：`put_tool_highlight_fragment_task_id_markers {task_id, markers, clips, masks}` 写回裁剪后的标记
      - **片头固定 0.3 秒**（抬 start 到 0.3）
-     - **片尾先测再填**：`python scripts/static_tail.py <第一集.mp4> 20` 读结尾静止时长 T，裁剪值 = T − 0.5（停 3 秒填 2.5），≤0.5 秒不裁（保留的 0.5 秒在静止段前段）
-     - `trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)`：抬 start、回退 end 到 dur−tail、删 videoIndex>15 的标记、重算 globalTime、配对校验
+     - **片尾先测再填**：`python scripts/static_tail.py <第一集.mp4> 20` 读结尾静止时长 T，裁剪值 = **min(T − 0.5, 0.5)**（2026-12-17 用户改：裁剪量上限 0.5 秒；T=1.4→0.5、T=1.0→0.5、T=0.6→0.1），T ≤ 0.5 不裁
+     - `trim_markers(hf, head=0.3, tail=min(T-0.5,0.5), max_ep=15)`：抬 start、回退 end 到 dur−tail、删 videoIndex>15 的标记、重算 globalTime、配对校验
    - 紧接着**开始剪辑**：`post_tool_highlight_fragment_task_id_clip {...}`（参数见六）
 3. 裁剪只做一次（已渲染完的任务再 clip 会卡 5% 等于废掉）。**分析没跑完就去调裁剪/剪辑 = 逻辑错，白做（没用上）**。
 
@@ -126,7 +126,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
   - 未剪辑任务（awaiting_review）→ 点「开始剪辑」；
   - 已出片任务（success）→ 点「重新剪辑」→ 选「新增一版」（或「覆盖第 N 版」）。
   这一步前端的 `un()` 会把 markers+clips 通过 `PUT /tool/highlight-fragment/{id}/markers` 写回，然后再提交 clip。
-- 落库后的形态：`clips` 增加每集被剪掉的区间（片头 0~N、片尾 N~end），`markers` 相应减少（实测 100→88）；片头 0.3/片尾 0.9 时 clips=30（15 集×2）。
+- 落库后的形态：`clips` 增加每集被剪掉的区间（片头 0~N、片尾 N~end），`markers` 相应减少（实测 100→88）；片头 0.3/片尾 0.5 时 clips=30（15 集×2）。
 - 单纯切任务/离开页面不保证保存（实测没发 PUT），别指望自动保存。
 
 ## 八、模板与槽位（按语种）
