@@ -118,6 +118,11 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 推送分批：每批 20 个 materialId，批间 sleep 15 秒。`get_task_task_id` 查推送任务到 success。
 
+**并发推送（2026-12-17 用户要求）**：不要"一部剧推完国内+国外再推下一部"串行，改成**两阶段并发**：
+1. **阶段一（国内）**：所有剧同时推 → 每部内部按 20 个/批顺序，剧与剧之间并发（线程池 4~6 个）；
+2. **阶段二（国外）**：全部国内推完后，统一把素材名改「国外」→ 并发推国外 → 推完统一改回「国内」。
+这样总耗时从「部数 × 4 分钟」降到「2 × 最长一部的时间」。改名仍只在素材库做，禁 `post_adint_rename`。
+
 ## 七点五、前端（UI）操作要点（2026-12-17 实测，用浏览器模拟人工）
 
 - 登录态：前端 token 存在 **cookie `Admin-Token`**（不是 localStorage；localStorage 只有一个颜色主题键）。把 MCP 的 JWT 用 add_cookies 注入 `domain=ec.adsl.cn path=/` 即可免密进入。
@@ -234,6 +239,8 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 任务 awaiting_review 但 `markers=[]`（只有 ai_filler clips，summary.markerCount 184 是假数） | 标记损坏。硬提交 clip 会 failed：`任务标记（markers）已损坏，请重新分析`；analyze 报「不是待分析状态」、retry 也还是同一错。**旧任务别用了 → 新建任务（post_tool_highlight_fragment）走正常分析**（20h/15i 批实测，新任务 analyze 到 100% 后 markers 正常）。 |
 | 模板不确定（语种/槽位） | **先问用户**（2026-12-16 用户定：不确定的东西先询问，长期规则）。泰语模板用 `泰语-syy`（不是 泰语-免费看-竖屏/横屏），剧名填 index 0「剧名字幕」。 |
 | 剧目清单/素材库/团队任务都搜不到某剧 | 未上架。`get_material_drama_options` 无该名、`get_material_list keyword` total 0、团队任务 0 → 记为 skipped，别硬剪；等用户说上架了再重跑匹配。注意 vendor 要用清单的 vendor 才查得到素材。 |
+| 认领任务返回「已释放」 | `put_task_team_task_id_owner` 必须带 `ownerId`（=当前用户 userId），不带会被当成释放 |
+| 素材搜索返回 total=0（明明已上架） | keyword 里有全角符号（如「！」「，」）会搜不到：去掉特殊符号，用英文短名或前 4~6 个汉字搜；`pageSize` 上限 100（传 200 返回空） |
 | clip 提交后状态不动、clipParams 仍是旧值 | 先查原始报错：**任务名超过 100 字符会被拒**（长英文剧名+中文名很容易超）。`taskName` 截到 ≤100（按空格截断），`put_tool_highlight_fragment_task_id_title` 同步改短，再提交。别误判成团队任务坑 |
 
 
