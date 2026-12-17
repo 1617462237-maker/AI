@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>漫剧爆量追踪</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#f5f6f8; --card:#fff; --line:#e5e7eb; --line2:#f0f1f3;
+  --ink:#111827; --muted:#6b7280; --faint:#9ca3af;
+  --accent:#2f5fe0; --accent-soft:#eef2ff;
+  --a:#0f9d58; --a-soft:#e8f6ee;
+  --b:#d97706; --b-soft:#fdf3e3;
+  --c:#6b7280; --c-soft:#f1f2f4;
+}
+html{-webkit-font-smoothing:antialiased}
+body{
+  background:var(--bg);color:var(--ink);
+  font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+.wrap{max-width:1240px;margin:0 auto;padding:28px 22px 64px}
+
+/* ---------- header ---------- */
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;flex-wrap:wrap;margin-bottom:22px}
+h1{font-size:22px;font-weight:650;letter-spacing:-.3px;display:flex;align-items:center;gap:9px}
+h1 .dot{width:8px;height:8px;border-radius:50%;background:var(--a);box-shadow:0 0 0 4px var(--a-soft)}
+.sub{color:var(--muted);font-size:12.5px;margin-top:5px}
+.sub b{color:var(--ink);font-weight:600}
+
+/* ---------- kpi ---------- */
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:22px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:15px 16px 14px}
+.kpi .k{font-size:11.5px;color:var(--muted);letter-spacing:.4px;margin-bottom:9px}
+.kpi .v{font-size:26px;font-weight:660;letter-spacing:-.5px;line-height:1.1}
+.kpi .v small{font-size:12.5px;font-weight:500;color:var(--muted);margin-left:3px}
+.kpi .f{font-size:11.5px;color:var(--faint);margin-top:7px}
+.kpi.hl{background:linear-gradient(180deg,#fbfcff,#fff);border-color:#d9e2fb}
+.kpi.hl .v{color:var(--accent)}
+
+/* ---------- section ---------- */
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-bottom:16px;overflow:hidden}
+.sh{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 17px;border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.sh h2{font-size:14.5px;font-weight:620;letter-spacing:-.1px}
+.sh .note{font-size:11.5px;color:var(--faint)}
+.body{padding:16px 17px}
+.body.flush{padding:0}
+.scroll{overflow:auto;overflow-x:hidden;max-height:var(--mh,520px)}
+.scroll thead th{position:sticky;top:0;z-index:2;background:#fcfcfd}
+.scroll::-webkit-scrollbar{width:9px}
+.scroll::-webkit-scrollbar-thumb{background:#d5d8de;border-radius:5px;border:2px solid #fff}
+.scroll::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- tiers ---------- */
+.tiers{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+.tier{border:1px solid var(--line);border-radius:10px;padding:13px 14px;background:#fff}
+.tier .th{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;margin-bottom:6px}
+.tier .badge{width:19px;height:19px;border-radius:5px;display:grid;place-items:center;font-size:11px;font-weight:700;color:#fff}
+.tier .tc{font-size:12px;color:var(--muted);line-height:1.5}
+.tier .tn{font-size:20px;font-weight:660;margin-top:8px}
+.tier .tn small{font-size:11.5px;color:var(--muted);font-weight:500;margin-left:4px}
+.tier.a{border-color:#cde9da;background:linear-gradient(180deg,#f7fdf9,#fff)}
+.tier.a .badge{background:var(--a)}
+.tier.b{border-color:#f4e0bd;background:linear-gradient(180deg,#fffcf6,#fff)}
+.tier.b .badge{background:var(--b)}
+.tier.c .badge{background:var(--c)}
+.tier.c{background:linear-gradient(180deg,#fbfbfc,#fff)}
+
+/* ---------- chart ---------- */
+.chart{display:flex;align-items:flex-end;gap:6px;height:132px;padding-top:20px}
+.bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:5px;height:100%;position:relative}
+.bar .fill{width:100%;max-width:44px;background:var(--accent);border-radius:4px 4px 2px 2px;min-height:2px;transition:.2s;position:relative}
+.bar:hover .fill{background:#1d47bd}
+.bar .lab{font-size:10px;color:var(--faint);position:absolute;bottom:-19px;white-space:nowrap}
+.bar .num{font-size:10.5px;color:var(--muted);font-weight:600}
+.chart-x{display:flex;gap:6px;margin-top:22px;padding-bottom:2px}
+.chart-x span{flex:1;text-align:center;font-size:10px;color:var(--faint);white-space:nowrap}
+
+/* ---------- tabs ---------- */
+.tabs{display:inline-flex;background:#f3f4f6;border-radius:8px;padding:3px;gap:2px}
+.tabs button{border:0;background:transparent;padding:5px 13px;border-radius:6px;font-size:12.5px;color:var(--muted);cursor:pointer;font-family:inherit;font-weight:500}
+.tabs button.on{background:#fff;color:var(--ink);font-weight:620;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+
+/* ---------- table ---------- */
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+thead th{
+  text-align:left;font-weight:600;font-size:11px;letter-spacing:.4px;color:var(--muted);
+  padding:9px 12px;border-bottom:1px solid var(--line);background:#fcfcfd;white-space:nowrap
+}
+tbody td{padding:10px 12px;border-bottom:1px solid var(--line2);vertical-align:middle}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover{background:#fafbfe}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.name{font-weight:600;letter-spacing:-.1px}
+.cn{color:var(--faint);font-size:11.5px;margin-top:2px}
+.tag{display:inline-block;background:#f3f4f6;color:#4b5563;border-radius:4px;padding:1px 6px;font-size:10.5px;margin-right:4px;margin-bottom:2px;white-space:nowrap}
+.tag.chan{background:var(--accent-soft);color:#3151c4}
+.pill{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:5px;font-size:10.5px;font-weight:700;color:#fff}
+.pill.A{background:var(--a)}.pill.B{background:var(--b)}.pill.C{background:var(--c)}
+.pill.eng,.pill.Eng{background:#e5e7eb;color:#374151}
+.lang{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:10.5px;color:#4b5563}
+a.lk{color:var(--accent);text-decoration:none;font-size:11.5px}
+a.lk:hover{text-decoration:underline}
+
+/* ---------- filters ---------- */
+.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.btncopy{height:28px;padding:0 11px;border:1px solid #cfd6e4;background:#fff;color:#3151c4;
+  font:inherit;font-size:12px;font-weight:600;border-radius:7px;cursor:pointer;white-space:nowrap;
+  transition:background .12s,border-color .12s,color .12s}
+.btncopy:hover{background:var(--accent-soft);border-color:#a9bdf0}
+.btncopy:active{transform:translateY(.5px)}
+.btncopy.ghost{color:#6b7280;border-color:#e2e6ee;font-weight:500}
+.btncopy.ghost:hover{color:#3151c4}
+.btncopy.ok{background:#e8f6ee;border-color:#9ed4b6;color:#0f7f4d}
+.btncopy.err{background:#fdecec;border-color:#f3b6b6;color:#b42318}
+select{border:1px solid var(--line);background:#fff;border-radius:7px;padding:5px 9px;font-size:12px;color:var(--ink);font-family:inherit;cursor:pointer}
+.empty{padding:34px;text-align:center;color:var(--faint);font-size:13px}
+.tbar{height:8px;background:#f1f2f4;border-radius:4px;overflow:hidden}
+.tbar i{display:block;height:100%;background:linear-gradient(90deg,#8aa9f0,#2f5fe0);border-radius:4px}
+.tagbtn{border:0;background:transparent;padding:1px 2px;font:inherit;font-size:12.5px;font-weight:600;color:var(--ink);cursor:pointer;border-radius:4px}
+.tagbtn:hover{background:var(--accent-soft);color:#3151c4}
+.tagbtn.on{background:#e0e7ff;color:#3151c4;box-shadow:inset 0 0 0 1px #c7d2fe}
+
+footer{color:var(--faint);font-size:11.5px;line-height:1.85;margin-top:26px;border-top:1px solid var(--line);padding-top:16px}
+footer b{color:var(--muted);font-weight:600}
+
+@media(max-width:900px){
+  .kpis{grid-template-columns:repeat(2,1fr)}
+  .tiers{grid-template-columns:1fr}
+  .chart{height:110px}
+  thead th:nth-child(4),tbody td:nth-child(4){display:none}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div>
+    <h1><span class="dot"></span>漫剧爆量追踪</h1>
+    <div class="sub" id="sub">加载中…</div>
+  </div>
+  <div class="sub" id="gen"></div>
+</header>
+
+<div class="kpis" id="kpis"></div>
+
+<section>
+  <div class="sh">
+    <h2>最新一期入选</h2>
+    <div class="filters">
+      <button class="btncopy" id="cpToday" data-src="today">复制剧名</button>
+      <button class="btncopy ghost" id="cpTodayCn" data-src="today" data-mode="cn">含中文名</button>
+      <span class="note" id="todayNote"></span>
+    </div>
+  </div>
+  <div class="body">
+    <div class="tiers" id="tiers"></div>
+  </div>
+  <div class="body flush scroll" id="todayTable" style="--mh:380px"></div>
+</section>
+
+<section>
+  <div class="sh">
+    <h2>近 14 天入选节奏</h2>
+    <div class="note">按首次入选日计，每部剧只计一次</div>
+  </div>
+  <div class="body">
+    <div class="chart" id="chart"></div>
+    <div class="chart-x" id="chartx"></div>
+  </div>
+</section>
+
+<section>
+  <div class="sh">
+    <h2>周期汇总</h2>
+    <div class="tabs" id="periodTabs">
+      <button data-p="daily" class="on">按日</button>
+      <button data-p="weekly">按周</button>
+      <button data-p="monthly">按月</button>
+    </div>
+  </div>
+  <div class="body flush scroll" id="periodTable" style="--mh:404px"></div>
+</section>
+
+<section>
+  <div class="sh">
+    <h2>标签汇总 <span id="tagNote" style="font-weight:500;color:#9ca3af;font-size:12px"></span></h2>
+    <div class="note">按 60 天内首次入选的剧统计 · 命中率＝该题材入选数÷大盘同题材剧数 · 点标签可筛选下方名单</div>
+  </div>
+  <div class="body flush scroll" id="tagTable" style="--mh:430px"></div>
+</section>
+
+<section>
+  <div class="sh">
+    <h2>全部名单 <span id="allNote" style="font-weight:500;color:#9ca3af;font-size:12px"></span></h2>
+    <div class="filters">
+      <select id="fTier"><option value="">全部档位</option><option value="A">A 严格</option><option value="B">B 放宽</option><option value="C">C 观察</option></select>
+      <select id="fLang"><option value="">全部语种</option></select>
+      <select id="fTag"><option value="">全部题材</option></select>
+      <button class="btncopy" id="cpAll" data-src="all">复制剧名</button>
+      <button class="btncopy ghost" id="cpAllCn" data-src="all" data-mode="cn">含中文名</button>
+    </div>
+  </div>
+  <div class="body flush scroll" id="allTable" style="--mh:600px"></div>
+</section>
+
+<footer id="foot"></footer>
+</div>
+
+<script>
+const P = __PAYLOAD__;
+
+/* ---------- helpers ---------- */
+const T = P.thresholds;
+const nf = n => (n==null?'-':Math.round(n).toLocaleString('en-US'));
+function wan(v){
+  if(v==null) return '-';
+  if(Math.abs(v)>=1e8) return (v/1e8).toFixed(2)+'亿';
+  return Math.round(v/1e4).toLocaleString('en-US')+'万';
+}
+const esc = s => (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const tierName = {A:'A 严格', B:'B 放宽', C:'C 观察'};
+const tagList = s => (s||'').split(/[、/]/).map(x=>x.trim()).filter(Boolean);
+
+/* ---------- header ---------- */
+const latest = P.latest;
+document.getElementById('sub').innerHTML =
+  latest ? `数据截至 <b>${latest.asOf}</b> · 入选 <b>${latest.count}</b> 部 · 保留 <b>${P.retentionDays}</b> 天` : '暂无数据';
+document.getElementById('gen').textContent = '生成于 ' + P.generatedAt;
+
+/* ---------- kpis ---------- */
+const last7 = P.daily.slice(-7).reduce((a,b)=>a+b.count,0);
+const last7inc = P.daily.slice(-7).reduce((a,b)=>a+b.inc48,0);
+const curMonth = (latest? latest.date.slice(0,7) : '');
+const mCount = P.monthly.find(m=>m.key===curMonth) || {count:0,inc48:0};
+const tk = P.totals.tiers;
+document.getElementById('kpis').innerHTML = `
+  <div class="kpi hl">
+    <div class="k">最新一期</div>
+    <div class="v">${latest?latest.count:0}<small>部</small></div>
+    <div class="f">48h 增量 ${latest?wan(latest.records.reduce((a,r)=>a+r.d48,0)):'-'}</div>
+  </div>
+  <div class="kpi">
+    <div class="k">近 7 天</div>
+    <div class="v">${last7}<small>部</small></div>
+    <div class="f">48h 增量 ${wan(last7inc)}</div>
+  </div>
+  <div class="kpi">
+    <div class="k">本月</div>
+    <div class="v">${mCount.count}<small>部</small></div>
+    <div class="f">48h 增量 ${wan(mCount.inc48)}</div>
+  </div>
+  <div class="kpi">
+    <div class="k">60 天内累计</div>
+    <div class="v">${P.totals.n}<small>部</small></div>
+    <div class="f">${P.totals.days} 个快照 · A${tk.A}/B${tk.B}/C${tk.C}</div>
+  </div>`;
+
+/* ---------- tiers ---------- */
+const today = latest ? latest.records : [];
+const cnt = t => today.filter(r=>r.tier===t).length;
+const inc = t => today.filter(r=>r.tier===t).reduce((a,r)=>a+r.d48,0);
+document.getElementById('todayNote').textContent =
+  `起算差 ≤${T.gapA}天 / ≤${T.gapB}天 / ≤${T.gapC}天 · 24h>${T.d24}万 且 48h>${T.d48}万`;
+document.getElementById('tiers').innerHTML = `
+  <div class="tier a">
+    <div class="th"><span class="badge">A</span>严格达标</div>
+    <div class="tc">批次起算与 TikTok 实际上架相差 ≤ ${T.gapA} 天，条件全达标，可直接放量</div>
+    <div class="tn">${cnt('A')}<small>部</small> <span style="font-size:11.5px;color:#6b7280;font-weight:500">/ ${wan(inc('A'))}</span></div>
+  </div>
+  <div class="tier b">
+    <div class="th"><span class="badge">B</span>放宽达标</div>
+    <div class="tc">相差 ${T.gapA}–${T.gapB} 天，增量够但入批偏慢，需人工复核上架节奏</div>
+    <div class="tn">${cnt('B')}<small>部</small> <span style="font-size:11.5px;color:#6b7280;font-weight:500">/ ${wan(inc('B'))}</span></div>
+  </div>
+  <div class="tier c">
+    <div class="th"><span class="badge">C</span>观察</div>
+    <div class="tc">相差 ${T.gapB}–${T.gapC} 天，属渠道延后入批，只作参考不进主推</div>
+    <div class="tn">${cnt('C')}<small>部</small> <span style="font-size:11.5px;color:#6b7280;font-weight:500">/ ${wan(inc('C'))}</span></div>
+  </div>`;
+
+/* ---------- table renderer ---------- */
+function rowHtml(r, showDate){
+  const tags = tagList(r.tags).map(t=>`<span class="tag">${esc(t)}</span>`).join('');
+  return `<tr>
+    <td><span class="pill ${r.tier}">${r.tier}</span></td>
+    <td><div class="name">${esc(r.nm)}</div>${r.cn?`<div class="cn">${esc(r.cn)}</div>`:''}</td>
+    <td><span class="lang">${esc(r.lang)}</span> <span class="tag chan">${esc(r.chan)}</span></td>
+    <td>${tags}</td>
+    <td class="num">${r.gap}</td>
+    <td class="num">${wan(r.d24)}</td>
+    <td class="num"><b>${wan(r.d48)}</b></td>
+    <td class="num">${r.eps||'-'}</td>
+    <td>${r.url?`<a class="lk" href="${esc(r.url)}" target="_blank">打开</a>`:''}</td>
+  </tr>`;
+}
+const HEAD = `<thead><tr>
+  <th style="width:38px">档</th><th>剧名</th><th style="width:120px">语种/频道</th>
+  <th style="width:190px">题材</th><th class="num" style="width:60px">起算差</th>
+  <th class="num" style="width:82px">24h</th><th class="num" style="width:82px">48h</th>
+  <th class="num" style="width:46px">集数</th><th style="width:52px"></th>
+</tr></thead>`;
+
+function paintToday(){
+  const box = document.getElementById('todayTable');
+  if(!today.length){ box.innerHTML = '<div class="empty">本期无新入选</div>'; return; }
+  box.innerHTML = `<table>${HEAD}<tbody>${today.map(r=>rowHtml(r)).join('')}</tbody></table>`;
+}
+paintToday();
+
+/* ---------- chart ---------- */
+const d14 = P.daily.slice(-14);
+const mx = Math.max(1, ...d14.map(d=>d.count));
+document.getElementById('chart').innerHTML = d14.map(d=>{
+  const h = Math.max(2, d.count/mx*76);
+  return `<div class="bar" title="${d.key} · ${d.count} 部 · ${wan(d.inc48)}">
+    <div class="num">${d.count||''}</div>
+    <div class="fill" style="height:${h}%"></div>
+  </div>`;
+}).join('');
+document.getElementById('chartx').innerHTML = d14.map(d=>`<span>${d.label}</span>`).join('');
+
+/* ---------- period table ---------- */
+let curP = 'daily';
+function paintPeriod(){
+  const src = P[curP].slice().reverse();
+  const box = document.getElementById('periodTable');
+  if(!src.length){ box.innerHTML='<div class="empty">暂无数据</div>'; return; }
+  const head = `<thead><tr>
+    <th style="width:110px">${curP==='daily'?'日期':(curP==='weekly'?'周':'月份')}</th>
+    <th class="num" style="width:90px">首次入选</th>
+    <th class="num" style="width:110px">48h 增量</th>
+    <th class="num" style="width:100px">档位 A/B/C</th>
+    <th>主要题材</th>
+  </tr></thead>`;
+  const body = src.map(b=>{
+    const tl = (b.tags||[]);
+    const tg = tl.map(([t,n])=>`<span class="tag">${esc(t)} ${n}</span>`).join('');
+    const tr = b.tiers||{A:0,B:0,C:0};
+    return `<tr>
+      <td class="name">${b.label}</td>
+      <td class="num">${b.count} 部</td>
+      <td class="num"><b>${wan(b.inc48)}</b></td>
+      <td class="num" style="color:#6b7280">${tr.A} / ${tr.B} / ${tr.C}</td>
+      <td>${tg||'<span style="color:#9ca3af">-</span>'}</td>
+    </tr>`;
+  }).join('');
+  box.innerHTML = `<table>${head}<tbody>${body}</tbody></table>`;
+}
+document.getElementById('periodTabs').addEventListener('click', e=>{
+  const b = e.target.closest('button'); if(!b) return;
+  [...e.currentTarget.children].forEach(x=>x.classList.toggle('on', x===b));
+  curP = b.dataset.p; paintPeriod();
+});
+paintPeriod();
+
+/* ---------- all list + filters ---------- */
+const allRecs = [];
+P.days.forEach(d=>d.records.forEach(r=>allRecs.push({...r, date:d.date})));
+const uniq = new Map();
+allRecs.forEach(r=>{ if(!uniq.has(r.id)) uniq.set(r.id, r); });
+const all = [...uniq.values()].sort((a,b)=>b.d48-a.d48);
+
+const langs = [...new Set(all.map(r=>r.lang))];
+const tags = {};
+all.forEach(r=>tagList(r.tags).forEach(t=>tags[t]=(tags[t]||0)+1));
+const tagSorted = Object.entries(tags).sort((a,b)=>b[1]-a[1]);
+
+document.getElementById('fLang').innerHTML += langs.map(l=>`<option value="${l}">${l}</option>`).join('');
+document.getElementById('fTag').innerHTML += tagSorted.map(([t,n])=>`<option value="${t}">${t} (${n})</option>`).join('');
+
+function paintAll(){
+  const ft = document.getElementById('fTier').value;
+  const fl = document.getElementById('fLang').value;
+  const fg = document.getElementById('fTag').value;
+  let rs = all.filter(r=> (!ft||r.tier===ft) && (!fl||r.lang===fl) && (!fg||tagList(r.tags).includes(fg)) );
+  const box = document.getElementById('allTable');
+  if(!rs.length){ box.innerHTML='<div class="empty">没有符合条件的剧</div>'; return; }
+  box.innerHTML = `<table>${HEAD}<tbody>${rs.map(r=>rowHtml(r)).join('')}</tbody></table>`;
+  document.getElementById('allNote').textContent = `共 ${rs.length} 部`;
+  window.__curAll = rs;
+}
+['fTier','fLang','fTag'].forEach(id=>document.getElementById(id).addEventListener('change', paintAll));
+paintAll();
+
+
+/* ---------- 剧名一键复制 ---------- */
+function fallbackCopy(txt){
+  const ta = document.createElement('textarea');
+  ta.value = txt;
+  ta.setAttribute('readonly','');
+  ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0';
+  document.body.appendChild(ta);
+  ta.select(); ta.setSelectionRange(0, txt.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch(e){ ok = false; }
+  document.body.removeChild(ta);
+  return ok;
+}
+function copyText(txt){
+  if (navigator.clipboard && window.isSecureContext){
+    return navigator.clipboard.writeText(txt).then(()=>true, ()=>fallbackCopy(txt));
+  }
+  return Promise.resolve(fallbackCopy(txt));
+}
+function copyRows(rs, mode){
+  const lines = rs.map(r=> mode==='cn'
+      ? (r.cn ? r.nm + ' | ' + r.cn : r.nm)
+      : r.nm).filter(Boolean);
+  return lines.join('\n');
+}
+function flash(btn, text, cls){
+  if(!btn) return;
+  if(!btn.dataset.orig) btn.dataset.orig = btn.textContent;
+  btn.textContent = text;
+  btn.classList.remove('ok','err');
+  btn.classList.add(cls);
+  clearTimeout(btn._t);
+  btn._t = setTimeout(()=>{
+    btn.textContent = btn.dataset.orig;
+    btn.classList.remove('ok','err');
+  }, 1600);
+}
+function bindCopy(btnId, listFn){
+  const btn = document.getElementById(btnId);
+  if(!btn) return;
+  btn.addEventListener('click', ()=>{
+    const rs = listFn();
+    if(!rs.length){ flash(btn, '无数据', 'err'); return; }
+    const txt = copyRows(rs, btn.dataset.mode);
+    copyText(txt).then(ok=>{
+      flash(btn, ok ? `已复制 ${rs.length} 部` : '复制失败', ok ? 'ok' : 'err');
+    });
+  });
+}
+bindCopy('cpToday', ()=>today);
+bindCopy('cpTodayCn', ()=>today);
+bindCopy('cpAll', ()=> window.__curAll || []);
+bindCopy('cpAllCn', ()=> window.__curAll || []);
+
+/* ---------- 标签汇总 ---------- */
+const TS = P.tagStats || [];
+document.getElementById('tagNote').textContent = `共 ${TS.length} 个标签`;
+const tgMax = TS.length ? TS[0].n : 1;
+function paintTags(){
+  const box = document.getElementById('tagTable');
+  if(!TS.length){ box.innerHTML='<div class="empty">暂无标签数据</div>'; return; }
+  const head = `<thead><tr>
+    <th style="width:132px">标签</th>
+    <th style="width:150px">分布</th>
+    <th class="num" style="width:62px">入选</th>
+    <th class="num" style="width:58px">占比</th>
+    <th class="num" style="width:70px">大盘</th>
+    <th class="num" style="width:74px">命中率</th>
+    <th class="num" style="width:82px">女/男</th>
+    <th>代表剧</th>
+  </tr></thead>`;
+  const body = TS.map(t=>{
+    const w = Math.max(3, t.n/tgMax*100);
+    const ex = t.ex.map(x=>`<span style="color:#6b7280">${esc(x)}</span>`).join('　');
+    return `<tr>
+      <td><button class="tagbtn" data-tag="${esc(t.t)}">${esc(t.t)}</button></td>
+      <td><div class="tbar"><i style="width:${w}%"></i></div></td>
+      <td class="num"><b>${t.n}</b></td>
+      <td class="num" style="color:#6b7280">${t.p}%</td>
+      <td class="num" style="color:#9ca3af">${t.base||'-'}</td>
+      <td class="num" style="color:${t.hit>=30?'#0f9d58':'#6b7280'};font-weight:${t.hit>=30?600:400}">${t.hit!=null?t.hit+'%':'-'}</td>
+      <td class="num" style="color:#6b7280">${t.f} / ${t.m}</td>
+      <td style="font-size:11.5px">${ex||'-'}</td>
+    </tr>`;
+  }).join('');
+  box.innerHTML = `<table>${head}<tbody>${body}</tbody></table>`;
+}
+paintTags();
+document.getElementById('tagTable').addEventListener('click', e=>{
+  const b = e.target.closest('.tagbtn'); if(!b) return;
+  const sel = document.getElementById('fTag');
+  sel.value = b.dataset.tag;
+  paintAll();
+  document.getElementById('allTable').scrollIntoView({behavior:'smooth', block:'center'});
+  [...document.querySelectorAll('.tagbtn')].forEach(x=>x.classList.toggle('on', x===b));
+});
+
+/* ---------- footer ---------- */
+const lt = P.totals.langs.map(([k,v])=>`${k} ${v}`).join(' · ');
+const ct = P.totals.chans.map(([k,v])=>`${k} ${v}`).join(' · ');
+const tt = P.totals.tags.slice(0,6).map(([k,v])=>`${k} ${v}`).join(' · ');
+document.getElementById('foot').innerHTML = `
+  <b>口径</b>　条件一：批次起算与 TikTok 实际上架相差 ≤ ${T.gapC} 天（A ≤${T.gapA} / B ≤${T.gapB} / C ≤${T.gapC}）；条件二：24h 增量 > ${T.d24} 万且 48h 增量 > ${T.d48} 万。
+  增量用相邻快照线性插值还原时间窗，抵消快照间隔不固定。<br>
+  <b>统计</b>　按剧去重，计入首次入选日，后续重复入选不重复计数；日/周/月汇总口径一致。<br>
+  <b>语种</b>　${lt}<br><b>频道</b>　${ct}<br><b>标签</b>　共 ${(P.tagStats||[]).length} 个 · 入选最多的 6 个：${tt}<br>
+  <b>数据</b>　漫剧大盘看板 · 快照 ${P.totals.span[0]} ~ ${P.totals.span[1]} · 保留 ${P.retentionDays} 天后自动清除`;
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "board": "https://drama-growth-board.app.workbuddy.host",
+  "sharecode": "S25Z7ELZSD",
+  "retentionDays": 60,
+  "d24": 100,
+  "d48": 150,
+  "gapA": 5,
+  "gapB": 6,
+  "gapC": 8
+}

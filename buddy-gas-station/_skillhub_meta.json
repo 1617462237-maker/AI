@@ -1,0 +1,23 @@
+{
+  "name": "每日签到任务助手",
+  "installedAt": 1796778085984,
+  "source": "marketplace",
+  "version": "1.3.7",
+  "skillId": "skill_2123209188060217344",
+  "pay_mode": 0,
+  "examples_zh": [
+    "每天提醒我去加油站领 100 积分，别让我断签",
+    "喵喵旅行什么时候派、什么时候收？帮我记一下",
+    "成长计划有哪些任务值得做？能量够开盲盒了吗"
+  ],
+  "examples_en": [
+    "Remind me daily to claim 100 credits at the check-in station",
+    "When should I send and collect the cat? Keep track for me",
+    "Which growth tasks are worth doing? Do I have enough energy for a blind box"
+  ],
+  "description_zh": "每日签到、喵喵旅行与成长任务提醒助手，提供领取路径引导、喵喵旅行早派晚收提醒、成长任务清单、能量与盲盒记录、连签记录、断签预警与每日定时提醒，帮助用户每天手动领取积分。当用户提到加油站签到、每日领100积分、喵喵旅行、成长计划任务、开盲盒、能量、连签或断签时应使用。",
+  "description_en": "A reminder and tracker for daily check-in, cat travel and growth tasks. Provides claim guidance, morning-send/evening-collect travel reminders, task checklists, energy and blind-box tracking, streak tracking, break warnings and daily reminders, helping users manually claim credits. Use when the user mentions daily check-in, 100 credits, cat travel, growth tasks, energy, blind boxes, or sign-in streaks.",
+  "iconSource": "https://openplatform-cdn.codebuddy.cn/public/common/capability_cover/74674bfc-dd62-4436-86f1-416d2186ad20/8916d9cc-4dc1-466d-a8ae-24b5b46b45c5.png",
+  "iconLocalPath": "C:\\Users\\HP\\.workbuddy\\skills\\buddy-gas-station\\_icon.png",
+  "iconDownloadedFrom": "https://openplatform-cdn.codebuddy.cn/public/common/capability_cover/74674bfc-dd62-4436-86f1-416d2186ad20/8916d9cc-4dc1-466d-a8ae-24b5b46b45c5.png"
+}

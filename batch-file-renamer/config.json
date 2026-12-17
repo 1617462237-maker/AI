@@ -1,0 +1,15 @@
+{
+  "name": "batch-file-renamer",
+  "displayName": "文件批量改名 规则预览 脚本回滚",
+  "encoding_fallback": [
+    "utf-8",
+    "gbk",
+    "gb18030"
+  ],
+  "features": [
+    "cli",
+    "selftest",
+    "dry-run",
+    "error-handling"
+  ]
+}
