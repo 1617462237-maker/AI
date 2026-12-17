@@ -285,6 +285,10 @@ def auto_leftover(src, regions, info, W, H, samples=20):
         ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
         return inter / max(1, ua)
 
+    # 采样点：均匀 + 末尾 8 帧（片尾卡只在最后几帧出现，均匀采样常漏）
+    picks = set(range(0, n, step))
+    picks |= set(range(max(0, n - 8), n))
+
     hits = []
     cap = cv2.VideoCapture(src)
     i = 0
@@ -292,7 +296,7 @@ def auto_leftover(src, regions, info, W, H, samples=20):
         ok, fr = cap.read()
         if not ok:
             break
-        if i % step == 0:
+        if i in picks:
             res, _ = ocr(fr)
             for it in (res or []):
                 conf = float(it[2])
@@ -332,7 +336,7 @@ def auto_leftover(src, regions, info, W, H, samples=20):
     for cl in clusters:
         fs = sorted(set(x[0] for x in cl["items"]))
         mx = max(x[2] for x in cl["items"])
-        if len(fs) < 2 and mx < 0.7:      # 单帧且置信度不高 = OCR 误判
+        if len(fs) < 2 and mx < 0.62:     # 单帧且置信度不高 = OCR 误判
             continue
         bb = cl["bbox"]
         out.append(dict(x0=max(0, bb[0] - 10), x1=min(W, bb[2] + 10),
