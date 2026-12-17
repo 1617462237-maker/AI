@@ -117,6 +117,18 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 推送分批：每批 20 个 materialId，批间 sleep 15 秒。`get_task_task_id` 查推送任务到 success。
 
+## 七点五、前端（UI）操作要点（2026-12-17 实测，用浏览器模拟人工）
+
+- 登录态：前端 token 存在 **cookie `Admin-Token`**（不是 localStorage；localStorage 只有一个颜色主题键）。把 MCP 的 JWT 用 add_cookies 注入 `domain=ec.adsl.cn path=/` 即可免密进入。
+- 任务页直达：`https://ec.adsl.cn/tool/highlight-fragment?taskId=<taskId>`。
+- **批量裁剪按钮**（工具栏，快捷键区旁边）→ 弹窗填「片头裁剪（秒）」「片尾裁剪（秒）」+ 选集数（默认全选）→ 点「确认裁剪」→ toast「已按集删除片头/片尾」。
+- **关键**：前端裁剪只改页面内存，不会立刻落库。必须再点：
+  - 未剪辑任务（awaiting_review）→ 点「开始剪辑」；
+  - 已出片任务（success）→ 点「重新剪辑」→ 选「新增一版」（或「覆盖第 N 版」）。
+  这一步前端的 `un()` 会把 markers+clips 通过 `PUT /tool/highlight-fragment/{id}/markers` 写回，然后再提交 clip。
+- 落库后的形态：`clips` 增加每集被剪掉的区间（片头 0~N、片尾 N~end），`markers` 相应减少（实测 100→88）；片头 0.3/片尾 0.9 时 clips=30（15 集×2）。
+- 单纯切任务/离开页面不保证保存（实测没发 PUT），别指望自动保存。
+
 ## 八、模板与槽位（按语种）
 
 | 语种 | templateId | 模板名 | 剧名槽位 |
