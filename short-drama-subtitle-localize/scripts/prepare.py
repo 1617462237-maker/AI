@@ -76,9 +76,24 @@ def band_ocr(src, band, fps, n, out_json, step=8):
         return []
     H = fr0.shape[0]
     W0 = fr0.shape[1]
-    pad = 32
-    cy0, cy1 = max(0, y0 - pad), min(H, y1 + pad)
+    # 裁剪高度是速度命门：RapidOCR 的 det 在图像高 >200px 时会触发尺寸放大，
+    # 单次从 0.02s 暴涨到 0.67s（实测 pad32 比 pad6 慢 33 倍，还会把一行切成两行）。
+    # 所以只裁字幕行本身，识别不出来再扩边重试。
+    # RapidOCR 的 det 在图像高度 >200px 时会放大处理，单次从 0.02s 涨到 0.6s（30 倍）。
+    # band 常被水印撑到 150px+，所以要按固定 96px 窗口裁（2 倍后 192px 刚好在阈值下），
+    # 窗口覆盖不住时再错开一个重试。
+    HCH = 88
     SC = 2.0
+    OY = [0]
+
+    def windows(a, b):
+        h = min(HCH, max(24, b - a))
+        w = [(max(0, a), min(H, max(0, a) + h))]
+        if b - (a + h) > 20:
+            s2 = max(0, min(b - h, H - h))
+            if s2 > w[0][0] + 8:
+                w.append((s2, min(H, s2 + h)))
+        return w
 
     def has_cjk(t):
         return any("\u4e00" <= c <= "\u9fff" for c in t)
@@ -90,38 +105,29 @@ def band_ocr(src, band, fps, n, out_json, step=8):
         return difflib.SequenceMatcher(None, norm_key(a), norm_key(b)).ratio()
 
     def pick(res):
-        """从**全帧** OCR 结果里挑字幕行：只要中心落在字幕带内、宽度够宽的框。
-        返回 (字幕行, 其他文字框)。全帧识别比裁剪 band 快一倍（RapidOCR 的 det
-        对宽高比敏感，扁长裁剪反而慢）。"""
+        """裁剪块里识别到的行按 y 排序拼成一句。裁剪块本身就只含字幕行，
+        所以不做宽度/位置过滤（以前那套过滤会把正常的行判掉，触发大量重试）。"""
         rows_ = []
+        oy = OY[0]
         for it in (res or []):
             txt = it[1].strip()
             if not txt or float(it[2]) <= 0.4:
                 continue
             ys = [p[1] for p in it[0]]
             xs = [p[0] for p in it[0]]
-            bb = [int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))]
-            cy = (bb[1] + bb[3]) / 2
-            if cy < y0 - 25 or cy > y1 + 25:      # 不在字幕带
-                continue
-            if (bb[2] - bb[0]) < 0.15 * W0:       # 太窄，是场景小字不是字幕
-                continue
-            rows_.append(dict(text=txt, conf=float(it[2]), bbox=bb))
+            rows_.append(dict(text=txt, conf=float(it[2]),
+                              bbox=[int(min(xs) / SC), int(min(ys) / SC + oy),
+                                    int(max(xs) / SC), int(max(ys) / SC + oy)]))
         if not rows_:
             return None, []
         cj = [r for r in rows_ if has_cjk(r["text"])]
-        others = [r for r in rows_ if not has_cjk(r["text"]) and len(r["text"]) >= 4]
-        if cj:
-            cj.sort(key=lambda r: r["bbox"][1])
-            text = "".join(r["text"] for r in cj)
-            bbox = [min(r["bbox"][0] for r in cj), min(r["bbox"][1] for r in cj),
-                    max(r["bbox"][2] for r in cj), max(r["bbox"][3] for r in cj)]
-            return dict(text=text, bbox=bbox), [r["bbox"] for r in others]
-        pool = [r for r in rows_ if len(r["text"]) >= 2]
-        if not pool:
-            return None, []
-        best = max(pool, key=lambda r: len(r["text"]))
-        return dict(text=best["text"], bbox=best["bbox"]), []
+        pool = cj if cj else rows_
+        pool.sort(key=lambda r: r["bbox"][1])
+        text = "".join(r["text"] for r in pool)
+        bbox = [min(r["bbox"][0] for r in pool), min(r["bbox"][1] for r in pool),
+                max(r["bbox"][2] for r in pool), max(r["bbox"][3] for r in pool)]
+        others = [r["bbox"] for r in rows_ if not has_cjk(r["text"]) and len(r["text"]) >= 4] if cj else []
+        return dict(text=text, bbox=bbox), others
 
     def ub(a, b):
         if not a:
@@ -147,6 +153,7 @@ def band_ocr(src, band, fps, n, out_json, step=8):
         ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
         return inter / max(1, ua)
 
+    wins = windows(y0, y1)
     rows = []
     other_hits = []      # [(frame, bbox)] band 内非中文成行文字
     i = 0
@@ -155,7 +162,15 @@ def band_ocr(src, band, fps, n, out_json, step=8):
         if not ok:
             break
         if i % step == 0:
-            best, others = pick(ocr(fr)[0])
+            best, others = None, []
+            for (wa, wb) in wins:
+                OY[0] = wa
+                c = cv2.resize(fr[wa:wb], None, fx=SC, fy=SC, interpolation=cv2.INTER_CUBIC)
+                b2, o2 = pick(ocr(c)[0])
+                if b2 and (best is None or len(b2["text"]) > len(best["text"])):
+                    best, others = b2, o2
+                if best is not None and len(best["text"]) >= 3:
+                    break
             rows.append((i, best["text"] if best else "", best["bbox"] if best else None))
             for b in others:
                 other_hits.append((i, b))

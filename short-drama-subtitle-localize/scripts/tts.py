@@ -22,25 +22,31 @@ def synth_all(jobs, cache_dir):
     """jobs: [(key, text, voice, rate, pitch)] pitch 可选（童声用 +Hz）"""
     os.makedirs(cache_dir, exist_ok=True)
     async def run():
-        for job in jobs:
+        # 并发合成（原来逐句串行，14 句要 10~100 秒，网络一抖就拖死整条）
+        sem = asyncio.Semaphore(4)
+
+        async def one(job):
             key, text, voice, rate = job[:4]
             pitch = job[4] if len(job) > 4 else "+0Hz"
             tag = hashlib.md5(f"{text}|{voice}|{rate}|{pitch}".encode("utf-8")).hexdigest()[:10]
             path = os.path.join(cache_dir, f"{key}_{tag}.mp3")
             if not (os.path.exists(path) and os.path.getsize(path) > 1200):
-                last_err = None
-                for attempt in range(4):
-                    try:
-                        await edge_tts.Communicate(text, voice, rate=f"{rate:+d}%", pitch=pitch).save(path)
-                        last_err = None
-                        break
-                    except Exception as e:
-                        last_err = e
-                        print(f"  [TTS 重试 {attempt+1}] {key} {type(e).__name__}")
-                        await asyncio.sleep(2 + attempt * 2)
-                if last_err is not None:
-                    raise RuntimeError(f"TTS 合成失败 {key}: {last_err}")
+                async with sem:
+                    last_err = None
+                    for attempt in range(4):
+                        try:
+                            await edge_tts.Communicate(text, voice, rate=f"{rate:+d}%", pitch=pitch).save(path)
+                            last_err = None
+                            break
+                        except Exception as e:
+                            last_err = e
+                            print(f"  [TTS 重试 {attempt+1}] {key} {type(e).__name__}", flush=True)
+                            await asyncio.sleep(2 + attempt * 2)
+                    if last_err is not None:
+                        raise RuntimeError(f"TTS 合成失败 {key}: {last_err}")
             paths[key] = path
+
+        await asyncio.gather(*[one(j) for j in jobs])
     paths = {}
     asyncio.run(run())
     return paths

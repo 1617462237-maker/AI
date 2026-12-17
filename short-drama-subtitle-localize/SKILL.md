@@ -158,3 +158,12 @@ description: 短剧/竖屏视频多语字幕本地化与打码：源视频先归
 4. **`run_batch.py`**：多进程并行调度，`--jobs N`，每条独立 workdir，成功写 `done/<cfg>.done` 标记可断点续跑，失败不影响其他条。
 5. **`verify.py` 提速**：不再把整条视频读进内存（425 帧 ≈ 1.1GB），改按需 seek；`--step` 可调抽样间隔（默认 12）；`--no-whisper` 跳过抽听。
 6. 实测（6 核 / RTX 4060）：17 秒 425 帧视频全新跑 178 秒，其中 prepare 124s、demucs 33s、tts 8s、render 1s、compose 12s。**2 路并行时 GPU 会互相抢**，jobs 别超过 2。
+
+
+## 第四轮提速（2026-12-17 下午，单条 133s → 约 100s）
+1. **裁剪高度是 OCR 速度命门（最关键的坑）**：RapidOCR 的 det 在图像高度超过约 185px 时会走放大分支，单次从 0.02s 暴涨到 0.6-0.8s（30 倍）。实测 2 倍放大后：128px→0.032s、176px→0.024s、**192px→0.831s**、208px→0.746s。`band_ocr` 因此改成固定 **88px 高窗口**（2 倍后 176px），band 再宽也只裁 88px，覆盖不住时错开一个窗口重试。62 的 band_ocr 从 34.6s 降到 **3.1s**。
+2. pad 不能大：pad32 不仅慢 33 倍，还会把一行字幕切成两段（"没想到却变成-" / "个地窖"）。pad0-8 又快又完整。
+3. `tts.py` 合成改 **4 并发**（Semaphore 限流），原来逐句串行，14 句要 10-100 秒。
+4. `run_batch.py --pre-separate`：19 个唯一源片一次加载 demucs 模型跑完（36 秒），config 里 `separate_cache` 让同源片的多语种共用结果。
+5. **实测瓶颈已从算力转到网络**：prepare 里 translate 约 21s、tts 10-80s（edge-tts 波动极大）。算力部分（band_ocr 3s + locate 15s + compose 12s）已经压到很低。
+6. 4 路并行仍然不划算（CPU 6 核是硬限制），jobs 保持 2。
