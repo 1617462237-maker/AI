@@ -88,7 +88,8 @@ post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipM
 ```
 **时长范围：最短 10 秒、最长 150 秒**（2026-12-17 用户改：最短 0→10；2026-12-15 曾从 10~120 改成 0~150）。
 **2026-12-16 用户改**：`outputCount:80`（视频输出数量=80 封顶，复制别人的任务也受它限制；之前 outputCount=0 不限量 + 三个 FilterManual 传 False 导致人工标记任务出过 102 条）、`playSpeed:1.15`（原 1.2；outputCount 30→50→80 2026-12-16 用户两次改）、三个筛选开关 `durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全部 **true**（默认开；= 筛选也作用于人工锚点。这三个字段接口默认就是 True，不要再传 False）。
-**重新剪辑（重投，生成 V2）**：对已出片的任务再调一次 `post_tool_highlight_fragment_task_id_clip`（**不传 overwriteVersion** → 新增一版），新输出的 `version` 字段=2；旧的 v1 输出还在，取 V2 的。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
+**「重投」≠ 重新剪辑（2026-12-17 用户定义）**：用户说「重投」= **从头新建一个新任务，当成新剧用**：`post_tool_highlight_fragment` 建新任务 → 等 analyze 出 markers → 裁剪写 markers → `post_tool_highlight_fragment_task_id_clip`。**不是**对老任务再调 clip 出 V2。老任务 V1/V2 保留不动。
+**重新剪辑（同一任务再调 clip，生成 V2）**：对已出片的任务再调一次 `post_tool_highlight_fragment_task_id_clip`（**不传 overwriteVersion** → 新增一版），新输出的 `version` 字段=2；旧的 v1 输出还在，取 V2 的。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
 
 **入库**：
 ```
