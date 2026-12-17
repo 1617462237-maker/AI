@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """一键跑双版本：改配音版 + 原声版"""
-import argparse, datetime, os, re, subprocess, sys
+import argparse, datetime, os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import load_json, save_json, probe_video, lang_profile
 
@@ -17,8 +17,10 @@ def naming_subdir(cfg, stem):
 
 def call(script, *args):
     cmd = [PY, os.path.join(HERE, script), *[str(x) for x in args]]
-    print("+", " ".join(cmd))
+    print("+", " ".join(cmd), flush=True)
+    t0 = time.time()
     subprocess.run(cmd, check=True)
+    print(f"[耗时] {script}: {time.time()-t0:.1f}s", flush=True)
 
 
 def main():

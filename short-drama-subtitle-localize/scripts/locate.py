@@ -5,7 +5,7 @@ import argparse, difflib, os, sys
 import cv2, numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import probe_video, save_json
+from common import get_ocr, probe_video, save_json
 
 try:
     from rapidocr_onnxruntime import RapidOCR
@@ -52,7 +52,7 @@ def main():
     W, H = info["width"], info["height"]
     n = info["frames"]
     fps = info["fps"]
-    ocr = RapidOCR()
+    ocr = get_ocr()
 
     # 采样：均匀 16 帧 + 片尾 12 帧（每 2 帧），去重
     picks = set(int(round(i * (n - 1) / 15)) for i in range(16))

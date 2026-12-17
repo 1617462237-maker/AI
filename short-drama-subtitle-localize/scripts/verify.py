@@ -3,7 +3,7 @@
 import argparse, hashlib, os, subprocess, sys
 import cv2, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import load_json, probe_video, lang_profile, extract_wav
+from common import get_ocr, load_json, probe_video, lang_profile, extract_wav
 
 try:
     from rapidocr_onnxruntime import RapidOCR
@@ -14,15 +14,28 @@ WHISPER = r"C:/Users/HP/whispercpp/Release/whisper-cli.exe"
 MODEL = r"C:/Users/HP/whispercpp/ggml-small.bin"
 
 
-def sample_frames(path, step=10):
-    cap = cv2.VideoCapture(path); out = []
-    while True:
-        ok, fr = cap.read()
-        if not ok: break
-        out.append(fr)
+def sample_idx(total, step=12):
+    """抽样帧号：均匀 + 末尾 10 帧（片尾卡易漏）"""
+    return sorted(set(list(range(0, total, step)) + list(range(max(0, total - 10), total))))
+
+
+def read_frame(cap, idx):
+    cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+    ok, fr = cap.read()
+    return fr if ok else None
+
+
+def sample_frames(path, step=12):
+    """兼容旧接口：只取抽样帧（不整条读进内存）"""
+    cap = cv2.VideoCapture(path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    idxs = sample_idx(total, step)
+    frames = []
+    for i in idxs:
+        f = read_frame(cap, i)
+        frames.append(f if f is not None else np.zeros((2, 2, 3), dtype=np.uint8))
     cap.release()
-    idx = sorted(set(list(range(0, len(out), step)) + list(range(max(0, len(out)-10), len(out)))))
-    return out, idx
+    return frames, idxs
 
 
 def confirm_text(frame, box, ocr, pad=6):
@@ -46,15 +59,15 @@ def confirm_text(frame, box, ocr, pad=6):
     return False
 
 
-def check_video(path, cfg, label):
-    ocr = RapidOCR() if RapidOCR else None
-    frames, idxs = sample_frames(path)
+def check_video(path, cfg, label, step=12):
+    ocr = get_ocr() if RapidOCR else None
+    frames, idxs = sample_frames(path, step=step)
     info = probe_video(path)
     sub_c = cfg.get("subtitle", {}).get("style", {}).get("center", [360, 842])
     cta_c = cfg.get("cta", {}).get("style", {}).get("center", [360, 53])
     bad = []
-    for fi in idxs:
-        res, _ = ocr(frames[fi])
+    for fi, fr in zip(idxs, frames):
+        res, _ = ocr(fr)
         for bx, t, sc in (res or []):
             if float(sc) < 0.42:
                 continue
@@ -65,7 +78,7 @@ def check_video(path, cfg, label):
             if abs(cy - sub_c[1]) < 75 or (cfg.get("cta", {}).get("enabled", True) and abs(cy - cta_c[1]) < 60 and abs(cx - cta_c[0]) < 250):
                 continue
             # 二次确认：打码模糊边缘会被 OCR 认成乱码，放大后无法复现则丢弃
-            if not confirm_text(frames[fi], box, ocr):
+            if not confirm_text(fr, box, ocr):
                 continue
             bad.append((fi, t, box))
     print(f"[{label}] {info['width']}x{info['height']} {info['frames']}帧 {info['duration']}s; "
@@ -93,6 +106,8 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--dubbed", required=True)
     ap.add_argument("--original", required=True)
+    ap.add_argument("--no-whisper", action="store_true", help="跳过 whisper 抽听（批量提速）")
+    ap.add_argument("--step", type=int, default=12, help="OCR 抽样间隔帧")
     a = ap.parse_args()
     cfg = load_json(a.config)
     src_md5 = audio_md5(cfg["src"])
@@ -120,7 +135,7 @@ def main():
     for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
         if not os.path.exists(path):
             raise SystemExit(f"缺少成片: {path}")
-        info, bad = check_video(path, cfg, label)
+        info, bad = check_video(path, cfg, label, step=a.step)
         loudness(path, label)
         if bad:
             print(f"[失败] {label} 存在未打码文字，请补 blur_regions 后重导")
@@ -131,7 +146,7 @@ def main():
         ys, xs = np.where(cv2.inRange(hsv, (18, 110, 170), (35, 255, 255)) > 0)
         if len(xs):
             print("CTA 黄字包围盒(首帧):", (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())))
-    if os.path.exists(WHISPER) and os.path.exists(MODEL):
+    if os.path.exists(WHISPER) and os.path.exists(MODEL) and not a.no_whisper:
         prof = lang_profile(cfg["lang"])
         wav = os.path.join(os.path.dirname(os.path.abspath(a.dubbed)), "_check_audio.wav")
         extract_wav(a.dubbed, wav)

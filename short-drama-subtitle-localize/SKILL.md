@@ -28,6 +28,7 @@ description: 短剧/竖屏视频多语字幕本地化与打码：源视频先归
 ## 环境
 
 - Python（本机固定）：`C:/Users/HP/.workbuddy/binaries/python/envs/default/Scripts/python.exe`（含 PIL / OpenCV / numpy / rapidocr / edge-tts / playwright）。
+- **OCR 加速（GPU，2026-12-17）**：onnxruntime-gpu 1.22 + CUDA12 库装在独立目录 `C:/Users/HP/.workbuddy/python-gpu122`，**不覆盖全局包**。`common.get_ocr()` 会自动 `sys.path.insert` + `os.add_dll_directory(nvidia/*/bin)`，全帧 OCR 从 0.89s 降到 **0.25s**（3.5×）。`RAPIDOCR_GPU=0` 可强制回落 CPU。注意 `rapidocr_onnxruntime/config.yaml` 的 `use_cuda` 已改 true，CUDA 不可用时它会自动回退 CPU 并 warn。
 - ffmpeg / ffprobe：`C:/Users/HP/Developer/ffmpeg/bin/`（已在 PATH）。
 - 本地 ASR：`C:/Users/HP/whispercpp/Release/whisper-cli.exe` + `C:/Users/HP/whispercpp/ggml-small.bin`（离线，不上传）。
 - 浏览器排版：Playwright Chromium（`python -m playwright install chromium`），用于泰文等复杂文字上下元音/声调的正确排版。
@@ -148,3 +149,12 @@ description: 短剧/竖屏视频多语字幕本地化与打码：源视频先归
 5. **`verify.py` 加 `confirm_text` 二次确认**：打码模糊边缘会被 OCR 认成乱码（55 报 11 处假阳性），检出框放大 2x/4x 再 OCR + Laplacian 方差过滤，确认为真文字才报错。
 6. **单说话人检验**：解说视频逐句 pyin 有八度误差（107 vs 214），按 1.23 比值聚类会被拆成男女/童混用。`assign_voices` 先判断 10~90 分位比值 <2.0 即视为同一人，直接取中位数定音色（55/62 均为 female）。
 7. 泰文字幕渲染验证：PNG 的 bbox 宽度应与 `ImageFont.truetype('C:/Windows/Fonts/LeelaUIb.ttf', 44)` 渲染宽度一致（55 实测 615 vs 610px）；RapidOCR 不支持泰文，会输出拉丁乱码，**不能用它判断字幕渲染是否正确**，要看字形字符画或宽度。
+
+
+## 提速改造（2026-12-17 批量 19 条 × 2 语种时落地）
+1. **OCR 上 GPU**：见「环境」。全帧 0.89s → 0.25s。**反直觉**：RapidOCR 的 det 对宽高比敏感，裁出扁长的 band（720×120）反而要 0.57s，**全帧识别更快**，所以 `band_ocr` 改成全帧 OCR + 按字幕带与宽度过滤。
+2. **`band_ocr` 空帧不再延长上一句**：以前连续空帧会把 `last` 一直往后推，只出现 2 秒的字幕会被拉到全片。现在「连续 3 个采样点无字 = 区间结束」，句边界用自己区间的 first/last，不再用「下一句 first-1」铺满全片。
+3. **自动补漏 `auto_leftover`**：prepare 内置稀疏全帧 OCR（默认 20 帧）找字幕带/CTA/贴片之外的文字，多帧稳定出现（或 conf≥0.7 单帧）才收，自动写进 blur_regions，替代人工逐条扫。`auto_extra: false` 可关。
+4. **`run_batch.py`**：多进程并行调度，`--jobs N`，每条独立 workdir，成功写 `done/<cfg>.done` 标记可断点续跑，失败不影响其他条。
+5. **`verify.py` 提速**：不再把整条视频读进内存（425 帧 ≈ 1.1GB），改按需 seek；`--step` 可调抽样间隔（默认 12）；`--no-whisper` 跳过抽听。
+6. 实测（6 核 / RTX 4060）：17 秒 425 帧视频全新跑 178 秒，其中 prepare 124s、demucs 33s、tts 8s、render 1s、compose 12s。**2 路并行时 GPU 会互相抢**，jobs 别超过 2。

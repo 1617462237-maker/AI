@@ -2,6 +2,7 @@
 """准备阶段：读批量清单 → 归一化 → 快速定位 → 字幕带 OCR 取台词 → 翻译 → 生成 config.json。
 只处理固定字幕带，不再全片 OCR；每条有自己的 layout。"""
 import argparse, concurrent.futures, glob, json, os, re, subprocess, sys, time, urllib.request
+from common import get_ocr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -65,7 +66,7 @@ def band_ocr(src, band, fps, n, out_json, step=5):
     import numpy as np
     from rapidocr_onnxruntime import RapidOCR
 
-    ocr = RapidOCR()
+    ocr = get_ocr()
     y0, y1 = band if band else [int(n * 0.6), int(n * 0.9)]
 
     cap = cv2.VideoCapture(src)
@@ -89,8 +90,9 @@ def band_ocr(src, band, fps, n, out_json, step=5):
         return difflib.SequenceMatcher(None, norm_key(a), norm_key(b)).ratio()
 
     def pick(res):
-        """返回 (字幕行, 其他文字框)。其他文字框 = band 内非中文的成行文字
-        （原片自带的英文字幕/水印），它们不是台词但同样必须打码。"""
+        """从**全帧** OCR 结果里挑字幕行：只要中心落在字幕带内、宽度够宽的框。
+        返回 (字幕行, 其他文字框)。全帧识别比裁剪 band 快一倍（RapidOCR 的 det
+        对宽高比敏感，扁长裁剪反而慢）。"""
         rows_ = []
         for it in (res or []):
             txt = it[1].strip()
@@ -98,9 +100,13 @@ def band_ocr(src, band, fps, n, out_json, step=5):
                 continue
             ys = [p[1] for p in it[0]]
             xs = [p[0] for p in it[0]]
-            rows_.append(dict(text=txt, conf=float(it[2]),
-                              bbox=[int(min(xs) / SC), int(min(ys) / SC + cy0),
-                                    int(max(xs) / SC), int(max(ys) / SC + cy0)]))
+            bb = [int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))]
+            cy = (bb[1] + bb[3]) / 2
+            if cy < y0 - 25 or cy > y1 + 25:      # 不在字幕带
+                continue
+            if (bb[2] - bb[0]) < 0.15 * W0:       # 太窄，是场景小字不是字幕
+                continue
+            rows_.append(dict(text=txt, conf=float(it[2]), bbox=bb))
         if not rows_:
             return None, []
         cj = [r for r in rows_ if has_cjk(r["text"])]
@@ -149,8 +155,7 @@ def band_ocr(src, band, fps, n, out_json, step=5):
         if not ok:
             break
         if i % step == 0:
-            c = cv2.resize(fr[cy0:cy1], None, fx=SC, fy=SC, interpolation=cv2.INTER_CUBIC)
-            best, others = pick(ocr(c)[0])
+            best, others = pick(ocr(fr)[0])
             rows.append((i, best["text"] if best else "", best["bbox"] if best else None))
             for b in others:
                 other_hits.append((i, b))
@@ -160,22 +165,47 @@ def band_ocr(src, band, fps, n, out_json, step=5):
         json.dump(dict(segments=[]), open(out_json, "w", encoding="utf-8"))
         return []
 
-    # 顺序聚类：与当前簇代表文本相似度 >= 0.62 归入同簇
-    runs = []
+    # 1) 先按"有字/无字"切出字幕显示区间：连续 3 个采样点无字 = 字幕真的消失了。
+    #    不能像以前那样用空帧去延长上一句，否则只出现 2 秒的字幕会被拉到全片。
+    groups = []
+    cur = None
+    blank = 0
     for f, t, b in rows:
         if not t.strip():
-            if runs:
-                runs[-1]["last"] = f
+            blank += 1
+            if cur is not None and blank >= 3:
+                groups.append(cur)
+                cur = None
             continue
-        if runs and sim(t, runs[-1]["rep"]) >= 0.62:
-            r = runs[-1]
-            r["last"] = f
-            r["n"] += 1
-            r["variants"].append(t)
-            r["bbox"] = ub(r["bbox"], b)
-            recompute(r)
+        blank = 0
+        if cur is None:
+            cur = dict(first=f, last=f, items=[(f, t, b)])
         else:
-            runs.append(dict(rep=t, first=f, last=f, n=1, variants=[t], bbox=b))
+            cur["last"] = f
+            cur["items"].append((f, t, b))
+    if cur is not None:
+        groups.append(cur)
+
+    # 2) 每个显示区间内按相似度切句
+    runs = []
+    for g in groups:
+        for f, t, b in g["items"]:
+            if runs and runs[-1].get("gid") == id(g) and sim(t, runs[-1]["rep"]) >= 0.62:
+                r = runs[-1]
+                r["last"] = f
+                r["n"] += 1
+                r["variants"].append(t)
+                r["bbox"] = ub(r["bbox"], b)
+                recompute(r)
+            else:
+                runs.append(dict(rep=t, first=f, last=f, n=1, variants=[t], bbox=b, gid=id(g)))
+    # 句边界不超过所属显示区间
+    gmap = {id(g): g for g in groups}
+    for r in runs:
+        g = gmap.get(r.get("gid"))
+        if g:
+            r["first"] = max(r["first"], g["first"])
+            r["last"] = min(r["last"], g["last"])
 
     # 只有 1 个采样点的抖动段丢掉（保留首尾，防止整段丢失）
     if len(runs) > 2:
@@ -196,12 +226,9 @@ def band_ocr(src, band, fps, n, out_json, step=5):
             merged.append(dict(r))
 
     segs = []
-    prev = -1
     for idx, r in enumerate(merged):
-        f0 = prev + 1
-        last = (merged[idx + 1]["first"] - 1) if idx + 1 < len(merged) else i - 1
-        last = max(last, r["last"], f0)
-        prev = last
+        f0 = r["first"]
+        last = max(r["last"], f0 + 1)
         segs.append(dict(f0=f0, last=last, text=r["rep"], bbox=r["bbox"] or [0, y0, 0, y1]))
     segs = [s for s in segs if s["text"].strip()]
 
@@ -224,7 +251,7 @@ def band_ocr(src, band, fps, n, out_json, step=5):
         bb = c["bbox"]
         fs = c["items"]
         extra_boxes.append(dict(x0=max(0, bb[0] - 8), x1=min(W0, bb[2] + 8),
-                                y0=max(0, bb[1] - 6), y1=min(H0, bb[3] + 6),
+                                y0=max(0, bb[1] - 6), y1=min(H, bb[3] + 6),
                                 feather=0,
                                 **{"from": max(0, min(fs) - 5), "to": min(i - 1, max(fs) + 5)},
                                 note="补漏:band内非中文字"))
@@ -232,6 +259,91 @@ def band_ocr(src, band, fps, n, out_json, step=5):
     json.dump(dict(segments=segs, extra_boxes=extra_boxes),
               open(out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     return segs
+
+
+def auto_leftover(src, regions, info, W, H, samples=20):
+    """自动补漏：全帧稀疏 OCR 找字幕带/CTA/贴片之外的文字（场景招牌、手机屏、水印），
+    直接生成打码区，替代人工逐条扫。只在多个抽样帧稳定出现（或高置信度）才收，
+    避免把画面纹理/打码残影误判成文字。"""
+    import cv2
+    from rapidocr_onnxruntime import RapidOCR
+    ocr = get_ocr()
+    n = info["frames"]
+    step = max(1, n // samples)
+
+    def ov(b, r):
+        x0 = max(b[0], r["x0"]); x1 = min(b[2], r["x1"])
+        y0 = max(b[1], r["y0"]); y1 = min(b[3], r["y1"])
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        return (x1 - x0) * (y1 - y0) / max(1, (b[2] - b[0]) * (b[3] - b[1]))
+
+    def iou(a, b):
+        x0 = max(a[0], b[0]); y0 = max(a[1], b[1])
+        x1 = min(a[2], b[2]); y1 = min(a[3], b[3])
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        inter = (x1 - x0) * (y1 - y0)
+        ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return inter / max(1, ua)
+
+    hits = []
+    cap = cv2.VideoCapture(src)
+    i = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if i % step == 0:
+            res, _ = ocr(fr)
+            for it in (res or []):
+                conf = float(it[2])
+                if conf < 0.5:
+                    continue
+                xs = [p[0] for p in it[0]]; ys = [p[1] for p in it[0]]
+                b = [int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))]
+                bw, bh = b[2] - b[0], b[3] - b[1]
+                if bw < 12 or bh < 10:
+                    continue
+                if bw > 0.85 * W or bh > 0.15 * H:      # 过大框基本是整块画面误判
+                    continue
+                if any(ov(b, r) > 0.5 for r in regions):
+                    continue
+                crop = fr[b[1]:b[3], b[0]:b[2]]
+                if crop.size == 0:
+                    continue
+                g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                if cv2.Laplacian(g, cv2.CV_64F).var() < 100:   # 模糊/平坦区不算文字
+                    continue
+                hits.append((i, b, conf, it[1].strip()))
+        i += 1
+    cap.release()
+
+    clusters = []
+    for f, b, c, t in hits:
+        for cl in clusters:
+            if iou(b, cl["bbox"]) > 0.45:
+                cl["items"].append((f, b, c, t))
+                bb = cl["bbox"]
+                cl["bbox"] = [min(bb[0], b[0]), min(bb[1], b[1]), max(bb[2], b[2]), max(bb[3], b[3])]
+                break
+        else:
+            clusters.append(dict(bbox=list(b), items=[(f, b, c, t)]))
+
+    out = []
+    for cl in clusters:
+        fs = sorted(set(x[0] for x in cl["items"]))
+        mx = max(x[2] for x in cl["items"])
+        if len(fs) < 2 and mx < 0.7:      # 单帧且置信度不高 = OCR 误判
+            continue
+        bb = cl["bbox"]
+        out.append(dict(x0=max(0, bb[0] - 10), x1=min(W, bb[2] + 10),
+                        y0=max(0, bb[1] - 8), y1=min(H, bb[3] + 8), feather=0,
+                        **{"from": max(0, fs[0] - 8), "to": min(n - 1, fs[-1] + 8)},
+                        note=f"自动补漏:{len(fs)}帧:{cl['items'][0][3][:10]}"))
+    if out:
+        print(f"自动补漏 {len(out)} 处:", [(o["note"], f"y{o['y0']}-{o['y1']}") for o in out])
+    return out
 
 
 def asr_segments(src, work, fps, n):
@@ -517,6 +629,10 @@ def main():
                                "note": ("片尾卡" if o.get("is_endcard") else "贴片") + ":" + o["text"][:18]}))
     # band 内非中文成行文字（原片英文字幕/水印）
     regions.extend(band_extra)
+    # 自动补漏：全帧稀疏 OCR 找场景内文字（字幕带/CTA/贴片之外），替代人工逐条扫
+    if base.get("auto_extra", True):
+        regions.extend(auto_leftover(norm_path, regions, info, W, H,
+                                     samples=int(base.get("auto_extra_samples", 20))))
 
     # 按原片每句音高判定说话人：男(<145Hz) / 女(145-225Hz) / 童声(>225Hz)。
     # 先逐句算基频，再用整体分布校正阈值，避免整片女声被误判成童声。

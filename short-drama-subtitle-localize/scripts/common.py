@@ -99,3 +99,32 @@ def region_mask(H, W, x0, x1, y0, y1, feather=0):
             wy[:f] = ramp(f); wy[-f:] = ramp(f)[::-1]
     m[y0:y1, x0:x1] = wy[:, None] * wx[None, :]
     return m
+
+
+_OCR_SINGLETON = None
+
+
+def get_ocr():
+    """统一 OCR 初始化：优先加载 GPU 版 onnxruntime（装在独立目录，不覆盖全局包）。
+    设置环境变量 RAPIDOCR_GPU=0 可强制回落 CPU；RAPIDOCR_GPU_DIR 可指定目录。"""
+    global _OCR_SINGLETON
+    if _OCR_SINGLETON is not None:
+        return _OCR_SINGLETON
+    import sys
+    gpu_dir = os.environ.get("RAPIDOCR_GPU_DIR", r"C:/Users/HP/.workbuddy/python-gpu122")
+    if os.environ.get("RAPIDOCR_GPU", "1") != "0" and os.path.isdir(gpu_dir):
+        if gpu_dir not in sys.path:
+            sys.path.insert(0, gpu_dir)
+        nv = os.path.join(gpu_dir, "nvidia")
+        if os.path.isdir(nv):
+            for sub in os.listdir(nv):
+                for d in ("bin", "lib"):
+                    p = os.path.join(nv, sub, d)
+                    if os.path.isdir(p):
+                        try:
+                            os.add_dll_directory(p)
+                        except Exception:
+                            pass
+    from rapidocr_onnxruntime import RapidOCR
+    _OCR_SINGLETON = RapidOCR()
+    return _OCR_SINGLETON
