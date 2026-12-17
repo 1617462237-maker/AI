@@ -25,6 +25,27 @@ def sample_frames(path, step=10):
     return out, idx
 
 
+def confirm_text(frame, box, ocr, pad=6):
+    """对检出框放大二次 OCR + 清晰度过滤，排除打码模糊边缘被误判成文字。
+    返回 True 表示确认为真文字。"""
+    H, W = frame.shape[:2]
+    x0 = max(0, box[0] - pad); y0 = max(0, box[1] - pad)
+    x1 = min(W, box[2] + pad); y1 = min(H, box[3] + pad)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return False
+    crop = frame[y0:y1, x0:x1]
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    # 模糊/平坦区域（打码残影、纯色块）边缘能量低
+    if cv2.Laplacian(g, cv2.CV_64F).var() < 80:
+        return False
+    for sc in (2.0, 4.0):
+        c = cv2.resize(crop, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+        res, _ = ocr(c)
+        if res and any(float(it[2]) > 0.5 for it in res):
+            return True
+    return False
+
+
 def check_video(path, cfg, label):
     ocr = RapidOCR() if RapidOCR else None
     frames, idxs = sample_frames(path)
@@ -42,6 +63,9 @@ def check_video(path, cfg, label):
             cy = (box[1] + box[3]) / 2
             cx = (box[0] + box[2]) / 2
             if abs(cy - sub_c[1]) < 75 or (cfg.get("cta", {}).get("enabled", True) and abs(cy - cta_c[1]) < 60 and abs(cx - cta_c[0]) < 250):
+                continue
+            # 二次确认：打码模糊边缘会被 OCR 认成乱码，放大后无法复现则丢弃
+            if not confirm_text(frames[fi], box, ocr):
                 continue
             bad.append((fi, t, box))
     print(f"[{label}] {info['width']}x{info['height']} {info['frames']}帧 {info['duration']}s; "

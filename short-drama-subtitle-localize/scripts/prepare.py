@@ -54,112 +54,184 @@ def translate(texts, target="西班牙语"):
     raise RuntimeError("翻译失败: " + last)
 
 
-def band_ocr(src, band, fps, n, out_json, step=8):
-    """逐帧亮像素检测字幕出现区间，再对区间代表帧 OCR —— 短字幕不再漏检。"""
+def band_ocr(src, band, fps, n, out_json, step=5):
+    """逐帧 OCR 扫字幕带，按文本变化切句。
+    - 上下留白 pad：band 常常只框到字幕第一行，第二行会被切掉
+    - 多行拼接：同一句可能被 OCR 拆成多行
+    - 相似度聚类 + 变体投票：抗字幕切换过渡帧的截断/混叠
+    - 链式区间：相邻句不重叠"""
     import cv2
+    import difflib
     import numpy as np
     from rapidocr_onnxruntime import RapidOCR
+
     ocr = RapidOCR()
     y0, y1 = band if band else [int(n * 0.6), int(n * 0.9)]
 
     cap = cv2.VideoCapture(src)
-    counts = []
+    ok, fr0 = cap.read()
+    if not ok:
+        json.dump(dict(segments=[]), open(out_json, "w", encoding="utf-8"))
+        return []
+    H = fr0.shape[0]
+    W0 = fr0.shape[1]
+    pad = 32
+    cy0, cy1 = max(0, y0 - pad), min(H, y1 + pad)
+    SC = 2.0
+
+    def has_cjk(t):
+        return any("\u4e00" <= c <= "\u9fff" for c in t)
+
+    def norm_key(t):
+        return "".join(ch.lower() for ch in t if ch.isalnum())
+
+    def sim(a, b):
+        return difflib.SequenceMatcher(None, norm_key(a), norm_key(b)).ratio()
+
+    def pick(res):
+        """返回 (字幕行, 其他文字框)。其他文字框 = band 内非中文的成行文字
+        （原片自带的英文字幕/水印），它们不是台词但同样必须打码。"""
+        rows_ = []
+        for it in (res or []):
+            txt = it[1].strip()
+            if not txt or float(it[2]) <= 0.4:
+                continue
+            ys = [p[1] for p in it[0]]
+            xs = [p[0] for p in it[0]]
+            rows_.append(dict(text=txt, conf=float(it[2]),
+                              bbox=[int(min(xs) / SC), int(min(ys) / SC + cy0),
+                                    int(max(xs) / SC), int(max(ys) / SC + cy0)]))
+        if not rows_:
+            return None, []
+        cj = [r for r in rows_ if has_cjk(r["text"])]
+        others = [r for r in rows_ if not has_cjk(r["text"]) and len(r["text"]) >= 4]
+        if cj:
+            cj.sort(key=lambda r: r["bbox"][1])
+            text = "".join(r["text"] for r in cj)
+            bbox = [min(r["bbox"][0] for r in cj), min(r["bbox"][1] for r in cj),
+                    max(r["bbox"][2] for r in cj), max(r["bbox"][3] for r in cj)]
+            return dict(text=text, bbox=bbox), [r["bbox"] for r in others]
+        pool = [r for r in rows_ if len(r["text"]) >= 2]
+        if not pool:
+            return None, []
+        best = max(pool, key=lambda r: len(r["text"]))
+        return dict(text=best["text"], bbox=best["bbox"]), []
+
+    def ub(a, b):
+        if not a:
+            return b
+        if not b:
+            return a
+        return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+
+    def recompute(r):
+        c = {}
+        for v in r["variants"]:
+            c[v] = c.get(v, 0) + 1
+        mx = max(c.values())
+        cand = [(v, k) for v, k in c.items() if k >= max(1, mx * 0.25)]
+        r["rep"] = max(cand, key=lambda vk: (len(vk[0]), vk[1]))[0]
+
+    def iou_box(a, b):
+        x0 = max(a[0], b[0]); y0 = max(a[1], b[1])
+        x1 = min(a[2], b[2]); y1 = min(a[3], b[3])
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        inter = (x1 - x0) * (y1 - y0)
+        ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return inter / max(1, ua)
+
+    rows = []
+    other_hits = []      # [(frame, bbox)] band 内非中文成行文字
+    i = 0
     while True:
         ok, fr = cap.read()
         if not ok:
             break
-        g = cv2.cvtColor(fr[y0:y1], cv2.COLOR_BGR2GRAY)
-        counts.append(int((g > 215).sum()))
+        if i % step == 0:
+            c = cv2.resize(fr[cy0:cy1], None, fx=SC, fy=SC, interpolation=cv2.INTER_CUBIC)
+            best, others = pick(ocr(c)[0])
+            rows.append((i, best["text"] if best else "", best["bbox"] if best else None))
+            for b in others:
+                other_hits.append((i, b))
+        i += 1
     cap.release()
-    if not counts:
+    if not rows:
         json.dump(dict(segments=[]), open(out_json, "w", encoding="utf-8"))
         return []
 
-    mx = max(counts)
-    thr = max(80, int(0.04 * mx))
-    intervals = []
-    on = None
-    for i, c in enumerate(counts):
-        if c > thr and on is None:
-            on = i
-        elif c <= thr and on is not None:
-            intervals.append((on, i - 1))
-            on = None
-    if on is not None:
-        intervals.append((on, len(counts) - 1))
-
-    merged = []
-    for a, b in intervals:
-        if merged and a - merged[-1][1] <= 2:
-            merged[-1] = (merged[-1][0], b)
+    # 顺序聚类：与当前簇代表文本相似度 >= 0.62 归入同簇
+    runs = []
+    for f, t, b in rows:
+        if not t.strip():
+            if runs:
+                runs[-1]["last"] = f
+            continue
+        if runs and sim(t, runs[-1]["rep"]) >= 0.62:
+            r = runs[-1]
+            r["last"] = f
+            r["n"] += 1
+            r["variants"].append(t)
+            r["bbox"] = ub(r["bbox"], b)
+            recompute(r)
         else:
-            merged.append((a, b))
-    # 过滤闪屏噪声：区间过短或峰值太小的丢掉
-    ivs = [(a, b) for a, b in merged
-           if b - a + 1 >= 4 and max(counts[a:b + 1]) >= max(120, int(0.06 * mx))]
+            runs.append(dict(rep=t, first=f, last=f, n=1, variants=[t], bbox=b))
+
+    # 只有 1 个采样点的抖动段丢掉（保留首尾，防止整段丢失）
+    if len(runs) > 2:
+        first_r, last_r = runs[0], runs[-1]
+        runs = [r for r in runs if r["n"] >= 2 or r is first_r or r is last_r]
+
+    # 合并相邻同句
+    merged = []
+    for r in runs:
+        if merged and sim(r["rep"], merged[-1]["rep"]) >= 0.62:
+            m = merged[-1]
+            m["last"] = r["last"]
+            m["n"] += r["n"]
+            m["variants"] += r["variants"]
+            m["bbox"] = ub(m["bbox"], r["bbox"])
+            recompute(m)
+        else:
+            merged.append(dict(r))
 
     segs = []
-    cap = cv2.VideoCapture(src)
-    CROPS = [(26, 22, 2.2), (16, 11, 2.0)]   # (上扩, 下扩, 放大) 两种裁剪都试，多帧投票取最稳文本
-    def norm_key(t):
-        return "".join(ch.lower() for ch in t if ch.isalnum())
-    for a, b in ivs:
-        mid = (a + b) // 2
-        picks = []
-        for idx in (mid, min(b, mid + 3), max(a, mid - 3), min(b, a + 2), max(a, b - 2)):
-            if idx not in picks:
-                picks.append(idx)
-        votes = {}   # key -> [count, best_raw_text, best_score]
-        bbox = None
-        cap.set(cv2.CAP_PROP_POS_FRAMES, mid)
-        ok, fr0 = cap.read()
-        if ok:
-            g = cv2.cvtColor(fr0[y0:y1], cv2.COLOR_BGR2GRAY)
-            ys, xs = np.where(g > 215)
-            if len(xs):
-                bbox = [int(xs.min()), int(ys.min() + y0), int(xs.max()), int(ys.max() + y0)]
-        for idx in picks:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, fr = cap.read()
-            if not ok:
-                continue
-            for mt, mb, sc in CROPS:
-                crop = fr[max(0, y0 - mt):min(fr.shape[0], y1 + mb), :]
-                c = cv2.resize(crop, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
-                res, _ = ocr(c)
-                items = [it for it in (res or []) if float(it[2]) > 0.4]
-                if not items:
-                    continue
-                items.sort(key=lambda it: (int(min(p[1] for p in it[0]) / sc // 22), min(p[0] for p in it[0])))
-                txt = " ".join(it[1].strip() for it in items).strip()
-                sc_avg = sum(float(it[2]) for it in items) / len(items)
-                k = norm_key(txt)
-                if not k:
-                    continue
-                rec = votes.setdefault(k, [0, txt, 0.0])
-                rec[0] += 1
-                # 同样内容里优先选带空格的写法 / 置信度高的
-                if (sc_avg > rec[2] + 0.02) or (abs(sc_avg - rec[2]) <= 0.02 and " " in txt and " " not in rec[1]):
-                    rec[1] = txt
-                    rec[2] = sc_avg
-        if votes:
-            best = max(votes.values(), key=lambda r: (r[0], r[2]))
-            text = best[1]
-        else:
-            text = ""
-        segs.append(dict(f0=a, last=b, text=text, bbox=bbox or [0, y0, 0, y1]))
-    cap.release()
-    # 丢弃 OCR 无文本的区间（多为闪屏/高光噪声）
-    segs = [sg for sg in segs if sg["text"].strip()]
-    # 相邻同文本合并
-    out = []
-    for sg in segs:
-        if out and sim_text(out[-1]["text"], sg["text"]) > 0.8 and sg["f0"] - out[-1]["last"] <= 6:
-            out[-1]["last"] = sg["last"]
+    prev = -1
+    for idx, r in enumerate(merged):
+        f0 = prev + 1
+        last = (merged[idx + 1]["first"] - 1) if idx + 1 < len(merged) else i - 1
+        last = max(last, r["last"], f0)
+        prev = last
+        segs.append(dict(f0=f0, last=last, text=r["rep"], bbox=r["bbox"] or [0, y0, 0, y1]))
+    segs = [s for s in segs if s["text"].strip()]
+
+    # 非中文成行文字（原片自带英文字幕/水印）按位置聚簇，输出成额外打码区
+    oc = []
+    for f, b in other_hits:
+        placed = False
+        for c in oc:
+            if iou_box(b, c["bbox"]) > 0.5:
+                c["items"].append(f)
+                c["bbox"] = ub(c["bbox"], b)
+                placed = True
+                break
+        if not placed:
+            oc.append(dict(bbox=list(b), items=[f]))
+    extra_boxes = []
+    for c in oc:
+        if len(c["items"]) < 2:      # 只出现 1 次多为 OCR 抖动
             continue
-        out.append(sg)
-    json.dump(dict(segments=out), open(out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    return out
+        bb = c["bbox"]
+        fs = c["items"]
+        extra_boxes.append(dict(x0=max(0, bb[0] - 8), x1=min(W0, bb[2] + 8),
+                                y0=max(0, bb[1] - 6), y1=min(H0, bb[3] + 6),
+                                feather=0,
+                                **{"from": max(0, min(fs) - 5), "to": min(i - 1, max(fs) + 5)},
+                                note="补漏:band内非中文字"))
+
+    json.dump(dict(segments=segs, extra_boxes=extra_boxes),
+              open(out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    return segs
 
 
 def asr_segments(src, work, fps, n):
@@ -293,6 +365,18 @@ def assign_voices(src, segs, fps, work=None):
     if not known:
         return ["female"] * len(segs), []
 
+    # 单说话人检验：全片音高落在不到一个八度内 = 同一人（解说/旁白）。
+    # 短句上 pyin 会出八度误差（107 vs 214），所以用 10~90 分位比值 < 2.0 判单说话人，
+    # 直接取中位数定音色，避免同一人被拆成男女混用。
+    lo, hi = float(np.percentile(known, 10)), float(np.percentile(known, 90))
+    if len(segs) < 3 or hi / max(lo, 1.0) < 2.0:
+        med = float(np.median(known))
+        role = "male" if med < 150 else ("child" if med > 250 else "female")
+        clusters = [dict(items=list(range(len(segs))), med=med, role=role)]
+        print("VOICES f0:", [round(v) if v else None for v in vals],
+              "SINGLE-SPEAKER med=", round(med), "->", role)
+        return [role] * len(segs), clusters
+
     # 1D 音高聚类：按音高排序，与已有簇中心相差超过 RATIO 则新建簇
     RATIO = 1.23
     idx = sorted(range(len(vals)), key=lambda i: (vals[i] is None, vals[i] or 0))
@@ -354,11 +438,14 @@ def main():
     segs_path = os.path.join(work, "segments.json")
     if not os.path.exists(segs_path):
         band_ocr(norm_path, layout.get("band"), layout["video"]["fps"], layout["video"]["frames"], segs_path)
-    segs = json.load(open(segs_path, encoding="utf-8"))["segments"]
+    segs_data = json.load(open(segs_path, encoding="utf-8"))
+    segs = segs_data["segments"]
+    band_extra = segs_data.get("extra_boxes", [])
     if not segs:
         print("字幕带 OCR 无结果，启用 ASR 兜底")
         segs = asr_segments(norm_path, work, layout["video"]["fps"], layout["video"]["frames"])
-        json.dump(dict(segments=segs), open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        json.dump(dict(segments=segs, extra_boxes=band_extra),
+                  open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     # 4) 翻译
     from common import lang_profile
@@ -428,6 +515,8 @@ def main():
                             **{"from": max(0, o["first_frame"] - 10),
                                "to": min(info["frames"] - 1, o["last_frame"] + 10),
                                "note": ("片尾卡" if o.get("is_endcard") else "贴片") + ":" + o["text"][:18]}))
+    # band 内非中文成行文字（原片英文字幕/水印）
+    regions.extend(band_extra)
 
     # 按原片每句音高判定说话人：男(<145Hz) / 女(145-225Hz) / 童声(>225Hz)。
     # 先逐句算基频，再用整体分布校正阈值，避免整片女声被误判成童声。
@@ -441,6 +530,8 @@ def main():
         lines.append(dict(key=f"S{i+1:02d}", f0=int(s["f0"]), f1=max(int(s["f0"]) + 2, int(s["last"])),
                           text=txt, voice=voices_by_line[i], zh=s["text"]))
 
+    # 补漏：locate 只认稳定贴片，场景内文字（手机屏幕/招牌）需外部扫描后按帧区间补打码
+    extra = [dict(r) for r in base.get("extra_blur_regions", [])]
     cfg = dict(base)
     cfg.update(src=norm_path, stem=stem, work_dir=work, total_frames=info["frames"],
                subtitle=dict(style=dict(fill="#FFFFFF", stroke="#000000", stroke_width=stroke,
@@ -449,7 +540,7 @@ def main():
                         style=dict(fill="#FFE600", stroke="#000000", stroke_width=max(4, stroke - 2),
                                    font_size=max(20, int(fs * 0.78)), max_width=int(W * 0.62),
                                    center=[W // 2, max(24, int(fs * 1.1))]), frames=[0, None]),
-               blur_regions=regions, lines=lines, layout=layout)
+               blur_regions=regions + extra, lines=lines, layout=layout)
     json.dump(cfg, open(os.path.join(work, "config.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(f"PREPARED {stem} {W}x{H} {info['fps']}fps {info['frames']}f lines={len(lines)} regions={len(regions)}")
     print("config:", os.path.join(work, "config.json"))

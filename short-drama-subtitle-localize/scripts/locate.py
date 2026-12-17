@@ -120,7 +120,18 @@ def main():
         # 兜底：中部偏下常见字幕带（不共用坐标，只是没定位到时的保守默认）
         band = [int(H * 0.58), int(H * 0.86)]
         print("WARN: 未定位到字幕带，使用兜底默认（建议人工复核）")
-    sub_center = [W // 2, int((band[0] + band[1]) / 2)] if band else [W // 2, int(H * 0.77)]
+    # 字幕中心：用字幕文字框的中位数，不能用 band 中点 —— band 下沿常被画面里的
+    # 水印/角标拉开，会把字幕叠到原中文字幕下方。
+    # 字幕中心：取出现次数最多的字幕簇的中心。不能用全体中位数 —— 画面下方
+    # 的水印/角标也会被归进 dyn_lower，把中心整体拉下去。
+    if dyn_lower:
+        main = max(dyn_lower, key=lambda c: c["occ"])
+        sub_cy = int((main["bbox"][1] + main["bbox"][3]) / 2)
+    elif band:
+        sub_cy = int((band[0] + band[1]) / 2)
+    else:
+        sub_cy = int(H * 0.77)
+    sub_center = [W // 2, sub_cy]
 
     # 片尾卡：最后 25% 才出现的贴片单独标记
     end_start = int(n * 0.75)
