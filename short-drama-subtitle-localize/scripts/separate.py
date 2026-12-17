@@ -9,6 +9,23 @@
 import argparse, os, shutil, subprocess, sys, tempfile
 
 
+def pick_device():
+    """优先用独立目录的 CUDA 版 torch（不覆盖全局环境）；不可用则回落 CPU。
+    环境变量：TORCH_CUDA=0 强制 CPU，TORCH_CUDA_DIR 指定目录。"""
+    td = os.environ.get("TORCH_CUDA_DIR", r"C:/Users/HP/.workbuddy/torch-cu")
+    if os.environ.get("TORCH_CUDA", "1") != "0" and os.path.isdir(td):
+        if td not in sys.path:
+            sys.path.insert(0, td)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            print(f"[separate] GPU: {torch.cuda.get_device_name(0)}", flush=True)
+            return "cuda"
+    except Exception as e:
+        print(f"[separate] torch 不可用({type(e).__name__})，回落 CPU", flush=True)
+    return "cpu"
+
+
 def read_pairs(path):
     pairs = []
     for line in open(path, encoding="utf-8"):
@@ -26,6 +43,7 @@ def main():
     ap.add_argument("--work-dir", default="", help="单条模式：输出目录")
     ap.add_argument("--src", default="", help="单条模式：视频路径")
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--device", default="auto", help="auto/cuda/cpu")
     a = ap.parse_args()
 
     if a.pairs_file:
@@ -41,6 +59,7 @@ def main():
     if not todo:
         return
 
+    dev = a.device if a.device != "auto" else pick_device()
     from demucs.separate import main as demucs_main
     with tempfile.TemporaryDirectory(prefix="demucs_") as tmp:
         wavs = []
@@ -54,7 +73,7 @@ def main():
             stems.append((f"t{i:03d}", wd))
 
         opts = ["--two-stems=vocals", "-n", "htdemucs", "--out", tmp,
-                "-j", str(a.jobs), "--device", "cpu"] + wavs
+                "-j", str(a.jobs), "--device", dev] + wavs
         demucs_main(opts)
 
         base = os.path.join(tmp, "htdemucs")

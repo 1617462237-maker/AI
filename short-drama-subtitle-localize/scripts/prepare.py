@@ -56,7 +56,7 @@ def translate(texts, target="西班牙语"):
     raise RuntimeError("翻译失败: " + last)
 
 
-def band_ocr(src, band, fps, n, out_json, step=5):
+def band_ocr(src, band, fps, n, out_json, step=8):
     """逐帧 OCR 扫字幕带，按文本变化切句。
     - 上下留白 pad：band 常常只框到字幕第一行，第二行会被切掉
     - 多行拼接：同一句可能被 OCR 拆成多行
@@ -538,15 +538,20 @@ def main():
     os.makedirs(work, exist_ok=True)
 
     # 1) 归一化
+    _T0 = time.time()
+    def _t(msg):
+        print(f"[profile] {msg}: {time.time()-_T0:.1f}s", flush=True)
     norm_path = os.path.join(work, "normalized.mp4")
     if not os.path.exists(norm_path):
         call("normalize.py", "--src", src, "--out", norm_path,
              "--fps", base.get("fps", 25))
 
+    _t("normalize")
     # 2) 快速定位（每条自己的 layout）
     layout_path = os.path.join(work, "layout.json")
     if not os.path.exists(layout_path):
         call("locate.py", "--src", norm_path, "--out", layout_path)
+    _t("locate")
     layout = json.load(open(layout_path, encoding="utf-8"))
 
     # 3) 字幕带 OCR 取台词
@@ -562,6 +567,7 @@ def main():
         json.dump(dict(segments=segs, extra_boxes=band_extra),
                   open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
+    _t("band_ocr")
     # 4) 翻译
     from common import lang_profile
     prof = lang_profile(base["lang"])
@@ -578,6 +584,7 @@ def main():
             cache[k] = v
         json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
+    _t("translate")
     # 5) 生成 config
     from common import lang_profile
     prof = lang_profile(base["lang"])
@@ -646,7 +653,9 @@ def main():
 
     # 按原片每句音高判定说话人：男(<145Hz) / 女(145-225Hz) / 童声(>225Hz)。
     # 先逐句算基频，再用整体分布校正阈值，避免整片女声被误判成童声。
+    _t("auto_leftover+regions")
     voices_by_line, _clusters = assign_voices(norm_path, segs, info["fps"])
+    _t("assign_voices")
 
     lines = []
     for i, s in enumerate(segs):

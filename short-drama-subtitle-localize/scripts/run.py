@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """一键跑双版本：改配音版 + 原声版"""
-import argparse, datetime, os, re, subprocess, sys, time
+import argparse, datetime, os, re, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import load_json, save_json, probe_video, lang_profile
 
@@ -103,9 +103,23 @@ def main():
              "--variant", "original", "--out", out_orig)
         outputs = dict(dubbed=out_dub, original=out_orig)
     elif a.variant == "both":
-        # 保留原片背景音：若开启且尚未分离，则本条先分离（批量时外层已预分离，会自动跳过）
+        # 保留原片背景音：若开启且尚未分离，则本条先分离。
+        # 同一源片的多个语种共用分离结果（demucs 很贵，重复跑纯浪费）：
+        # config.separate_cache 指向共享目录，命中就复制过来。
         if cfg.get("tts", {}).get("keep_bgm", True) and not os.path.exists(os.path.join(work, "no_vocals.wav")):
-            call("separate.py", "--src", cfg["src"], "--work-dir", work)
+            sc = cfg.get("separate_cache")
+            if sc and os.path.exists(os.path.join(sc, "no_vocals.wav")):
+                os.makedirs(work, exist_ok=True)
+                for name in ("no_vocals.wav", "vocals.wav"):
+                    shutil.copy2(os.path.join(sc, name), os.path.join(work, name))
+                print(f"[复用] 人声分离结果 {sc}", flush=True)
+            else:
+                tgt = sc or work
+                call("separate.py", "--src", cfg["src"], "--work-dir", tgt)
+                if tgt != work:
+                    os.makedirs(work, exist_ok=True)
+                    for name in ("no_vocals.wav", "vocals.wav"):
+                        shutil.copy2(os.path.join(tgt, name), os.path.join(work, name))
         call("tts.py", "--config", cfg_path, "--schedule", sched_dubbed,
              "--wav", voice_wav, "--work-dir", work)
         call("render_layers.py", "--config", cfg_path, "--schedule", sched_dubbed, "--out-dir", layers)

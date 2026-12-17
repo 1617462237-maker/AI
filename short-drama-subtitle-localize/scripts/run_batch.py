@@ -39,10 +39,35 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--variant", default="both")
     ap.add_argument("--threads", type=int, default=2, help="每条进程的 OMP 线程数")
+    ap.add_argument("--pre-separate", action="store_true",
+                    help="先批量跑人声分离（demucs 模型只加载一次，19 条约 1.5 分钟）")
     a = ap.parse_args()
 
     cfgs = sorted(os.path.join(a.configs, f) for f in os.listdir(a.configs) if f.endswith(".json"))
     print(f"共 {len(cfgs)} 条，{a.jobs} 路并行，每条 {a.threads} 线程", flush=True)
+
+    if a.pre_separate:
+        import json
+        uniq = {}
+        for c in cfgs:
+            d = json.load(open(c, encoding="utf-8"))
+            if d.get("tts", {}).get("keep_bgm", True):
+                key = d.get("separate_cache") or d.get("work_dir")
+                uniq[key] = d["src"]
+        todo = [(k, v) for k, v in uniq.items() if not os.path.exists(os.path.join(k, "no_vocals.wav"))]
+        if todo:
+            pf = os.path.join(a.log_dir, "pairs.txt")
+            os.makedirs(a.log_dir, exist_ok=True)
+            with open(pf, "w", encoding="utf-8") as f:
+                for k, v in todo:
+                    f.write(f"{k}\t{v}\n")
+            print(f"预分离 {len(todo)}/{len(uniq)} 条（模型只加载一次）", flush=True)
+            t0 = time.time()
+            # 不传 OMP 环境：demucs/torch 初始化对线程数敏感，用默认
+            subprocess.run([PY, os.path.join(HERE, "separate.py"), "--pairs-file", pf], check=True)
+            print(f"预分离完成 {time.time()-t0:.0f}s", flush=True)
+        else:
+            print("人声分离结果已齐全，跳过", flush=True)
     extra_env = {"OMP_NUM_THREADS": str(a.threads), "ORT_NUM_THREADS": str(a.threads)}
     ok = fail = skip = 0
     fails = []
