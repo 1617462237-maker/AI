@@ -167,3 +167,10 @@ description: 短剧/竖屏视频多语字幕本地化与打码：源视频先归
 4. `run_batch.py --pre-separate`：19 个唯一源片一次加载 demucs 模型跑完（36 秒），config 里 `separate_cache` 让同源片的多语种共用结果。
 5. **实测瓶颈已从算力转到网络**：prepare 里 translate 约 21s、tts 10-80s（edge-tts 波动极大）。算力部分（band_ocr 3s + locate 15s + compose 12s）已经压到很低。
 6. 4 路并行仍然不划算（CPU 6 核是硬限制），jobs 保持 2。
+
+## 第五轮：CUDA 稳定性根因（2026-12-17 晚）
+- **onnxruntime-gpu 1.22 与 nvidia-cublas-cu12 12.9 不兼容**：报 `cublasLt64_12.dll missing (Error 126)`，静默回退 CPU，速度从 0.07s 掉到 0.7s。
+- **解法**：用 torch 的 CUDA wheel 自带的 DLL —— `C:/Users/HP/.workbuddy/torch-cu/torch/lib/` 里有匹配版本的 cublasLt64_12 / cudnn64_9，把它排在最前面加进 PATH 即可。`common.get_ocr()` 已实现（`TORCH_CUDA_DIR/torch/lib` 优先）。
+- 修复后全帧 OCR **0.066-0.077s**（CPU 是 0.7s，10 倍），且三次连测稳定。
+- 算力部分现状：prepare 50.9s（locate 6.4 + band_ocr 7.1 + translate 26.9 + auto_leftover 3.9 + 其他 6.6）、compose 9.9s。**translate 和 tts 都是网络，共占一半以上**。
+- 注意：`band_ocr` 仍是**全帧识别**（不做裁剪）。裁剪到 88px 能到 3s 但 band 被水印撑高时会漏字幕，已按用户要求放弃。

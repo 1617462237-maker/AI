@@ -117,15 +117,30 @@ def get_ocr():
         if gpu_dir not in sys.path:
             sys.path.insert(0, gpu_dir)
         nv = os.path.join(gpu_dir, "nvidia")
+        # torch 的 CUDA wheel 自带 cublasLt/cudnn（版本与 onnxruntime-gpu 1.22 匹配），
+        # 比 nvidia-*-cu12 那套更可靠：后者装的 cublasLt 12.9 太新，onnxruntime 加载失败。
+        tl = os.environ.get("TORCH_CUDA_DIR", r"C:/Users/HP/.workbuddy/torch-cu")
+        _pre = os.path.join(tl, "torch", "lib")
+        if os.path.isdir(_pre):
+            nv_pre = [_pre]
+        else:
+            nv_pre = []
+        nv_paths = list(nv_pre)
         if os.path.isdir(nv):
             for sub in os.listdir(nv):
                 for d in ("bin", "lib"):
                     p = os.path.join(nv, sub, d)
                     if os.path.isdir(p):
+                        nv_paths.append(p)
                         try:
                             _DLL_HANDLES.append(os.add_dll_directory(p))
                         except Exception:
                             pass
+        # add_dll_directory 偶发失效（cublasLt64_12.dll 找不到），
+        # 同时把目录塞进 PATH，Windows 的 loader 两条路都查
+        if nv_paths and not os.environ.get("_ORT_NV_PATH_SET"):
+            os.environ["PATH"] = os.pathsep.join(nv_paths) + os.pathsep + os.environ.get("PATH", "")
+            os.environ["_ORT_NV_PATH_SET"] = "1"
     from rapidocr_onnxruntime import RapidOCR
     _OCR_SINGLETON = RapidOCR()
     return _OCR_SINGLETON
