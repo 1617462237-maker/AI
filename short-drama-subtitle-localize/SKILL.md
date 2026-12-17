@@ -1,6 +1,6 @@
 ---
 name: short-drama-subtitle-localize
-description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中文贴片（角标、剧名、免责声明、片尾卡）一律模糊打码，只保留目标语言字幕 + 顶部红框 CTA；按同一配置一次生成「改配音」和「不改配音」两个版本。支持泰语、印尼语、英语、西语等，音色/字体/CTA/译文全部配置化。触发词：字幕打码、翻译字幕、泰语/印尼语/英语/西语配音版、原声版、免费看文字、多语本地化、短剧海外版。
+description: 短剧/竖屏视频多语字幕本地化与打码：源视频先归一化（竖屏720x1280/横屏1280x720/25fps），每条单独快速定位字幕带与贴片位置，只保留目标语言字幕 + 顶部 CTA，其余文字模糊打码；一次生成改配音和原配音两版。支持泰语、印尼语、英语、西语、墨西哥西语等。触发词：字幕打码、翻译字幕、泰语/印尼语/英语/西语/墨西哥语配音版、原声版、多语本地化、短剧海外版。
 ---
 
 # 短剧字幕打码 + 多语本地化（双版本）
@@ -22,7 +22,7 @@ description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中
 2. 原中文字幕区必须先羽化模糊，再叠目标语言字幕（白字黑描边，默认）。
 3. 顶部红框 CTA 是唯一例外：黄字黑描边，默认位置由截图红框换算/配置给出。
 3b. "不改配音" = 不要目标语言配音，直接复制源片音轨（`-c:a copy`）。verify 必须核对原声版音轨 MD5 与源片完全相同。
-4. 每条视频必须全片扫描：片尾卡可能换版式（真实案例：第 365 帧换角标+右上多剧名），不能只扫前中段。
+4. 每条视频必须单独定位文字位置（不能共用固定坐标）：先归一化分辨率/帧率，再抽 16~24 帧（含片尾）OCR 生成该条 layout.json；片尾卡多抽帧防换版。
 5. 交付前必须 OCR 抽帧验证：字幕带与 CTA 之外检测不到任何文字。
 
 ## 环境
@@ -37,11 +37,28 @@ description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中
 
 ## 标准流程（Agent 按序执行）
 
-### 1. 探测原片，生成 `probe.json`
+### 1. 归一化 + 快速定位（新标准流程，取代全片 probe）
+
+源视频先按方向归一化，再抽帧定位该条的字幕带与贴片，最后只在字幕带取台词：
 
 ```bash
-"$PY" scripts/probe.py --src "<源视频绝对路径>" --out "<工作目录>/probe.json"
+"$PY" scripts/normalize.py --src "<源视频>" --out "<work>/normalized.mp4" --fps 25
+"$PY" scripts/locate.py --src "<work>/normalized.mp4" --out "<work>/layout.json"
 ```
+
+- **归一化**：竖屏 → 720x1280，横屏 → 1280x720，25fps，SAR 1:1；音频 AAC 192k/48k/stereo。
+- **定位**：每条抽 16~24 帧 OCR，聚类出字幕带、固定贴片、片尾卡贴片；片尾卡额外多抽帧。输出 `layout.json`（含该条 band、subtitle_center、overlays 及帧范围）。
+- 坐标**不共用**：每条用自己的 layout。默认模板只作兜底。
+- 取台词只在 `layout.band` 内 OCR（`prepare.py` 自动做），不再全片扫描；ASR 仅作校正参考。
+
+一条龙（含翻译、生成 config）：
+```bash
+"$PY" scripts/prepare.py --base "<基础config.json>"
+# 或
+"$PY" scripts/run.py --config "<基础config.json>" --prepare
+```
+
+旧 `probe.py` 仅保留给历史批次，不再用于新批。
 
 输出包含：
 - `video`: 宽高、fps、总帧数、时长。
@@ -52,7 +69,7 @@ description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中
 
 **必须人工/Agent 复核 probe.json**：OCR 可能漏字或误读（单字字幕、竖排字、片尾卡），必要时用逐帧放大 OCR 或像素字形确认，再写进配置。
 
-### 2. 写 `config.json`
+### 2. 写 `config.json`（prepare.py 自动生成，或手工复核）
 
 复制 `templates/config.example.json` 并填写。关键字段：
 
@@ -65,7 +82,7 @@ description: 短剧/竖屏视频多语字幕本地化与打码：原片所有中
 - `blur_regions[]`：每项 `{x0,x1,y0,y1,feather,from,to,note}`；字幕带 feather 14 左右，其他贴片 feather 0（整块打码）；片尾卡专用区域用 `from/to` 限定帧范围。
 - `tts`：`rate`（edge-tts 基准语速 %）、`gap`、`tempo_max`、`max_line_tempo`、`target_lufs`、`mode`：**默认用 `align`**——先用能量 VAD 定位原片每句真实开口/收声，逐句单独合成（先按目标时长改 edge-tts 语速，再用 atempo 0.85~1.35 精修），每句固定落在原声开口位置，互不压句；`anchor`（对齐原字幕起点顺延）和 `continuous`（从 0s 连排）仅备用，会与画面原声错位，别用于批量。
 
-### 3. 一键生成两个版本
+### 3. 一键生成两个版本（config 已就绪时）
 
 ```bash
 "$PY" scripts/run.py --config "<config.json>" --variant both

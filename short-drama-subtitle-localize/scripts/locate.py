@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""快速定位：每条视频抽 16~24 帧 OCR，聚类出字幕带、固定贴片、片尾卡贴片，生成该条专属 layout.json。
+只定位一次，不扫全片；片尾卡多抽帧防换版。"""
+import argparse, difflib, os, sys
+import cv2, numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import probe_video, save_json
+
+try:
+    from rapidocr_onnxruntime import RapidOCR
+except ImportError:
+    RapidOCR = None
+
+
+def norm(s):
+    return "".join(ch.lower() for ch in s if ch.isalnum())
+
+
+def sim(a, b):
+    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio()
+
+
+def iou(a, b):
+    x0 = max(a[0], b[0]); y0 = max(a[1], b[1]); x1 = min(a[2], b[2]); y1 = min(a[3], b[3])
+    inter = max(0, x1 - x0) * max(0, y1 - y0)
+    ua = (a[2]-a[0])*(a[3]-a[1]); ub = (b[2]-b[0])*(b[3]-b[1])
+    return inter / max(ua + ub - inter, 1)
+
+
+def ocr_frame(ocr, fr):
+    res, _ = ocr(fr)
+    out = []
+    for bx, t, s in (res or []):
+        if float(s) < 0.45:
+            continue
+        out.append(dict(box=[int(min(p[0] for p in bx)), int(min(p[1] for p in bx)),
+                             int(max(p[0] for p in bx)), int(max(p[1] for p in bx))],
+                        text=t.strip(), score=round(float(s), 2)))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", required=True)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    if RapidOCR is None:
+        raise SystemExit("需要 rapidocr_onnxruntime")
+
+    info = probe_video(a.src)
+    W, H = info["width"], info["height"]
+    n = info["frames"]
+    fps = info["fps"]
+    ocr = RapidOCR()
+
+    # 采样：均匀 16 帧 + 片尾 12 帧（每 2 帧），去重
+    picks = set(int(round(i * (n - 1) / 15)) for i in range(16))
+    for i in range(max(0, n - 24), n, 2):
+        picks.add(i)
+    picks = sorted(p for p in picks if 0 <= p < n)
+
+    cap = cv2.VideoCapture(a.src)
+    samples = []
+    for fi in picks:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ok, fr = cap.read()
+        if not ok:
+            continue
+        items = ocr_frame(ocr, fr)
+        if items:
+            samples.append((fi, items))
+    cap.release()
+
+    # 位置聚类（同位置同文本变体合并）
+    clusters = []
+    for fi, items in samples:
+        for it in items:
+            placed = False
+            for c in clusters:
+                if iou(it["box"], c["box"]) > 0.42:
+                    c["items"].append((fi, it["text"], it["box"]))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append(dict(box=list(it["box"]), items=[(fi, it["text"], it["box"])]))
+
+    overlays = []
+    dyn_lower = []
+    for c in clusters:
+        texts = [x[1] for x in c["items"]]
+        frames = [x[0] for x in c["items"]]
+        occ = len(set(frames))
+        uniq = []
+        for t in texts:
+            if not any(sim(t, u) > 0.80 for u in uniq):
+                uniq.append(t)
+        boxes = [x[2] for x in c["items"]]
+        b = [min(x[0] for x in boxes), min(x[1] for x in boxes),
+             max(x[2] for x in boxes), max(x[3] for x in boxes)]
+        cy = (b[1] + b[3]) / 2
+        bh = b[3] - b[1]; bw = b[2] - b[0]
+        static = (len(uniq) <= 2 and occ >= max(2, 0.06 * len(picks)))
+        is_dialogue = (len(uniq) >= 2 and 0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and bw >= 0.14 * W)
+        if static or (occ >= max(2, 0.06 * len(picks)) and not is_dialogue):
+            best = max(set(texts), key=texts.count)
+            overlays.append(dict(bbox=b, text=best, first_frame=min(frames), last_frame=max(frames),
+                                 occurrences=occ, n_uniq=len(uniq)))
+        elif is_dialogue or (0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and occ >= 2):
+            dyn_lower.append(dict(bbox=b, occ=occ, n_uniq=len(uniq)))
+
+    band = None
+    if dyn_lower:
+        y0 = max(0, int(np.percentile([c["bbox"][1] for c in dyn_lower], 5)) - 10)
+        y1 = min(H, int(np.percentile([c["bbox"][3] for c in dyn_lower], 95)) + 10)
+        band = [y0, y1]
+    sub_center = [W // 2, int((band[0] + band[1]) / 2)] if band else [W // 2, int(H * 0.77)]
+
+    # 片尾卡：最后 25% 才出现的贴片单独标记
+    end_start = int(n * 0.75)
+    for o in overlays:
+        o["is_endcard"] = o["first_frame"] >= end_start
+
+    layout = dict(video=dict(width=W, height=H, fps=fps, frames=n, duration=info["duration"],
+                             orientation="portrait" if H >= W else "landscape"),
+                  band=band, subtitle_center=sub_center,
+                  overlays=overlays, n_samples=len(picks))
+    save_json(a.out, layout)
+    print(f"{W}x{H} {fps}fps {n}f samples={len(picks)} band={band} overlays={len(overlays)}")
+    for o in overlays:
+        print("  OT", o["bbox"], o["text"][:26], f"f{o['first_frame']}-{o['last_frame']}",
+              "end" if o["is_endcard"] else "")
+
+
+if __name__ == "__main__":
+    main()

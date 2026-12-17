@@ -1,0 +1,196 @@
+# -*- coding: utf-8 -*-
+"""准备阶段：读批量清单 → 归一化 → 快速定位 → 字幕带 OCR 取台词 → 翻译 → 生成 config.json。
+只处理固定字幕带，不再全片 OCR；每条有自己的 layout。"""
+import argparse, concurrent.futures, glob, json, os, re, subprocess, sys, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PY = sys.executable
+SKILL_DIR = os.path.dirname(HERE)
+
+MODELS = r"C:/Users/HP/.workbuddy/models.json"
+MODEL_ID = "qwen3.8-flash"
+
+
+def call(script, *args):
+    cmd = [PY, os.path.join(HERE, script), *[str(x) for x in args]]
+    subprocess.run(cmd, check=True)
+
+
+def translate(texts):
+    if not texts:
+        return []
+    models = json.load(open(MODELS, encoding="utf-8"))
+    m = next(x for x in models if x["id"] == MODEL_ID)
+    prompt = ("把下面每行台词翻译成目标语言，口语简短、适合配音朗读；"
+              "只输出 JSON 数组，顺序与输入一致，不要解释：\n" + json.dumps(texts, ensure_ascii=False))
+    body = dict(model=MODEL_ID, messages=[{"role": "user", "content": prompt}],
+                temperature=0.2, max_tokens=1800)
+    req = urllib.request.Request(m["url"], data=json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + m["apiKey"],
+                                          "Content-Type": "application/json"})
+    last = ""
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                d = json.load(r)
+            content = d["choices"][0]["message"]["content"].strip()
+            mm = re.search(r"\[.*\]", content, re.S)
+            arr = json.loads(mm.group(0) if mm else content)
+            if isinstance(arr, list) and len(arr) == len(texts):
+                return [str(x).strip() for x in arr]
+            last = f"len mismatch {len(arr) if isinstance(arr, list) else type(arr)}"
+        except Exception as e:
+            last = f"{type(e).__name__}: {str(e)[:80]}"
+        time.sleep(2 + attempt * 2)
+    raise RuntimeError("翻译失败: " + last)
+
+
+def band_ocr(src, band, fps, n, out_json, step=8):
+    """只在 layout 字幕带内 OCR，按文本变化切段，输出 segments.json"""
+    import cv2
+    from rapidocr_onnxruntime import RapidOCR
+    ocr = RapidOCR()
+    y0, y1 = band if band else [int(n * 0.6), int(n * 0.9)]
+    cap = cv2.VideoCapture(src)
+    frames = []
+    i = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if i % step == 0:
+            crop = fr[max(0, y0 - 8):min(fr.shape[0], y1 + 8), :]
+            c = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            res, _ = ocr(c)
+            items = []
+            for bx, t, s in (res or []):
+                if float(s) < 0.42:
+                    continue
+                items.append(dict(box=[int(min(p[0] for p in bx) / 2), int(min(p[1] for p in bx) / 2 + max(0, y0 - 8)),
+                                       int(max(p[0] for p in bx) / 2), int(max(p[1] for p in bx) / 2 + max(0, y0 - 8))],
+                                  text=t.strip(), score=round(float(s), 2)))
+            if items:
+                its = sorted(items, key=lambda x: (x["box"][1] // 22, x["box"][0]))
+                txt = " ".join(x["text"] for x in its).strip()
+                frames.append(dict(f=i, text=txt, bbox=[min(x["box"][0] for x in its), min(x["box"][1] for x in its),
+                                                        max(x["box"][2] for x in its), max(x["box"][3] for x in its)]))
+        i += 1
+    cap.release()
+    # 文本变化切段
+    segs = []
+    cur = None
+    for r in frames:
+        if cur is None:
+            cur = dict(f0=r["f"], last=r["f"], text=r["text"], bbox=r["bbox"])
+            continue
+        same = sim_text(r["text"], cur["text"]) > 0.62
+        if same:
+            cur["last"] = r["f"]
+            cur["bbox"] = [min(cur["bbox"][0], r["bbox"][0]), min(cur["bbox"][1], r["bbox"][1]),
+                           max(cur["bbox"][2], r["bbox"][2]), max(cur["bbox"][3], r["bbox"][3])]
+        else:
+            segs.append(cur)
+            cur = dict(f0=r["f"], last=r["f"], text=r["text"], bbox=r["bbox"])
+    if cur:
+        segs.append(cur)
+    json.dump(dict(segments=segs), open(out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    return segs
+
+
+def sim_text(a, b):
+    import difflib
+    return difflib.SequenceMatcher(None, re.sub(r"\W+", "", a.lower()), re.sub(r"\W+", "", b.lower())).ratio()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", required=True, help="基础配置 JSON（含 src/out_dir/lang/work_dir/naming/tts 等）")
+    ap.add_argument("--stem", default="", help="可选：覆盖 stem")
+    a = ap.parse_args()
+
+    base = json.load(open(a.base, encoding="utf-8"))
+    src = base["src"]
+    stem = a.stem or base.get("stem") or os.path.splitext(os.path.basename(src))[0]
+    work = base.get("work_dir") or os.path.join(SKILL_DIR, "_work", stem)
+    os.makedirs(work, exist_ok=True)
+
+    # 1) 归一化
+    norm_path = os.path.join(work, "normalized.mp4")
+    if not os.path.exists(norm_path):
+        call("normalize.py", "--src", src, "--out", norm_path,
+             "--fps", base.get("fps", 25))
+
+    # 2) 快速定位（每条自己的 layout）
+    layout_path = os.path.join(work, "layout.json")
+    if not os.path.exists(layout_path):
+        call("locate.py", "--src", norm_path, "--out", layout_path)
+    layout = json.load(open(layout_path, encoding="utf-8"))
+
+    # 3) 字幕带 OCR 取台词
+    segs_path = os.path.join(work, "segments.json")
+    if not os.path.exists(segs_path):
+        band_ocr(norm_path, layout.get("band"), layout["video"]["fps"], layout["video"]["frames"], segs_path)
+    segs = json.load(open(segs_path, encoding="utf-8"))["segments"]
+
+    # 4) 翻译
+    cache_path = os.path.join(work, "translations.json")
+    cache = json.load(open(cache_path, encoding="utf-8")) if os.path.exists(cache_path) else {}
+    todo = [s["text"] for s in segs if s["text"] and s["text"] not in cache]
+    for i in range(0, len(todo), 20):
+        batch = todo[i:i + 20]
+        arr = translate(batch)
+        for k, v in zip(batch, arr):
+            cache[k] = v
+        json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+    # 5) 生成 config
+    from common import lang_profile
+    prof = lang_profile(base["lang"])
+    info = layout["video"]
+    W, H = info["width"], info["height"]
+    band = layout.get("band")
+    fs = 44 if H > W else 36
+    stroke = 8 if H > W else 6
+    cy = layout["subtitle_center"][1]
+    maxw = int(W * 0.90)
+
+    regions = []
+    if band:
+        fth = 12 if H > W else 10
+        regions.append(dict(x0=0, x1=W, y0=band[0], y1=band[1], feather=fth,
+                            **{"from": 0, "to": info["frames"] - 1, "note": "字幕带"}))
+    e = 10
+    for o in layout.get("overlays", []):
+        b = o["bbox"]
+        if band and b[1] >= band[0] - 6 and b[3] <= band[1] + 6:
+            continue
+        regions.append(dict(x0=max(0, b[0] - e), x1=min(W, b[2] + e),
+                            y0=max(0, b[1] - e), y1=min(H, b[3] + e), feather=0,
+                            **{"from": max(0, o["first_frame"] - 10),
+                               "to": min(info["frames"] - 1, o["last_frame"] + 10),
+                               "note": ("片尾卡" if o.get("is_endcard") else "贴片") + ":" + o["text"][:18]}))
+
+    lines = []
+    for i, s in enumerate(segs):
+        txt = cache.get(s["text"], s["text"])
+        if not txt:
+            continue
+        lines.append(dict(key=f"S{i+1:02d}", f0=int(s["f0"]), f1=max(int(s["f0"]) + 2, int(s["last"])),
+                          text=txt, voice="female", zh=s["text"]))
+
+    cfg = dict(base)
+    cfg.update(src=norm_path, stem=stem, work_dir=work, total_frames=info["frames"],
+               subtitle=dict(style=dict(fill="#FFFFFF", stroke="#000000", stroke_width=stroke,
+                                        font_size=fs, max_width=maxw, center=[W // 2, cy])),
+               cta=dict(enabled=True, text=prof["cta"],
+                        style=dict(fill="#FFE600", stroke="#000000", stroke_width=max(4, stroke - 2),
+                                   font_size=max(20, int(fs * 0.78)), max_width=int(W * 0.62),
+                                   center=[W // 2, max(24, int(fs * 1.1))]), frames=[0, None]),
+               blur_regions=regions, lines=lines, layout=layout)
+    json.dump(cfg, open(os.path.join(work, "config.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    print(f"PREPARED {stem} {W}x{H} {info['fps']}fps {info['frames']}f lines={len(lines)} regions={len(regions)}")
+    print("config:", os.path.join(work, "config.json"))
+
+
+if __name__ == "__main__":
+    main()

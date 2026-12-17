@@ -25,7 +25,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--variant", choices=["both", "dubbed", "original"], default="both")
+    ap.add_argument("--prepare", action="store_true",
+                    help="先跑归一化+快速定位+字幕带取词+翻译生成 config，再合成")
     a = ap.parse_args()
+
+    if a.prepare:
+        call("prepare.py", "--base", a.config)
+        # prepare.py 把完整配置写到 work_dir/config.json
+        base = load_json(a.config)
+        stem = base.get("stem") or os.path.splitext(os.path.basename(base["src"]))[0]
+        work = base.get("work_dir") or os.path.join(HERE, "_work", stem)
+        a.config = os.path.join(work, "config.json")
 
     cfg = load_json(a.config)
     src = cfg["src"]

@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""逐帧合成：模糊打码 → 顶部 CTA → 目标语言字幕
-支持 --variant both 一次解码同时输出配音版和原声版（批量时省一半时间）
-v2 提速：1/4 分辨率高斯模糊近似 + uint8 合成 + ROI 叠加文字层（比全幅 float 快约 3-4 倍）"""
+"""逐帧合成：局部模糊打码 → 顶部 CTA → 目标语言字幕
+支持 --variant both 一次解码同时输出配音版和原声版。
+v3：只处理 layout 标记的矩形区域（字幕带+贴片），画面其余部分直通；
+    局部下采样模糊 + uint8 合成 + ROI 叠加文字层。"""
 import argparse, os, subprocess, sys
 import cv2
 import numpy as np
@@ -75,13 +76,19 @@ def main():
     sigma = float(cfg.get("compose", {}).get("blur_sigma", 24))
     fast = bool(cfg.get("compose", {}).get("fast_blur", True))
     bs = 4 if fast and sigma >= 8 else 1   # 下采样倍数（近似大 sigma 模糊）
+    pad = max(6, int(sigma))
 
-    # 打码蒙版（uint8 0-255，用 max 合并）
+    # 每个打码区域保存自身 bbox + bbox 内 alpha（uint8），避免整幅蒙版运算
     masks = []
     for r in cfg["blur_regions"]:
-        m = region_mask(H, W, int(r["x0"]), int(r["x1"]), int(r["y0"]), int(r["y1"]), int(r.get("feather", 0)))
-        m8 = np.clip(m * 255.0 + 0.5, 0, 255).astype(np.uint8)
-        masks.append((m8, int(r.get("from", 0)), int(r.get("to", total_frames - 1))))
+        x0 = max(0, int(r["x0"])); x1 = min(W, int(r["x1"]))
+        y0 = max(0, int(r["y0"])); y1 = min(H, int(r["y1"]))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        m = region_mask(H, W, x0, x1, y0, y1, int(r.get("feather", 0)))
+        alpha = np.clip(m[y0:y1, x0:x1] * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        masks.append((x0, y0, x1, y1, alpha,
+                      int(r.get("from", 0)), int(r.get("to", total_frames - 1))))
 
     meta = load_json(os.path.join(a.layers, "meta.json"))["meta"]
     cta_on = cfg.get("cta", {}).get("enabled", True)
@@ -107,34 +114,41 @@ def main():
         st["sched"] = sorted(st["sched"], key=lambda s: s["sub_f0"])
         st["ptr"] = 0
 
-    have_masks = len(masks) > 0
-    combined = np.zeros((H, W), dtype=np.uint8)
+    def mask_frame(frame, idx):
+        """只对 active 打码区域的并集做模糊+混合，其他像素直通"""
+        active = [m for m in masks if m[5] <= idx <= m[6]]
+        if not active:
+            return frame
+        ux0 = min(m[0] for m in active); uy0 = min(m[1] for m in active)
+        ux1 = max(m[2] for m in active); uy1 = max(m[3] for m in active)
+        alpha = np.zeros((uy1 - uy0, ux1 - ux0), dtype=np.uint8)
+        for x0, y0, x1, y1, a8, _, _ in active:
+            sub = alpha[y0 - uy0:y1 - uy0, x0 - ux0:x1 - ux0]
+            np.maximum(sub, a8, out=sub)
+        # 外扩 pad 后局部模糊，避免边界处模糊取样不足
+        cx0 = max(0, ux0 - pad); cy0 = max(0, uy0 - pad)
+        cx1 = min(W, ux1 + pad); cy1 = min(H, uy1 + pad)
+        crop = frame[cy0:cy1, cx0:cx1]
+        small = cv2.resize(crop, (max(1, crop.shape[1] // bs), max(1, crop.shape[0] // bs)),
+                           interpolation=cv2.INTER_AREA)
+        blurred = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma / bs, sigmaY=sigma / bs)
+        if bs != 1:
+            blurred = cv2.resize(blurred, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_LINEAR)
+        a3 = cv2.merge([alpha, alpha, alpha])
+        inv3 = cv2.bitwise_not(a3)
+        roi = frame[uy0:uy1, ux0:ux1]
+        br = blurred[uy0 - cy0:uy1 - cy0, ux0 - cx0:ux1 - cx0]
+        frame[uy0:uy1, ux0:ux1] = cv2.add(cv2.multiply(roi, inv3, scale=1.0 / 255.0),
+                                          cv2.multiply(br, a3, scale=1.0 / 255.0))
+        return frame
+
     cap = cv2.VideoCapture(cfg["src"])
     idx = 0
     while True:
         ok, frame = cap.read()
         if not ok or idx >= total_frames:
             break
-        if have_masks:
-            combined[:] = 0
-            active = False
-            for m8, fr0, fr1 in masks:
-                if fr0 <= idx <= fr1:
-                    np.maximum(combined, m8, out=combined)
-                    active = True
-            if active and combined.any():
-                small = cv2.resize(frame, (max(1, W // bs), max(1, H // bs)), interpolation=cv2.INTER_AREA)
-                blurred = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma / bs, sigmaY=sigma / bs)
-                if bs != 1:
-                    blurred = cv2.resize(blurred, (W, H), interpolation=cv2.INTER_LINEAR)
-                a3 = cv2.merge([combined, combined, combined])
-                inv3 = cv2.bitwise_not(a3)
-                blended = cv2.add(cv2.multiply(frame, inv3, scale=1.0 / 255.0),
-                                  cv2.multiply(blurred, a3, scale=1.0 / 255.0))
-            else:
-                blended = frame
-        else:
-            blended = frame
+        blended = mask_frame(frame, idx) if masks else frame
         for st in states:
             f = blended.copy()
             if cta is not None and cta_frames[0] <= idx and (cta_frames[1] is None or idx <= cta_frames[1]):
