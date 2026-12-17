@@ -1,6 +1,6 @@
 ---
 name: 易创剪辑跑通v1.1
-description: 易创(ec.adsl.cn)高光片段批量剪辑——2026-12-14 全流程实测跑通版。覆盖定位素材→认领/复制团队任务→片头0.3+片尾裁剪→剪辑→入库→素材库名改空格→推国内→推国外(改素材库名再推，禁止 post_adint_rename)→核对。适用「高光片段/废话剪辑/批量剪剧/入库推送/国内国外/剪辑这部剧」等需求。核心铁律：post_adint_rename 会把网盘视频改坏，国外版必须靠"素材库改名→推送→改回"实现，绝不推送后改名；put_material 改素材库名不坏视频（实测 HTTP200 可读）。命名 原片-<剧名(中英文)>-SYY-<日期>-国内|国外-N（剪辑人固定 SYY，不加语种前缀）；推送路径 /海外漫剧/新剧/<日期>/国内|国外/<剧名文件夹>/，找不到就回溯到新剧层级搜。
+description: 易创(ec.adsl.cn)高光片段批量剪辑——2026-12-14 全流程实测跑通版。覆盖定位素材→认领/复制团队任务→片头0.3+片尾裁剪→剪辑→入库→素材库名改空格→推国内→推国外(改素材库名再推，禁止 post_adint_rename)→核对。适用「高光片段/废话剪辑/批量剪剧/入库推送/国内国外/剪辑这部剧」等需求。核心铁律：post_adint_rename 会把网盘视频改坏，国外版必须靠"素材库改名→推送→改回"实现，绝不推送后改名；put_material 改素材库名不坏视频（实测 HTTP200 可读）。命名 原片-<剧名(中英文)>-SYY-<日期>-国内|国外-N（剪辑人固定 SYY，不加语种前缀）。2026-12-17 更新：outputCount 80、最短10秒/最长150秒、片尾裁 T−0.5（结尾停留≤0.5秒）、「重投」=新建任务当新剧、前端「批量裁剪」按钮须再点开始剪辑/重新剪辑才落库；推送路径 /海外漫剧/新剧/<日期>/国内|国外/<剧名文件夹>/，找不到就回溯到新剧层级搜。
 agent_created: true
 version: 1.1
 ---
@@ -63,7 +63,7 @@ def clean_name(s):
 | 别人已认领 | 不抢，复制 |
 | 复制不可用且无主 | 认领，失败才新建 |
 
-- **认领优先**：无主且已 `awaiting_review`（有标记）的任务直接认领，跳过 analyze——实测新建任务 analyze 会卡 90%，认领能绕开。
+- **认领优先**：无主且已 `awaiting_review`（有标记）的任务直接认领，跳过 analyze（几秒完成）。新建任务也能跑通，但 analyze 会长时间停在 90~98%（实测 25~45 分钟，2026-12-17 两例：27 分钟、45 分钟），**别以为卡死就重建**，重建等于从头再来。
 - **复制后不要重新分析**。副本继承标记。
 - **副本减集数**：素材全传（必须与源分析那批一致，否则报"原片与本次分析使用的视频不一致"），在时间轴上删掉多余集数的标记即可（`trim_markers` 的 `max_ep` 参数就是干这个的），不重新分析、不新建任务。
 - 改名用 `put_tool_highlight_fragment_task_id_title`，参数是 `taskName`（不是 `title`，传错报 422）。这是唯一允许的"事后改名"，因为不涉及视频。
@@ -79,7 +79,8 @@ def clean_name(s):
      - **片尾先测再填**：`python scripts/static_tail.py <第一集.mp4> 20` 读结尾静止时长 T，裁剪值 = **T − 0.5**（核心需求：剪完结尾静止停留 ≤0.5 秒，所以裁到只剩 0.5 秒；T≤0.5 不裁）。例：T=1.0→裁0.5；T=1.4→裁0.9；T=0.6→裁0.1
      - `trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)`：抬 start、回退 end 到 dur−tail、删 videoIndex>15 的标记、重算 globalTime、配对校验
    - 紧接着**开始剪辑**：`post_tool_highlight_fragment_task_id_clip {...}`（参数见六）
-3. 裁剪只做一次（已渲染完的任务再 clip 会卡 5% 等于废掉）。**分析没跑完就去调裁剪/剪辑 = 逻辑错，白做（没用上）**。
+3. **前端等价路径（2026-12-17 实测）**：页面「批量裁剪」按钮 → 填片头/片尾秒 + 选集数 → 确认裁剪（toast「已按集删除片头/片尾」）→ 再点「开始剪辑」（未剪任务）或「重新剪辑→新增一版」（已出片任务），这两步背后就是 `put_..._markers` + `post_..._clip`。只点确认裁剪不落库。详见「七点五」。
+4. 裁剪只做一次（同一版内）。已出片任务要改裁剪 → 走「重新剪辑 → 新增一版」生成 V2（见六），不是重复提交同一版。**分析没跑完就去调裁剪/剪辑 = 逻辑错，白做（没用上）**。
 
 ## 六、剪辑 + 入库（紧接五的第二步「开始剪辑」：裁剪写完标记后同一轮提交）
 
@@ -128,6 +129,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
   这一步前端的 `un()` 会把 markers+clips 通过 `PUT /tool/highlight-fragment/{id}/markers` 写回，然后再提交 clip。
 - 落库后的形态：`clips` 增加每集被剪掉的区间（片头 0~N、片尾 N~end），`markers` 相应减少（实测 100→88）；片头 0.3/片尾 0.9 时 clips=30（15 集×2）。
 - 单纯切任务/离开页面不保证保存（实测没发 PUT），别指望自动保存。
+- **前端「最小时长/最大时长」单位是分钟，后台 clip 参数是秒**（durationMin=10 秒在 UI 上会显示 0 分钟、最长 150 秒显示 3 分钟）。核对一律以后端参数为准，别被 UI 数字带偏。
 
 ## 八、模板与槽位（按语种）
 
@@ -216,7 +218,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 |---|---|
 | 任务在个人"高光任务"列表看不到 | 它是团队任务（有 teamId），在团队任务列表里；认领不会变个人任务 |
 | 改名接口 422 | `put_tool_highlight_fragment_task_id_title` 参数是 `taskName` 不是 `title` |
-| analyze 卡 90% / clip 卡 5% 超 15 分钟 | 优先认领现成的已分析任务绕开；卡住就取消重建，别死等；平台集群堵时纯等待 |
+| analyze 卡 90~98% | **属正常，别重建**（2026-12-17 实测 25~45 分钟才出 markers）。优先认领已分析任务绕开；只有 status=failed 才重建 |
 | 推送后视频打不开 | 检查是否用了 `post_adint_rename`，改用素材库改名再推 |
 | 名字带 `{剪辑人}` 之类占位符 | 平台不替换占位符，拼 namePrefix 时直接写实际值 |
 | 复制/认领任务报"原片与本次分析使用的视频不一致" | clip 的 materialIds 必须用任务自己 `params.materials`（源分析那批），不能用重新查的素材；全传，只在标记层删多余集数 |
@@ -233,6 +235,27 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 模板不确定（语种/槽位） | **先问用户**（2026-12-16 用户定：不确定的东西先询问，长期规则）。泰语模板用 `泰语-syy`（不是 泰语-免费看-竖屏/横屏），剧名填 index 0「剧名字幕」。 |
 | 剧目清单/素材库/团队任务都搜不到某剧 | 未上架。`get_material_drama_options` 无该名、`get_material_list keyword` total 0、团队任务 0 → 记为 skipped，别硬剪；等用户说上架了再重跑匹配。注意 vendor 要用清单的 vendor 才查得到素材。 |
 | clip 提交后状态不动、clipParams 仍是旧值 | 先查原始报错：**任务名超过 100 字符会被拒**（长英文剧名+中文名很容易超）。`taskName` 截到 ≤100（按空格截断），`put_tool_highlight_fragment_task_id_title` 同步改短，再提交。别误判成团队任务坑 |
+
+
+## 十四、单批标准作业顺序（2026-12-17 定稿）
+
+一批新剧进来，严格按这个顺序做，别跳步：
+
+1. **定位**：`get_material_drama_options` 用中文剧名匹配（拿 vendor + dramaId）→ REST `/material/list` 拉素材（vendor 必须用清单里的值）→ 按 episode 取前 15 集；`get_material_material_id` 取 URL 下载第一集备用。
+2. **找任务**：团队任务列表按剧名搜 → ①无主且 awaiting_review 且 markers>0 → 认领；②failed 且报「执行进程已中断，可直接重试」→ `post_task_task_id_retry`；③无任务 → `post_tool_highlight_fragment` 新建；④markers 空的坏任务 → 弃用重建。
+3. **测片尾**：`static_tail.py <第一集> 20` 得 T → 裁剪值 `T − 0.5`（T≤0.5 不裁）。
+4. **等分析**：轮询到 `status=awaiting_review` 且 `markers` 非空（卡 90~98% 属正常，25~45 分钟，别重建）。
+5. **裁剪 + 剪辑（同一轮，别拆开）**：
+   - 后端：`trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)` → `put_tool_highlight_fragment_task_id_markers` → 立刻 `post_tool_highlight_fragment_task_id_clip`
+   - 前端：任务页「批量裁剪」→ 填 0.3 / T−0.5 → 确认裁剪 → 点「开始剪辑」（已出片任务用「重新剪辑→新增一版」）
+6. **固定参数**：`outputCount 80`、`durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、`durationFilterManual/startRepeatFilterManual/outputCountFilterManual` 全 true；`clipModeId 2113150205380800512`；模板按语种（见八）。
+7. **只轮询不重提**：提交一次后看 `outputs` 涨，别重复提交（会把任务打回 awaiting_review）。
+8. **入库**：`outputs_save`（namePrefix=原片-…-SYY-<推送日期>-国内）→ 逐条 `put_material` 把下划线改回空格。
+9. **推送**：国内先推 → 等 push 任务 success → 素材库改名「国外」→ 推国外 → 改名改回国内；全程禁 `post_adint_rename`。
+10. **核对**：只筛 `-SYY-<date>-` 前缀，条数=该剧输出数，国内/国外标识正确，0 错标；别人的文件不算、不动。
+11. **汇报**：按「已入库 → 已推送 → 等什么 → 卡在哪 → 待你定」文字列（见十之二）。
+
+**日期判定**：入库/推送用**平台当天新建的日期目录**（例：12-16 晚上传的剧在 261217 目录，命名就用 261217）。
 
 ## 十三、参考
 
