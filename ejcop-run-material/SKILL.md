@@ -66,11 +66,19 @@ python scripts/run_material.py \
 python scripts/daily_auto.py                # 跑今天
 python scripts/daily_auto.py --date 261216  # 指定日期
 python scripts/daily_auto.py --skip-download  # 已下好素材，只跑裂变
+python scripts/daily_auto.py --skip-report    # 不导出下载数据 CSV（默认会出）
 ```
 
 1. 建目录：`<base>/<YYMMDD>/裂变/下载素材/`、`<base>/<YYMMDD>/裂变/裂变导出/`（base 默认 `C:/苏月圆/0海外/WorkBuddy视频复刻`）
 2. 下载（滚动口径）：前 2 天消耗 >=100 + 当天消耗 >=50；个别失败不中断
 3. 把下载素材硬链接到 `<base>/<YYMMDD>/_待裂变/` 当裂变源（避免输出目录混进扫描）
+3.5 **导出下载数据 CSV**（2026-12-17 用户定，并入每日任务）：`scripts/export_download_report.py`
+   输出 `<下载素材>/下载视频数据_<YYMMDD>.csv`，字段：清单日 / 实际位置 / 文件 / 上传人 / 消耗金额 /
+   消耗按天 / 宽 / 高 / 时长秒 / MB / 码率kbps / fps / SAR；控制台同步打印合计消耗、合计 MB、
+   按日条数、分辨率分布、时长区间、上传人分布，并列出清单有记录但文件缺失 / 磁盘无清单记录的异常。
+   `daily_auto.py` 默认自动调用，`--skip-report` 可跳过；也可单跑：
+   `python scripts/export_download_report.py <下载素材目录> [--out 路径]`。
+   数据源是 `manifest_*.json`，清单目录找不到文件时按文件名在下载目录兜底（跨天同名会被归到后一天目录）。
 4. 调 `video-fission-derivative/scripts/pipeline.py ... --skip-existing --unify`：
    n=5、date-tag=YYMMDD、variant-tag=视频裂变衍生-SYY（自动出 国内/国外 两份 + 子文件夹）
 5. 成功后删 `_待裂变`，打印下载条数 / 裂变条数 / 剧文件夹数

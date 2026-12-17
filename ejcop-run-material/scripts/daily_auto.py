@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-daily_auto.py -- 每日一条龙：建当天目录 -> 拉消耗素材 -> 裂变 -> 归并 -> 分 国内/国外
+daily_auto.py -- 每日一条龙：建当天目录 -> 拉消耗素材 -> 导出下载数据 CSV -> 裂变 -> 归并 -> 分 国内/国外
 
 目录约定（用户 2026-12-16 定）:
   <base>/<YYMMDD>/裂变/下载素材/   <- 网站下载的素材（按峰值日 12.14/ 子目录存）
+  <base>/<YYMMDD>/裂变/下载素材/下载视频数据_<YYMMDD>.csv  <- 下载素材数据表（2026-12-17 定，自动出）
   <base>/<YYMMDD>/裂变/裂变导出/   <- 裂变后的成片（剧名/国内|国外/…）
 
 下载口径（沿用 2026-12-15 的滚动规则）:
@@ -29,6 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent          # .../ejcop-run-material/scripts
 SKILLS = HERE.parents[1]                        # ~/.workbuddy/skills
 RUN_MATERIAL = HERE / "run_material.py"
+EXPORT_REPORT = HERE / "export_download_report.py"
 FISSION_SCRIPTS = SKILLS / "video-fission-derivative" / "scripts"
 PIPELINE = FISSION_SCRIPTS / "pipeline.py"
 DEFAULT_STATE = r"C:/Users/HP/WorkBuddy/spaces/2026_11_27_14-39-00/ejcop_state_live.json"
@@ -155,6 +157,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--skip-download", action="store_true", help="跳过下载，直接裂变已有素材")
     ap.add_argument("--skip-fission", action="store_true", help="只下载不裂变")
+    ap.add_argument("--skip-report", action="store_true", help="跳过下载数据 CSV 导出（默认会导出到 下载素材/下载视频数据_<YYMMDD>.csv）")
     args = ap.parse_args()
 
     d = _parse_date(args.date)
@@ -187,6 +190,9 @@ def main() -> int:
 
     total_dl = count_mp4(dl_dir)
     print(f"\n[下载素材] {total_dl} 条")
+
+    if not args.skip_report:
+        run([sys.executable, str(EXPORT_REPORT), str(dl_dir)], "导出下载数据 CSV")
 
     if args.skip_fission:
         print("跳过裂变（--skip-fission）")
