@@ -22,6 +22,8 @@ import re
 from pathlib import Path
 
 MANIFEST = "fission_manifest.json"
+# 2026-12-18 用户定: 成片文件名最前面固定加这个段（原视频自带，必须保留）
+NAME_PREFIX = "f-145601"
 
 _ILLEGAL_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
 _SPACES = re.compile(r"\s+")
@@ -69,13 +71,15 @@ def is_effect_tag(text: str) -> bool:
 
 
 def build_stem(drama: str, date_tag: str, variant_tag: str,
-               effect_tag: str = "", idx: int = 1, region: str = "") -> str:
-    """按 v2.11+ 格式拼文件名（不含扩展名）: 类型-手法-剧名-日期-缩写-序号[-国内/国外]。
+               effect_tag: str = "", idx: int = 1, region: str = "",
+               prefix: str | None = None) -> str:
+    """按 v2.17 格式拼文件名: f-145601-类型-手法-剧名-日期-缩写-序号[-国内/国外]。
 
-    region 为空时无后缀（兼容）；指定 国内/国外 时拼在序号后。
+    prefix=None 时用固定 NAME_PREFIX；显式传空字符串可关闭（兼容旧批次）。
     """
     head, tail = split_variant(variant_tag)
-    parts = [head]
+    pre = NAME_PREFIX if prefix is None else prefix
+    parts = ([pre] if pre else []) + [head]
     if effect_tag:
         parts.append(effect_tag)
     parts.append(drama)
@@ -90,7 +94,10 @@ def build_stem(drama: str, date_tag: str, variant_tag: str,
 
 
 def is_new_style(stem: str) -> bool:
-    """文件名是否 v2.11 新格式（以 视频裂变衍生/爆款衍生 开头）。"""
+    """文件名是否新格式（前缀 f-145601 之后以 视频裂变衍生/爆款衍生 开头）。"""
+    if stem.startswith(NAME_PREFIX + "-"):
+        rest = stem[len(NAME_PREFIX) + 1:]
+        return rest.split("-", 1)[0] in _VARIANT_HEADS
     return stem.split("-", 1)[0] in _VARIANT_HEADS
 
 
@@ -104,6 +111,11 @@ def parse_stem(stem: str) -> dict | None:
     if not m:
         return None
     body, idx, region = m.group("body"), int(m.group("idx")), m.group("region") or ""
+
+    prefix = ""
+    if body.startswith(NAME_PREFIX + "-"):
+        prefix = NAME_PREFIX
+        body = body[len(NAME_PREFIX) + 1:]
 
     if is_new_style(stem):
         # 找日期段：优先 “-6位数字-” 形式，没有则看结尾前一段
@@ -125,7 +137,8 @@ def parse_stem(stem: str) -> dict | None:
         if not rest:
             return None
         return {"style": "new", "drama": rest, "date": date, "effect": effect,
-                "head": head, "tail": tail, "idx": idx, "region": region}
+                "head": head, "tail": tail, "idx": idx, "region": region,
+                "prefix": prefix}
 
     # 旧格式: 剧名-日期-类型-缩写-手法-序号
     dm = re.search(r"-(?P<date>\d{6})-", body)
@@ -136,7 +149,8 @@ def parse_stem(stem: str) -> dict | None:
     if not drama or not mid:
         return None
     return {"style": "old", "drama": drama, "date": dm.group("date"), "effect": "",
-            "head": mid, "tail": "", "mid": mid, "idx": idx, "region": region}
+            "head": mid, "tail": "", "mid": mid, "idx": idx, "region": region,
+            "prefix": prefix}
 
 
 def apply_manifest(manifest_path: Path, mapping: dict[str, str]) -> int:

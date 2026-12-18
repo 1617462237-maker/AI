@@ -144,12 +144,13 @@ def file_detail(uid, token):
     return d.get("data") or d.get("rows") or d
 
 
-def target_name(lib, upload_user):
+def target_name(lib, upload_user=None):
+    """2026-12-18 用户定：下载文件名用回素材库里视频自带的原名，不加上传人前缀。"""
     fname = lib.get("fileName") or ""
     ext = (lib.get("extendName") or "").lstrip(".")
     if ext and not fname.lower().endswith("." + ext.lower()):
         fname = fname + "." + ext
-    return "%s-%s" % (upload_user or "未知", fname)
+    return fname
 
 
 # ---------------- 下载 ----------------
@@ -250,19 +251,74 @@ def dedupe_window(out_root, days, apply=False):
 
 
 # ---------------- 主流程 ----------------
+def export_list(a, hits):
+    """导出消耗名单（纯数据，不碰素材）。支持 .csv / .xlsx。"""
+    days = []
+    d = dt.date.fromisoformat(a.start)
+    last = dt.date.fromisoformat(a.end)
+    while d <= last:
+        days.append(d.isoformat())
+        d += dt.timedelta(days=1)
+    header = (["序号", "上传人", "视频名", "fileId"] +
+              [x[5:].replace("-", ".") for x in days] +
+              ["%d天合计" % len(days), "峰值日"])
+    rows = []
+    for i, h in enumerate(hits, 1):
+        rows.append([i, h["uploadUser"], h["videoName"], h.get("fileId") or ""] +
+                    [round(h["days"].get(x, 0), 2) for x in days] +
+                    [h["total"], h["peakDay"][5:].replace("-", ".")])
+
+    path = os.path.abspath(a.export)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if path.lower().endswith((".xlsx", ".xls")):
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+        wb = Workbook()
+        ws0 = wb.active
+        ws0.title = "仅名称"
+        ws0.append(["素材名称"])
+        for r in rows:
+            ws0.append([r[2]])
+        ws0.column_dimensions["A"].width = 90
+        ws = wb.create_sheet("消耗名单")
+        ws.append(header)
+        for r in rows:
+            ws.append(r)
+        for c in ws[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor="4472C4")
+            c.alignment = Alignment(horizontal="center")
+        for i, w in enumerate([6, 12, 56, 14] + [11] * len(days) + [12, 10], 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        wb.save(path)
+    else:
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerows(rows)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", required=True)
     ap.add_argument("--end", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default=None, help="素材下载根目录；--list-only 时可不填")
     ap.add_argument("--threshold", type=float, default=100.0)
     ap.add_argument("--state", default="./ejcop_state_live.json")
     ap.add_argument("--token", default=None)
+    ap.add_argument("--list-only", action="store_true", help="只出消耗名单，不下素材（纯报表查询）")
+    ap.add_argument("--export", default=None, help="名单导出路径，支持 .csv / .xlsx")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--dedupe-apply", action="store_true", help="把窗口内同名重复的旧副本挪到 _重复")
     ap.add_argument("--manifest", default=None)
     a = ap.parse_args()
+    if not a.list_only and not a.out:
+        ap.error("--out 必填；只想看名单请加 --list-only")
 
     token = load_token(a)
     agg = collect(a.start, a.end, token)
@@ -279,10 +335,15 @@ def main():
     hits.sort(key=lambda x: -x["total"])
 
     print("窗口 %s ~ %s  命中 %d 条（合并消耗 >= %g）" % (a.start, a.end, len(hits), a.threshold))
-    for h in hits:
-        print("  %8.2f  %s  %s" % (h["total"], h["peakDay"][5:].replace("-", "."), h["videoName"]))
+    for i, h in enumerate(hits, 1):
+        print("  %2d  %9.2f  %s  %s  %s" % (i, h["total"], h["peakDay"][5:].replace("-", "."),
+                                            h["uploadUser"], h["videoName"]))
 
-    if a.dry_run:
+    if a.export:
+        export_list(a, hits)
+        print("名单: %s" % a.export)
+
+    if a.list_only or a.dry_run:
         return
 
     days_all = []

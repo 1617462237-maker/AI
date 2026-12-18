@@ -684,19 +684,30 @@ def extract_drama(filename: str) -> str:
     # 上传人-<32位哈希>
     if len(parts) == 2 and re.fullmatch(r"[0-9a-fA-F]{32}", parts[1]):
         return normalize_name(f"{parts[0]}-{parts[1][:8]}")
-    # 从第 2 段起找第一个日期段/衍生标记, 之前的都算剧名
+    # 2026-12-18: 下载文件名已去掉上传人前缀, 剧名从第 1 段起算；
+    # 若遇带上传人的旧素材(第 1 段后紧跟 8 位日期/衍生标记/已知手写上传人名), 跳过第 1 段。
+    start = 0
+    if len(parts) >= 2 and (_DATE_RE.match(parts[1]) or
+                            parts[1].startswith("视频裂变衍生") or
+                            parts[1].startswith("爆款衍生") or
+                            re.fullmatch(r"\d{8}", parts[1])):
+        # 第一段像“上传人”(2~4字纯中文/短英文名)才跳过，否则它就是剧名
+        if re.fullmatch(r"[\u4e00-\u9fff]{2,4}|[A-Za-z]{2,8}", parts[0]):
+            start = 1
+    # 找第一个日期段/衍生标记, 之前的都算剧名
     cut = None
-    for i, p in enumerate(parts[1:], 1):
+    for i, p in enumerate(parts[start:], start):
         if _DATE_RE.match(p) or p.startswith("视频裂变衍生") or p.startswith("爆款衍生"):
             cut = i
             break
-    if cut:
-        tokens = _strip_edge_noise(parts[1:cut])
+    if cut is not None and cut > start:
+        tokens = _strip_edge_noise(parts[start:cut])
         if tokens:
             return normalize_name("-".join(tokens))
-    # 无日期: 段数很少时整段当剧名(如 ADX-BS-01A), 否则取第一个有效段
-    tail = [p for p in parts[1:] if p.lower() not in _EDGE_NOISE]
-    if tail and (len(parts) <= 3 or (len(parts) <= 4 and all(len(t) <= 12 for t in tail))):
+    # 无日期: 段数很少时整段当剧名(如 ADX-BS-01A), 否则取第一段有效内容
+    tail = [p for p in parts[start:] if p.lower() not in _EDGE_NOISE]
+    if tail and (len(parts) - start <= 3 or
+                 (len(parts) - start <= 4 and all(len(t) <= 12 for t in tail))):
         return normalize_name(re.sub(r"\s*\(\d+\)$", "", "-".join(tail)))
     if tail:
         return normalize_name(re.sub(r"\s*\(\d+\)$", "", tail[0]))
