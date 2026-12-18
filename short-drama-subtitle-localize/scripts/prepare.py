@@ -709,7 +709,10 @@ def main():
     elif band:
         # ASR 兜底句没有文字框：仍按每句时间段打码，纵向收窄到字幕中心附近的窄带
         fth = 10
-        half = max(22, int((band[1] - band[0]) * 0.22))
+        # 固定 64px 半高 = 全高 64px。不能按 band 高度推算——原片无字幕时
+        # locate 的 band 是兜底大范围（07 号 358px），按 22% 算出来 156px，
+        # 一句字幕就糊掉 12% 画面。
+        half = 32
         for s in segs:
             regions.append(dict(x0=0, x1=W, y0=max(0, cy - half), y1=min(H, cy + half), feather=fth,
                                 **{"from": max(0, int(s["f0"]) - 2),
