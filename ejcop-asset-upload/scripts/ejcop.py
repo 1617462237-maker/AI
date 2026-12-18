@@ -217,15 +217,24 @@ def collect_local(local, ext):
 
 
 def close_upload_dialog():
-    api("(()=>{const d=document.querySelector('[data-testid=drive-dialog-upload]');"
-        "if(d&&d.offsetParent){const b=[...d.querySelectorAll('button')]"
-        ".find(x=>x.textContent.trim()==='取消');if(b)b.click();}return 'ok'})()")
-    time.sleep(0.4)
+    """关掉所有上传面板（新版面板在 DOM 里会残留多份）。"""
+    api("(()=>{let n=0;document.querySelectorAll('[data-testid=drive-dialog-upload]')"
+        ".forEach(d=>{const c=[...d.querySelectorAll('button')]"
+        ".find(x=>x.textContent.trim()==='取消');"
+        "if(c){c.click();n++;}else{const x=d.querySelector('.el-dialog__headerbtn');"
+        "if(x){x.click();n++;}}});return 'closed:'+n})()")
+    time.sleep(0.8)
 
 
 def at_target(target):
-    js = ("document.body.innerText.includes("
-          + json.dumps("上传到 " + target, ensure_ascii=False) + ")")
+    """判断当前目录是否就是目标目录（新版用 .drive-main-head 面包屑）。"""
+    js = ("(()=>{const h=document.querySelector('.drive-main-head');"
+          "if(h){const parts=h.innerText.split('\\n').map(s=>s.trim())"
+          ".filter(s=>s&&s!=='/');"
+          "if('/'+parts.join('/')===__T__)return true;}"
+          "return document.body.innerText.includes('上传到 '+__T__)"
+          "||document.body.innerText.includes('保存到 '+__T__);})()")
+    js = js.replace("__T__", json.dumps(target, ensure_ascii=False))
     return api(js) is True
 
 
@@ -248,20 +257,40 @@ def jump_to(target):
 
 
 def wait_upload_done(max_sec=900, step=8):
-    """轮询上传队列，直到没有排队中/上传中。"""
+    """轮询上传队列，直到没有排队中/上传中。
+
+    僵死任务（页面刷新后丢文件句柄、显示「本页未持有原文件」）不再无限等：
+    把它们计入失败并视为已结束。
+    """
     last = {}
+    prev = None
+    stall = 0
     for _ in range(max(1, max_sec // step)):
         time.sleep(step)
         st = api("(()=>{const t=document.body.innerText;"
                  "return JSON.stringify({"
                  "q:(t.match(/排队中/g)||[]).length,"
                  "u:(t.match(/上传中/g)||[]).length,"
-                 "f:(t.match(/上传失败|上传出错/g)||[]).length"
+                 "f:(t.match(/上传失败|上传出错/g)||[]).length,"
+                 "s:(t.match(/本页未持有原文件/g)||[]).length"
                  "})})()")
-        if isinstance(st, dict):
-            last = st
-            if not st.get("q") and not st.get("u"):
+        if not isinstance(st, dict):
+            continue
+        last = st
+        if not st.get("q") and not st.get("u"):
+            return last
+        if st.get("s"):
+            # 有僵死任务：队列不会自己动，直接收工，把僵死数计入失败
+            last["f"] = (last.get("f") or 0) + last.get("s", 0)
+            return last
+        cur = (st.get("q"), st.get("u"), st.get("f"))
+        if cur == prev:
+            stall += 1
+            if stall >= 12:  # 约 96 秒完全没变化，判定卡死
                 return last
+        else:
+            stall = 0
+            prev = cur
     return last
 
 
@@ -281,25 +310,71 @@ def cmd_upload(args):
     if not jump_to(args.target):
         die("path jump failed: " + args.target)
 
-    # 打开上传面板
-    call("click", {"selector": 'button[title^="上传到"]'})
-    time.sleep(0.8)
-    panel = api("document.querySelector('[data-testid=drive-dialog-upload]')?.innerText || ''")
-    if args.target not in str(panel):
+    # 打开上传面板：先清掉所有残留面板，再点工具栏上传按钮，等目标路径出现
+    close_upload_dialog()
+    panel_ok = False
+    for attempt in range(3):
+        api("(()=>{const b=[...document.querySelectorAll('button')]"
+            ".find(x=>((x.getAttribute('title')||'').startsWith('上传到'))"
+            "||x.getAttribute('aria-label')==='上传素材');"
+            "if(b)b.click();return 'ok'})()")
+        for _ in range(20):
+            time.sleep(0.5)
+            panel = api("(()=>{const ds=[...document.querySelectorAll('[data-testid=drive-dialog-upload]')]"
+                        ".filter(d=>d.getClientRects().length>0);"
+                        "if(!ds.length)return '';"
+                        "const d=ds[ds.length-1];"
+                        "const hasPick=!![...d.querySelectorAll('button')]"
+                        ".find(x=>x.textContent.trim()==='选择文件');"
+                        "d.setAttribute('data-up-panel','1');"
+                        "return (hasPick?'PICK|':'NOPICK|')+d.innerText})()")
+            if isinstance(panel, str) and panel.startswith("PICK|") \
+                    and args.target in panel:
+                panel_ok = True
+                break
+        if panel_ok:
+            break
         close_upload_dialog()
-        die("upload panel path mismatch. panel=%s" % str(panel)[:200])
+    if not panel_ok:
+        close_upload_dialog()
+        die("upload panel not ready / path mismatch for: " + args.target)
 
     up = call("upload_files", {
-        "selector": '[data-testid="drive-dialog-upload"] button:has-text("选择文件")',
+        "selector": '[data-up-panel="1"] button:has-text("选择文件")',
         "files": files,
     })
     if not up.get("ok"):
         close_upload_dialog()
         die("file injection failed: " + json.dumps(up, ensure_ascii=False)[:300])
 
+    # 新版面板选完文件不会自动开始，需要点「开始上传」
+    time.sleep(0.8)
+    started = api("(()=>{const d=document.querySelector('[data-up-panel=\"1\"]');"
+                  "if(!d)return 'no-panel';"
+                  "const b=[...d.querySelectorAll('button')]"
+                  ".find(x=>x.textContent.trim()==='开始上传');"
+                  "if(!b)return 'no-btn';"
+                  "if(b.disabled)return 'disabled';b.click();return 'clicked'})()")
+    if started == "disabled":
+        close_upload_dialog()
+        die("start upload button disabled (files not accepted)")
+    time.sleep(1.0)
+
     st = wait_upload_done(args.timeout)
+    queue_seen = bool(isinstance(st, dict) and (st.get("q") or st.get("u") or st.get("f")))
+    if not queue_seen:
+        # 队列刷新有延迟，也可能小文件瞬间传完；这里不判失败，交给 verify 定论
+        time.sleep(2)
+        st2 = api("(()=>{const t=document.body.innerText;return JSON.stringify({"
+                  "q:(t.match(/排队中/g)||[]).length,"
+                  "u:(t.match(/上传中/g)||[]).length,"
+                  "f:(t.match(/上传失败|上传出错/g)||[]).length})})()")
+        if isinstance(st2, dict) and (st2.get("q") or st2.get("u") or st2.get("f")):
+            st = wait_upload_done(args.timeout)
+            queue_seen = True
     print(json.dumps({"ok": True, "injected": len(files), "target": args.target,
-                      "state": st}, ensure_ascii=False, indent=2))
+                      "started": started, "queue_seen": queue_seen, "state": st},
+                     ensure_ascii=False, indent=2))
 
 
 # ---------------- verify ----------------

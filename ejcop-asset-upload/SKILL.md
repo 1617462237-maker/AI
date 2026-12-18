@@ -29,7 +29,7 @@ agent_created: true
 3. 打开素材库：`goto {"url":"https://adinte.ejcop.com/asset/drive","wait":"domcontentloaded"}`
 4. `browser_agent.py` 必须支持 `upload_files` 方法（点击按钮并注入本地文件）。若 `call upload_files` 报 unknown method，按 `references/browser-agent-patch.md` 补上。
 
-登录态过期时，让用户在那个浏览器窗口里手动登录一次，不索取也不代填账号密码。
+登录态排障顺序（2026-12-17 补，2026-12-18 加一条）：`logged_in=false` 先别急着叫人登录——① 若页面停在别的域名（`ec.adsl.cn`、`/tiktok/report/dashboard`、`/login`），**再 `goto` 一次素材库**，launch 后第一次跳转常是过渡页，第二次才落位，别急着判掉登录；② 仍判未登录就用 `call close` 关掉浏览器、再 `launch` 同一 profile，cookie 会重新加载，多数情况可恢复；③ 只有 cookie 里确实没有 `International-Admin-Token` 时才让用户在那个浏览器窗口手动登录一次，不索取也不代填账号密码。
 
 ## 输入
 
@@ -92,6 +92,8 @@ python scripts/ejcop.py renamedramas --parent "/海外漫剧/成材明星组/261
 
 ### 第 1 步 逐个解析目标目录
 
+先 `ls <父目录> --dirs-only` 把同级目录列出来，再做模糊比对：站上目录常和本地剧名中英顺序颠倒（本地 `The Knife...这位厨师惊艳全场` ↔ 站上 `这位厨师惊艳全场The Knife...`），也可能英文名多个逗号/单词（`Stop Pretending, You Slut, the Boy Is Mine`）。中文核心词或英文核心词任一命中即可认定，两边都对不上就问用户，**不要新建目录、不要猜**。
+
 ```bash
 python scripts/ejcop.py dirid "/海外漫剧/成材明星组/261208/二轮剧6部/她知道答案/国外"
 ```
@@ -106,8 +108,11 @@ python scripts/ejcop.py upload \
   --local "C:/苏月圆/0海外/小独家/12.08/00导出/她知道答案"
 ```
 
-脚本内部顺序：切目录 → 打开上传面板 → 校验面板路径 → 注入文件 → 轮询队列清零。
+脚本内部顺序：切目录 → 打开上传面板 → 校验面板路径 → 注入文件 → **点「开始上传」** → 轮询队列清零。
 `state.q`、`state.u` 都为 0 表示队列走完；`state.f` 大于 0 表示有失败，需要补传。
+
+新版面板（2026-12 之后）选完文件**不会自动开始**，必须点面板里的「开始上传」；脚本已处理。
+上传是否成功**以 `verify` 为准**：小文件可能几秒传完，队列计数看漏了不代表失败。
 
 一次只跑一个剧，不要并发（同一浏览器会话不能并行操作）。
 
@@ -153,8 +158,9 @@ python scripts/ejcop.py move \
   `MSYS_NO_PATHCONV=1 python scripts/ejcop.py dirid "/海外漫剧/..."`
 - 列表接口 `pageSize=200` 会返回 500，固定用 `pageSize=100` 并翻页。
 - 文件名不含扩展名，扩展名在 `extendName` 字段；核验时按「去扩展名」比对。
-- 路径跳转是异步的，必须等 2.5 秒后再检测 `上传到 <目标>` 文本，否则误判失败。
-- 上传对话框不关会残留并串路径，每轮开始前先关闭。
+- 路径跳转是异步的，必须等 2.5 秒后再检测目标路径，否则误判失败；新版页面路径在 `.drive-main-head` 面包屑里，面板文案是「保存到」不是「上传到」。
+- 上传对话框不关会残留并串路径，每轮开始前先关闭；页面刷新后残留面板会显示「本页未持有原文件」，这类僵死任务会让队列永远显示「上传中」，必须刷新页面清掉，否则脚本一直等。
+- 判断面板是否可见别用 `offsetParent`（fixed 定位恒为 null），用 `getClientRects().length`。
 - 目录 ID 字段是 `userFileId`（不是 `id`）。
 - 鉴权：cookies 里的 `International-Admin-Token`，同时作为请求头发送同名头和 `Authorization: Bearer <token>`。
 - 服务进程会被清理；`session` 报连不上时先重启 serve，再 launch 恢复登录态（profile 已存）。
