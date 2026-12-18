@@ -57,8 +57,12 @@ def main():
     ap.add_argument("--work-root", required=True, help="批次目录（下含 workdir/<lang>/<ep>/config.resolved.json）")
     ap.add_argument("--lang", default="th")
     a = ap.parse_args()
+    # 兼容两种 workdir 结构：workdir/<lang>/<ep>/ 与扁平 workdir/<tag>/
     pat = os.path.join(a.work_root, "workdir", a.lang, "*", "config.resolved.json")
     files = sorted(glob.glob(pat))
+    if not files:
+        pat = os.path.join(a.work_root, "workdir", "*", "config.resolved.json")
+        files = sorted(glob.glob(pat))
     if not files:
         raise SystemExit(f"没找到 config.resolved.json: {pat}")
     rows = [audit(f) for f in files]

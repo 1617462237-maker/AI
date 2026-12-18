@@ -87,7 +87,12 @@ def main():
             nums = re.findall(r"\d+", stem)
             m = re.match(r"(\d+)", nums[-1]) if nums else None
         ep = f"-{m.group(1).zfill(2)}" if m else ""
+    tpl = naming.get("template")   # 例如 "...-泰语{variant}.mp4"，{variant} 配音版为空、原配音版为 "-原配音"
+
     def out_name(variant_zh):
+        if tpl:
+            suffix = "" if variant_zh == prof["dub_zh"] else "-" + variant_zh
+            return tpl.replace("{variant}", suffix)
         return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{lang_label}{ep}.mp4"
 
     outputs = {}

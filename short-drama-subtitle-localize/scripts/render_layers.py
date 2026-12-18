@@ -13,17 +13,49 @@ async (job) => {
   const ctx = c.getContext('2d');
   let size = job.size;
   ctx.font = job.weight + ' ' + size + 'px "' + job.font + '"';
-  while (job.maxW && ctx.measureText(job.text).width + job.stroke > job.maxW && size > 14) {
-    size -= 0.5; ctx.font = job.weight + ' ' + size + 'px "' + job.font + '"';
-  }
+  // 字号固定，不因文本长而缩小（缩到 14px 根本看不清）。超宽改为换行，
+  // 最多 2 行，仍放不下才截断——用户明确要求"字号别变小"。
+  const MAXLINES = 2;
+  const wrapText = (text) => {
+    if (!job.maxW || ctx.measureText(text).width + job.stroke <= job.maxW) return [text];
+    const lines = [];
+    let cur = '';
+    const push = () => { if (cur) { lines.push(cur); cur = ''; } };
+    for (const w of text.split(' ')) {
+      const t = cur ? cur + ' ' + w : w;
+      if (ctx.measureText(t).width + job.stroke <= job.maxW) { cur = t; continue; }
+      push();
+      if (ctx.measureText(w).width + job.stroke > job.maxW) {
+        let seg = '';
+        for (const ch of w) {
+          if (ctx.measureText(seg + ch).width + job.stroke > job.maxW) { lines.push(seg); seg = ch; }
+          else seg += ch;
+        }
+        cur = seg;
+      } else { cur = w; }
+    }
+    push();
+    if (lines.length > MAXLINES) {
+      lines.length = MAXLINES;
+      let last = lines[MAXLINES - 1];
+      while (last.length > 1 && ctx.measureText(last + '…').width + job.stroke > job.maxW) last = last.slice(0, -1);
+      lines[MAXLINES - 1] = last + '…';
+    }
+    return lines;
+  };
+  const lines = wrapText(job.text);
+  const lh = size * 1.22;
   const draw = (cx, cy) => {
     ctx.clearRect(0, 0, job.W, job.H);
     ctx.font = job.weight + ' ' + size + 'px "' + job.font + '"';
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.lineJoin = 'round'; ctx.miterLimit = 2;
-    if (job.stroke > 0) { ctx.lineWidth = job.stroke; ctx.strokeStyle = job.strokeColor; ctx.strokeText(job.text, cx, cy); }
-    ctx.fillStyle = job.fillColor; ctx.fillText(job.text, cx, cy);
+    lines.forEach((ln, i) => {
+      const y = cy + (i - (lines.length - 1) / 2) * lh;
+      if (job.stroke > 0) { ctx.lineWidth = job.stroke; ctx.strokeStyle = job.strokeColor; ctx.strokeText(ln, cx, y); }
+      ctx.fillStyle = job.fillColor; ctx.fillText(ln, cx, y);
+    });
   };
+
   draw(job.W / 2, job.H / 2);
   const d = ctx.getImageData(0, 0, job.W, job.H).data;
   let x0 = job.W, x1 = -1, y0 = job.H, y1 = -1;

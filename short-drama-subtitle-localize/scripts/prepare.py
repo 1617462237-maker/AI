@@ -703,8 +703,8 @@ def main():
             else:
                 x0, x1, y0, y1 = 0, W, max(0, cy - 40), min(H, cy + 40)
             regions.append(dict(x0=x0, x1=x1, y0=y0, y1=y1, feather=6,
-                                **{"from": max(0, int(s["f0"]) - 2),
-                                   "to": min(info["frames"] - 1, int(s["last"]) + 5),
+                                **{"from": max(0, int(s["f0"]) - 13),
+                                   "to": min(info["frames"] - 1, int(s["last"]) + 13),
                                    "note": "字幕:" + str(s["text"])[:14]}))
     elif band:
         # ASR 兜底句没有文字框：仍按每句时间段打码，纵向收窄到字幕中心附近的窄带
@@ -715,8 +715,8 @@ def main():
         half = 32
         for s in segs:
             regions.append(dict(x0=0, x1=W, y0=max(0, cy - half), y1=min(H, cy + half), feather=fth,
-                                **{"from": max(0, int(s["f0"]) - 2),
-                                   "to": min(info["frames"] - 1, int(s["last"]) + 5),
+                                **{"from": max(0, int(s["f0"]) - 13),
+                                   "to": min(info["frames"] - 1, int(s["last"]) + 13),
                                    "note": "字幕(ASR):" + str(s["text"])[:12]}))
     e = 10
     for o in layout.get("overlays", []):

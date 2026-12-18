@@ -291,7 +291,11 @@ def main():
             # 仍有句子压到下一句开口 → 与下一句合并为一条再重排
             bad_i = -1
             for i in range(len(work) - 1):
-                if fitted[i]["start"] + fitted[i]["dur"] > fitted[i + 1]["start"] - 0.04:
+                # 只在下句几乎紧接着开口时才合并。原来只要超出 0.04s 就合并，
+                # 导致"一句配音盖住两段对话"，听感像配错了人（用户 2026-12-18 反馈）。
+                # 允许本句最多压到下一句开口后 0.15s（自然对话本来就有轻微重叠）。
+                nxt_on = work[i + 1]["f0"] / fps
+                if fitted[i]["start"] + fitted[i]["dur"] > nxt_on + 0.15:
                     bad_i = i
                     break
             if bad_i < 0:
