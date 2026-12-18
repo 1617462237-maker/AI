@@ -100,7 +100,7 @@ python <skill>/scripts/make_summary.py --root "…/裂变导出" --mapping mappi
   --out "26MMDD裂变素材名称汇总.xlsx"
 ```
 
-三个 sheet：`剧名汇总`（序号/英文·原名/中文名/语言/视频数/国内/国外/原文件夹名/匹配）、`中英文清单`、`全部视频文件`（所属剧名/文件名/手法/序号/地区）。语言取飞书「语种」，`西语` 自动转「西班牙语」。依赖 `openpyxl`（缺就先 `python -m pip install openpyxl`）。
+三个 sheet：`剧名汇总`（序号/英文·原名/中文名/语言/视频数/国内/国外/原文件夹名/匹配）、`中英文清单`、`全部视频文件`（所属剧名/文件名/手法/序号/地区）。语言取飞书「语种」，`西语` 自动转「西班牙语」。依赖 `openpyxl`，缺就装：`python -m pip install openpyxl`——**要用运行脚本的同一个解释器**（本机 PATH 的 python 与 WorkBuddy 内置 env 可能是两个，装错地方会继续报 ModuleNotFoundError）。
 
 落点放工作区，不要塞进交付目录；生成后 `present_files` 给用户看。
 
