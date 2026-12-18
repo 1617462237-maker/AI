@@ -504,49 +504,60 @@ def assign_voices(src, segs, fps, work=None):
     if not known:
         return ["female"] * len(segs), []
 
-    # 单说话人检验：全片音高落在不到一个八度内 = 同一人（解说/旁白）。
-    # 短句上 pyin 会出八度误差（107 vs 214），所以用 10~90 分位比值 < 2.0 判单说话人，
-    # 直接取中位数定音色，避免同一人被拆成男女混用。
+    # 1) 八度校正：短句上 pyin 常把 220Hz 测成 110Hz（差一个八度）。
+    #    相对中位数偏离超过 ~1.7 倍的拉回一个八度，否则后面分角色会被测量误差带偏。
+    _m0 = float(np.median(known))
+    fixed = []
+    for v in vals:
+        if v:
+            r = v / _m0
+            if r < 0.58:
+                v = v * 2
+            elif r > 1.72:
+                v = v / 2
+        fixed.append(v)
+    known = [v for v in fixed if v]
+    med = float(np.median(known))
+
+    # 2) 单说话人检验：只有音高高度集中才是同一人（解说/旁白）。
+    #    原来阈值 2.0 太宽——真实男女对话(120 vs 220)的 10~90 分位比值只有 1.5~1.8，
+    #    会被整条吞成单人音色（261218 批次 26 条里 20 条因此只剩一种音色）。
+    #    改为 1.35：波动 <35% 才算同一人。
     lo, hi = float(np.percentile(known, 10)), float(np.percentile(known, 90))
-    if len(segs) < 3 or hi / max(lo, 1.0) < 2.0:
-        med = float(np.median(known))
+    if len(segs) < 3 or hi / max(lo, 1.0) < 1.35:
         role = "male" if med < 150 else ("child" if med > 250 else "female")
         clusters = [dict(items=list(range(len(segs))), med=med, role=role)]
-        print("VOICES f0:", [round(v) if v else None for v in vals],
+        print("VOICES f0:", [round(v) if v else None for v in fixed],
               "SINGLE-SPEAKER med=", round(med), "->", role)
         return [role] * len(segs), clusters
 
-    # 1D 音高聚类：按音高排序，与已有簇中心相差超过 RATIO 则新建簇
-    RATIO = 1.23
-    idx = sorted(range(len(vals)), key=lambda i: (vals[i] is None, vals[i] or 0))
-    clusters = []
+    # 3) 多角色：按相对中位数的比值分档（比绝对 150/250 稳，不受整片音区偏移影响）
+    print("VOICES f0:", [round(v) if v else None for v in fixed],
+          "MULTI med=", round(med), "disp=", round(hi / max(lo, 1.0), 2))
+    # 先按绝对音区定"基准角色"，再用相对比值分叉。
+    # 纯相对分档在"全片偏高音/偏低音"时会整片判错——05 号全片 309/315Hz（童声）
+    # 被当成女声基准，177Hz 的成人反而判成男声。
+    idx = sorted(range(len(fixed)), key=lambda i: (fixed[i] is None, fixed[i] or 0))
+    roles = ["female"] * len(segs)
     for i in idx:
-        v = vals[i]
+        v = fixed[i]
         if v is None:
             continue
-        placed = False
-        for c in clusters:
-            if max(v, c["med"]) / max(min(v, c["med"]), 1e-6) <= RATIO:
-                c["items"].append(i)
-                c["med"] = float(np.median([vals[j] for j in c["items"]]))
-                placed = True
-                break
-        if not placed:
-            clusters.append(dict(items=[i], med=v))
-    clusters.sort(key=lambda c: c["med"])
-
-    # 每簇按簇中心定角色（全簇统一一个音色），同簇所有句子共用
-    for c in clusters:
-        med = c["med"]
-        c["role"] = "male" if med < 150 else ("child" if med > 250 else "female")
-    roles = ["female"] * len(segs)
-    for c in clusters:
-        for i in c["items"]:
-            roles[i] = c["role"]
-
-    print("VOICES f0:", [round(v) if v else None for v in vals],
-          "clusters:", [dict(med=round(c["med"]), role=c["role"], n=len(c["items"])) for c in clusters],
-          "->", roles)
+        r = v / med
+        if med > 265:              # 童声区：基准 child，明显偏低是成人
+            roles[i] = "child" if r > 0.78 else ("male" if r < 0.55 else "female")
+        elif med < 145:            # 男声区：基准 male
+            roles[i] = "male" if r < 1.55 else "female"
+        else:                      # 女声区（常态）
+            roles[i] = "male" if r < 0.80 else ("child" if r > 1.22 else "female")
+    clusters = []
+    for role in ("male", "female", "child"):
+        items = [i for i, rr in enumerate(roles) if rr == role]
+        if items:
+            # 有些句子基频测不出（None），默认落进 female 簇，算中位数时必须排除，
+            # 否则 np.median 对 None 抛 TypeError（08 号实测崩溃）
+            _cv = [fixed[i] for i in items if fixed[i] is not None]
+            clusters.append(dict(items=items, med=float(np.median(_cv)) if _cv else med, role=role))
     return roles, clusters
 
 def main():
@@ -598,6 +609,44 @@ def main():
         segs = asr_segments(norm_path, work, layout["video"]["fps"], layout["video"]["frames"])
         json.dump(dict(segments=segs, extra_boxes=band_extra),
                   open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    elif base.get("asr_crosscheck", True):
+        # ASR 交叉校验：字幕是花字/低对比度时 OCR 会漏句（实测 261218 的 15 号
+        # 只有 3 句、实际对白 8 句，漏掉的 5 句完全没配音）。
+        # ASR 段数明显多于 OCR 句数（>=1.6 倍）时，把时间不重叠的段补进来。
+        try:
+            _fps = layout["video"]["fps"]
+            _asr = asr_segments(norm_path, work, _fps, layout["video"]["frames"])
+            if len(_asr) >= len(segs) * 1.6:
+                # 两种情况都要处理：
+                # a) 时间空隙里漏掉的句子 → 直接补
+                # b) 原片字幕是"长条字幕"（一条字幕盖住 4~5 句对白，跨度 >2.5s）→
+                #    用 ASR 的细分段替换它，否则配音只会念第一条，后面全丢
+                new_segs = []
+                replaced = 0
+                for x in segs:
+                    span = (x["last"] - x["f0"]) / _fps
+                    inner = [a for a in _asr
+                             if a["f0"] >= x["f0"] - 5 and a["last"] <= x["last"] + 5]
+                    if span > 2.5 and len(inner) >= 2:
+                        for a_s in inner:
+                            a_c = dict(a_s)
+                            a_c["bbox"] = x.get("bbox") or [0, 0, 0, 0]   # 继承打码区
+                            new_segs.append(a_c)
+                        replaced += 1
+                    else:
+                        new_segs.append(x)
+                add = []
+                for a_s in _asr:
+                    if not any(a_s["f0"] <= y["last"] and a_s["last"] >= y["f0"] for y in new_segs):
+                        add.append(a_s)
+                if replaced or add:
+                    print(f"ASR 交叉校验：替换长字幕 {replaced} 条、补漏 {len(add)} 句"
+                          f"（OCR {len(segs)} 句 / ASR {len(_asr)} 段 → 最终 {len(new_segs)+len(add)} 句）", flush=True)
+                    segs = sorted(new_segs + add, key=lambda x: x["f0"])
+                    json.dump(dict(segments=segs, extra_boxes=band_extra),
+                              open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        except Exception as _e:
+            print(f"[警告] ASR 交叉校验失败（主流程继续）: {type(_e).__name__}", flush=True)
 
     _t("band_ocr")
     # 4) 翻译
