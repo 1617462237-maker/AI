@@ -394,6 +394,10 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
     else:
         vsrc = "[0:v]"
 
+    # 2026-12-18 用户要求尺寸"定死" 720x1280。链尾再兜一次归一:
+    # 前面 zoom/noise/unsharp/eq 任何一步若改动帧尺寸或写回补偿 SAR, 这里全部纠正回来。
+    # 之前的坑: 链尾只 setsar=1, 像素尺寸没锁; 一旦某手法把帧改成非 720x1280, 成片就漏出去了。
+    vfs.append(SIZE_NORMALIZE)
     vchain = ",".join(vfs)
     fc.append(f"{vsrc}{vchain},setsar=1,format=yuv420p[vout]" if vchain
               else f"{vsrc}setsar=1,format=yuv420p[vout]")
@@ -450,6 +454,8 @@ def build_command(src: Path, dst: Path, plan: dict[str, Any], info: dict[str, An
     else:
         cmd += ["-an"]
     cmd += [
+        # -s 在编码器层再锁一次尺寸: 即使滤镜链被改坏, 解码器输出也会被硬缩放到 720x1280
+        "-s", f"{TARGET_W}x{TARGET_H}",
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
         "-c:a", "aac", "-b:a", "160k" if info["has_audio"] else "0",
         "-movflags", "+faststart", "-pix_fmt", "yuv420p", str(dst),
@@ -471,14 +477,40 @@ def collect_inputs(raw: list[str], recursive: bool) -> list[Path]:
     return sorted(set(out))
 
 
+def probe_size(p: Path) -> tuple[int, int, str]:
+    """读视频首路流的 宽/高/SAR。失败返回 (0, 0, '')。"""
+    try:
+        cp = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                  "-show_entries", "stream=width,height,sample_aspect_ratio",
+                  "-of", "csv=p=0", str(p)], capture=True, check=False)
+        parts = (cp.stdout or "").strip().split(",")
+        if len(parts) < 2:
+            return 0, 0, ""
+        return (int(parts[0]), int(parts[1]),
+                parts[2].strip() if len(parts) > 2 else "")
+    except Exception:  # noqa: BLE001
+        return 0, 0, ""
+
+
+def is_size_ok(p: Path) -> bool:
+    """成片尺寸硬校验: 必须 720x1280 且 SAR=1:1。
+
+    2026-12-18 用户定: 尺寸是死规矩, 不合格的成片一律当失败处理, 不能混进交付目录。
+    """
+    w, h, sar = probe_size(p)
+    return (w, h) == (TARGET_W, TARGET_H) and sar in ("1:1", "0:1", "N/A", "")
+
+
 def is_valid_video(p: Path) -> bool:
-    """文件存在且 ffprobe 能读出时长, 才算有效成品(用于断点续跑跳过)。"""
+    """文件存在、ffprobe 能读出时长、且尺寸合规, 才算有效成品(用于断点续跑跳过)。"""
     if not p.exists() or p.stat().st_size == 0:
         return False
     try:
         cp = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                   "-of", "csv=p=0", str(p)], capture=True, check=False)
-        return cp.returncode == 0 and bool((cp.stdout or "").strip())
+        if not (cp.returncode == 0 and bool((cp.stdout or "").strip())):
+            return False
+        return is_size_ok(p)
     except Exception:  # noqa: BLE001
         return False
 
@@ -577,6 +609,18 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
             cp = run(cmd, capture=True, check=False)
             if cp.returncode != 0:
                 print(f"[失败] {targets[0].name}: {cp.stderr.strip()[-500:]}", file=sys.stderr)
+                continue
+            # 2026-12-18 尺寸硬校验: 生成后立刻核 720x1280 + SAR 1:1, 不合格直接删掉算失败
+            # 注意顺序: 先核主成品, 通过后再复制到其它地区, 否则会读到还没复制出来的空文件
+            if not is_size_ok(targets[0]):
+                w, h, sar = probe_size(targets[0])
+                print(f"[尺寸不合格] {targets[0].name}: {w}x{h} SAR={sar or '?'} "
+                      f"(要求 {TARGET_W}x{TARGET_H} SAR=1:1), 已删除", file=sys.stderr)
+                for t in targets:
+                    try:
+                        t.unlink()
+                    except OSError:
+                        pass
                 continue
             for t in targets[1:]:
                 shutil.copy2(targets[0], t)
