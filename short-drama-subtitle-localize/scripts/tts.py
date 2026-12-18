@@ -22,8 +22,11 @@ def synth_all(jobs, cache_dir):
     """jobs: [(key, text, voice, rate, pitch)] pitch 可选（童声用 +Hz）"""
     os.makedirs(cache_dir, exist_ok=True)
     async def run():
-        # 并发合成（原来逐句串行，14 句要 10~100 秒，网络一抖就拖死整条）
-        sem = asyncio.Semaphore(4)
+        # 并发合成。并发数受 edge-tts 限流约束：多进程批量时若每个进程都开 4，
+        # 请求总量翻倍会被微软限流，单条 tts 从 30s 涨到 220s+（实测）。
+        # 默认 2，可用 TTS_CONCURRENCY 覆盖。
+        conc = max(1, int(os.environ.get("TTS_CONCURRENCY", "2")))
+        sem = asyncio.Semaphore(conc)
 
         async def one(job):
             key, text, voice, rate = job[:4]

@@ -261,14 +261,17 @@ def band_ocr(src, band, fps, n, out_json, step=8):
     return segs
 
 
-def auto_leftover(src, regions, info, W, H, samples=20):
-    """自动补漏：全帧稀疏 OCR 找字幕带/CTA/贴片之外的文字（场景招牌、手机屏、水印），
-    直接生成打码区，替代人工逐条扫。只在多个抽样帧稳定出现（或高置信度）才收，
-    避免把画面纹理/打码残影误判成文字。"""
+def auto_leftover(src, regions, info, W, H, samples=0):
+    """自动补漏：全帧 OCR 找字幕带/CTA/贴片之外的文字（场景招牌、手机屏、水印、片尾卡），
+    直接生成打码区，替代人工逐条扫。
+
+    采样密度是关键：以前全片只抽 20 帧（step≈23），只出现十几帧的场景文字
+    （角色名标签、手机屏、片尾广告卡）会落在采样空隙里漏掉——实测 26 条里有 8 条漏码。
+    现在默认每 8 帧一帧（与 band_ocr 同步），GPU 下 473 帧也只有 59 次 OCR ≈ 4 秒。"""
     import cv2
     ocr = get_ocr()
     n = info["frames"]
-    step = max(1, n // samples)
+    step = 8 if not samples else max(1, n // samples)
 
     def ov(b, r):
         x0 = max(b[0], r["x0"]); x1 = min(b[2], r["x1"])
@@ -657,7 +660,7 @@ def main():
     # 自动补漏：全帧稀疏 OCR 找场景内文字（字幕带/CTA/贴片之外），替代人工逐条扫
     if base.get("auto_extra", True):
         regions.extend(auto_leftover(norm_path, regions, info, W, H,
-                                     samples=int(base.get("auto_extra_samples", 20))))
+                                     samples=int(base.get("auto_extra_samples", 0))))
 
     # 按原片每句音高判定说话人：男(<145Hz) / 女(145-225Hz) / 童声(>225Hz)。
     # 先逐句算基频，再用整体分布校正阈值，避免整片女声被误判成童声。
