@@ -3,7 +3,7 @@
 只处理固定字幕带，不再全片 OCR；每条有自己的 layout。"""
 import argparse, concurrent.futures, glob, json, os, re, subprocess, sys, time, urllib.request
 import numpy as np
-from common import get_ocr
+from common import get_ocr, probe_video
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -542,7 +542,15 @@ def main():
     def _t(msg):
         print(f"[profile] {msg}: {time.time()-_T0:.1f}s", flush=True)
     norm_path = os.path.join(work, "normalized.mp4")
-    if not os.path.exists(norm_path):
+    need_norm = not os.path.exists(norm_path)
+    if not need_norm:
+        # 已存在也要验尺寸：旧批次残留的 normalized.mp4 可能是 576x1024 / 854x480 等
+        # 非常规尺寸，直接复用会让后续按错误尺寸定位打码、compose 报错中断
+        _ni = probe_video(norm_path)
+        if (_ni["width"], _ni["height"]) not in ((720, 1280), (1280, 720)):
+            print(f"[归一化] 已有 normalized.mp4 尺寸 {_ni['width']}x{_ni['height']} 不合规，重新生成", flush=True)
+            need_norm = True
+    if need_norm:
         call("normalize.py", "--src", src, "--out", norm_path,
              "--fps", base.get("fps", 25))
 
