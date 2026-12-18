@@ -172,7 +172,10 @@ def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir, p
     rate_used, atempo_used = rate0, 1.0
     if target_dur > 0.2 and d0 > target_dur * 1.04:   # 配音偏长才压缩；偏短不拉长（窗口可能含静音/音效，保持自然语速）
         need = (1 + rate0 / 100.0) * (d0 / target_dur)
-        r1 = int(np.clip(round((need - 1) * 100), -30, 80))
+        # 语速上限 +60%（1.6 倍）。再快泰语听不清——超过就别硬压，
+        # 交给下面"相邻句合并"把窗口变大、语速自然回落（2026-12-18 实测：
+        # 上限 80 时 257 句撞顶，成片语速像机关枪）
+        r1 = int(np.clip(round((need - 1) * 100), -30, 55))
         if abs(r1 - rate0) >= 4:
             # 需要新语速：重新合成（走缓存）
             jobs = [(key + "_r", text, voice, r1, pitch)]
@@ -188,7 +191,7 @@ def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir, p
     # atempo 精修（用临时文件 + os.replace 覆盖，不删文件）
     final_tmp = wav + ".fit.wav"
     if target_dur > 0.2:
-        tempo = float(np.clip(d0 / target_dur, 1.0, 1.30))
+        tempo = float(np.clip(d0 / target_dur, 1.0, 1.15))
         if abs(tempo - 1.0) > 0.025:
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", tmp_wav, "-af", f"atempo={tempo:.4f}",
                             "-ar", str(SR), "-ac", "1", "-c:a", "pcm_s16le", final_tmp], check=True)
@@ -273,7 +276,9 @@ def main():
                 next_on = targets[i + 1][0] if i + 1 < len(work) else duration - 0.05
                 allowed = max(0.25, next_on - 0.05 - t_s)
                 if dur > allowed + 0.01:
-                    extra = min(max_line_tempo, dur / allowed)
+                    # 总加速上限 1.12：fit_line_wav 里已经乘过一次 atempo，
+                    # 这里再乘会叠加（1.15×1.15=1.32，再配 rate 60% 就是 2 倍语速）
+                    extra = min(1.12 / max(1.0, atempo_used), max_line_tempo, dur / allowed)
                     if extra > 1.01:
                         tmp = wav + ".tmp.wav"
                         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", wav, "-af", f"atempo={extra:.4f}",

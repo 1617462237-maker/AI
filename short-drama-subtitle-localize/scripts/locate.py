@@ -98,15 +98,21 @@ def main():
              max(x[2] for x in boxes), max(x[3] for x in boxes)]
         cy = (b[1] + b[3]) / 2
         bh = b[3] - b[1]; bw = b[2] - b[0]
+        # 底部条带是常驻免责声明/水印（"内容由AI生成…""请勿模仿"），不是字幕。
+        # 它全片出现、次数永远最多，不排除就会被当成字幕主簇——实测 14 号因此
+        # 把 subtitle_center 定到 y1187（声明处），真字幕(y778-828)反被当场景文字糊掉。
+        # 竖屏留最后 90px，横屏留最后 40px（横屏字幕常在 0.89H，不能切太狠）。
+        bottom_cut = H - (90 if H > W else 40)
+        is_bottom_strip = b[3] > bottom_cut
         # 画面中下部的宽文字块优先当字幕（即使采样里只出现 1-2 种文本）
-        in_sub_zone = 0.42 * H <= cy <= 0.95 * H and bh <= 0.25 * H and bw >= 0.15 * W and b[0] < 0.30 * W and b[2] > 0.70 * W
-        is_dialogue = in_sub_zone or (len(uniq) >= 2 and 0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and bw >= 0.14 * W)
+        in_sub_zone = (not is_bottom_strip) and 0.42 * H <= cy <= 0.95 * H and bh <= 0.25 * H and bw >= 0.15 * W and b[0] < 0.30 * W and b[2] > 0.70 * W
+        is_dialogue = in_sub_zone or (not is_bottom_strip and len(uniq) >= 2 and 0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and bw >= 0.14 * W)
         static = (not is_dialogue and len(uniq) <= 2 and occ >= max(2, 0.06 * len(picks)))
         if static or (occ >= max(2, 0.06 * len(picks)) and not is_dialogue):
             best = max(set(texts), key=texts.count)
             overlays.append(dict(bbox=b, text=best, first_frame=min(frames), last_frame=max(frames),
                                  occurrences=occ, n_uniq=len(uniq)))
-        elif is_dialogue or (0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and occ >= 2):
+        elif is_dialogue or (not is_bottom_strip and 0.36 * H <= cy <= 0.95 * H and bh <= 0.24 * H and occ >= 2):
             dyn_lower.append(dict(bbox=b, occ=occ, n_uniq=len(uniq)))
 
     band = None

@@ -109,6 +109,12 @@ def band_ocr(src, band, fps, n, out_json, step=8):
                 continue
             if (bb[2] - bb[0]) < 0.15 * W0:
                 continue
+            # 单行字幕的框高只有 50~70px（44px 字号 + 描边）。框高 >110px 说明
+            # OCR 把画面里一整块多行文字（字幕+剧名+告示/奖状）合并成一个框了，
+            # 当真字幕会让打码区覆盖大半个画面（实测 18/14 号糊了 25%~55% 画面）。
+            # 这类大块不收进字幕，交给 scan_all_text 按实际文字逐块打码。
+            if (bb[3] - bb[1]) > 110:
+                continue
             rows_.append(dict(text=txt, conf=float(it[2]), bbox=bb))
         if not rows_:
             return None, []
@@ -117,7 +123,22 @@ def band_ocr(src, band, fps, n, out_json, step=8):
         if not pool:
             return None, []
         pool.sort(key=lambda r: r["bbox"][1])
+        # 关键：同一个字幕带里可能同时有字幕、底部剧名、水印。全拼进 pool 后
+        # bbox 取 union 会把 60px 的字幕撑到 368~766px（实测 18/14 号糊掉半个画面）。
+        # 以最靠近字幕带中心的行为锚，只收锚附近的相邻行（覆盖两行字幕），
+        # 远处的行（剧名/水印）留给 scan_all_text 单独处理。
+        if len(pool) > 1:
+            band_cy = (y0 + y1) / 2
+            pool.sort(key=lambda r: abs((r["bbox"][1] + r["bbox"][3]) / 2 - band_cy))
+            anchor = (pool[0]["bbox"][1] + pool[0]["bbox"][3]) / 2
+            pool = [r for r in pool
+                    if abs((r["bbox"][1] + r["bbox"][3]) / 2 - anchor) < 90]
+            pool.sort(key=lambda r: r["bbox"][1])
         text = "".join(r["text"] for r in pool)
+        # 整行是《剧名》的不是台词（片头/片尾剧名标签），当场景文字交给 scan 打码
+        t_strip = re.sub(r"^[《\s]+|[》\s]+$", "", text)
+        if text.startswith("《") and text.endswith("》") and 4 <= len(t_strip) <= 40:
+            return None, []
         bbox = [min(r["bbox"][0] for r in pool), min(r["bbox"][1] for r in pool),
                 max(r["bbox"][2] for r in pool), max(r["bbox"][3] for r in pool)]
         others = [r["bbox"] for r in rows_ if not has_cjk(r["text"]) and len(r["text"]) >= 4] if cj else []
@@ -676,8 +697,20 @@ def main():
         lines.append(dict(key=f"S{i+1:02d}", f0=int(s["f0"]), f1=max(int(s["f0"]) + 2, int(s["last"])),
                           text=txt, voice=voices_by_line[i], zh=s["text"]))
 
-    # 补漏：locate 只认稳定贴片，场景内文字（手机屏幕/招牌）需外部扫描后按帧区间补打码
+    # 补漏：locate 只认稳定贴片，场景内文字（手机屏幕/招牌/片尾卡）需全片扫描后补打码。
+    # 内置自动扫描：字幕框/贴片之外的所有文字一次性扫出，不再依赖外部手工跑 scan_all_text。
+    # 已有 extra_blur_regions 的（人工指定或上一轮结果）跳过，避免每次重跑都扫一遍。
     extra = [dict(r) for r in base.get("extra_blur_regions", [])]
+    if base.get("auto_scan", True) and not extra:
+        try:
+            from scan_all_text import scan_regions
+            _ss = scan_regions(norm_path, [W // 2, cy], [W // 2, max(24, int(fs * 1.1))],
+                               regions, W, H, info["frames"])
+            if _ss:
+                print(f"全片扫描补漏 {len(_ss)} 处", flush=True)
+                extra = extra + _ss
+        except Exception as _e:
+            print(f"[警告] 自动全片扫描失败（主流程继续）: {type(_e).__name__}: {str(_e)[:80]}", flush=True)
     cfg = dict(base)
     cfg.update(src=norm_path, stem=stem, work_dir=work, total_frames=info["frames"],
                subtitle=dict(style=dict(fill="#FFFFFF", stroke="#000000", stroke_width=stroke,
