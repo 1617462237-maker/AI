@@ -22,8 +22,9 @@ import re
 from pathlib import Path
 
 MANIFEST = "fission_manifest.json"
-# 2026-12-18 用户定: 成片文件名最前面固定加这个段（原视频自带，必须保留）
-NAME_PREFIX = "f-145601"
+# 2026-12-18 用户定: 原视频自带的前缀段（如 f-145601），每个视频不同，必须原样保留
+PREFIX_RE = re.compile(r"^(f-\d+)-")
+NAME_PREFIX = ""  # 兼容旧引用；不再写死，实际前缀从源文件名提取
 
 _ILLEGAL_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
 _SPACES = re.compile(r"\s+")
@@ -57,6 +58,18 @@ _VARIANT_HEADS = ("视频裂变衍生", "爆款衍生")
 _DATE_RE = re.compile(r"^\d{6}$")
 
 
+def extract_prefix(filename: str) -> str:
+    """从源文件名提取原视频自带的 f-<数字> 前缀（如 f-145601），没有则空串。"""
+    stem = Path(filename).stem
+    m = PREFIX_RE.match(stem)
+    return m.group(1) if m else ""
+
+
+def strip_prefix(stem: str) -> str:
+    """从 stem 头部剥掉 f-<数字>- 前缀。"""
+    return PREFIX_RE.sub("", stem, count=1)
+
+
 def split_variant(variant_tag: str) -> tuple[str, str]:
     """拆分 variant_tag: '视频裂变衍生-SYY' -> ('视频裂变衍生', 'SYY')。没 - 时后半为空。"""
     if "-" in variant_tag:
@@ -75,10 +88,10 @@ def build_stem(drama: str, date_tag: str, variant_tag: str,
                prefix: str | None = None) -> str:
     """按 v2.17 格式拼文件名: f-145601-类型-手法-剧名-日期-缩写-序号[-国内/国外]。
 
-    prefix=None 时用固定 NAME_PREFIX；显式传空字符串可关闭（兼容旧批次）。
+    prefix 需显式传入原视频自带的前缀（如 f-145601）；None/空串表示不加。
     """
     head, tail = split_variant(variant_tag)
-    pre = NAME_PREFIX if prefix is None else prefix
+    pre = prefix or ""
     parts = ([pre] if pre else []) + [head]
     if effect_tag:
         parts.append(effect_tag)
@@ -95,10 +108,8 @@ def build_stem(drama: str, date_tag: str, variant_tag: str,
 
 def is_new_style(stem: str) -> bool:
     """文件名是否新格式（前缀 f-145601 之后以 视频裂变衍生/爆款衍生 开头）。"""
-    if stem.startswith(NAME_PREFIX + "-"):
-        rest = stem[len(NAME_PREFIX) + 1:]
-        return rest.split("-", 1)[0] in _VARIANT_HEADS
-    return stem.split("-", 1)[0] in _VARIANT_HEADS
+    rest = strip_prefix(stem)
+    return rest.split("-", 1)[0] in _VARIANT_HEADS
 
 
 def parse_stem(stem: str) -> dict | None:
@@ -113,9 +124,10 @@ def parse_stem(stem: str) -> dict | None:
     body, idx, region = m.group("body"), int(m.group("idx")), m.group("region") or ""
 
     prefix = ""
-    if body.startswith(NAME_PREFIX + "-"):
-        prefix = NAME_PREFIX
-        body = body[len(NAME_PREFIX) + 1:]
+    pm = PREFIX_RE.match(body)
+    if pm:
+        prefix = pm.group(1)
+        body = body[pm.end():]
 
     if is_new_style(stem):
         # 找日期段：优先 “-6位数字-” 形式，没有则看结尾前一段

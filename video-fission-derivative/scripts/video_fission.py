@@ -42,8 +42,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from naming import (build_stem, is_effect_tag, is_new_style, normalize_name,
-                    parse_stem, split_variant)
+from naming import (build_stem, extract_prefix, is_effect_tag, is_new_style,
+                    normalize_name, parse_stem, split_variant, strip_prefix)
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
 ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color",
@@ -585,12 +585,14 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
     dst_dir.mkdir(parents=True, exist_ok=True)
     suffix = src.suffix.lower()
     region_list = regions or [""]
+    # 2026-12-18: 每个源视频自带 f-<数字> 前缀，原样保留到成片名最前面
+    src_prefix = extract_prefix(src.name)
     for i in range(1, count + 1):
         forced = combos[i - 1] if combos and i - 1 < len(combos) else None
         plan = make_plan(rng, effects, max_effects, strength, info, forced)
         idx = offset + i
         tag = effect_sep.join(EFFECT_TAG[e] for e in plan["effects"]) if tag_effects else ""
-        targets = [dst_dir / f"{build_stem(drama, date_tag, variant_tag, tag, idx, region=r)}{suffix}"
+        targets = [dst_dir / f"{build_stem(drama, date_tag, variant_tag, tag, idx, region=r, prefix=src_prefix)}{suffix}"
                    for r in region_list]
         # 断点续跑: 同编号(同地区)已有成品则跳过, 不重复生成
         if skip_existing and not dry_run:
@@ -670,6 +672,8 @@ def extract_drama(filename: str) -> str:
     """
     stem = Path(filename).stem
     stem = re.sub(r"_\d{8}$", "", stem)
+    had_prefix = bool(extract_prefix(stem))
+    stem = strip_prefix(stem)   # 剥掉 f-<数字> 前缀，避免剧名被截成 "f"
     # v2.11 新格式自家成片: 类型-手法-剧名-日期-缩写-序号 → 直接按结构取剧名
     if is_new_style(stem):
         parsed = parse_stem(stem)
@@ -687,10 +691,12 @@ def extract_drama(filename: str) -> str:
     # 2026-12-18: 下载文件名已去掉上传人前缀, 剧名从第 1 段起算；
     # 若遇带上传人的旧素材(第 1 段后紧跟 8 位日期/衍生标记/已知手写上传人名), 跳过第 1 段。
     start = 0
-    if len(parts) >= 2 and (_DATE_RE.match(parts[1]) or
-                            parts[1].startswith("视频裂变衍生") or
-                            parts[1].startswith("爆款衍生") or
-                            re.fullmatch(r"\d{8}", parts[1])):
+    # 带 f-<数字> 前缀的源: 前缀已替代上传人位置，第 1 段就是剧名，不跳
+    if not had_prefix and len(parts) >= 2 and (
+            _DATE_RE.match(parts[1]) or
+            parts[1].startswith("视频裂变衍生") or
+            parts[1].startswith("爆款衍生") or
+            re.fullmatch(r"\d{8}", parts[1])):
         # 第一段像“上传人”(2~4字纯中文/短英文名)才跳过，否则它就是剧名
         if re.fullmatch(r"[\u4e00-\u9fff]{2,4}|[A-Za-z]{2,8}", parts[0]):
             start = 1
@@ -701,7 +707,9 @@ def extract_drama(filename: str) -> str:
             cut = i
             break
     if cut is not None and cut > start:
-        tokens = _strip_edge_noise(parts[start:cut])
+        tokens = parts[start:cut]
+        if not had_prefix:
+            tokens = _strip_edge_noise(tokens)   # 无前缀的历史素材继续剥元数据噪声
         if tokens:
             return normalize_name("-".join(tokens))
     # 无日期: 段数很少时整段当剧名(如 ADX-BS-01A), 否则取第一段有效内容
