@@ -70,6 +70,10 @@ def main():
     cfg = load_json(a.config)
     info = probe_video(cfg["src"])
     W, H = int(info["width"]), int(info["height"])
+    # 尺寸死规矩：只接受竖屏 720x1280 / 横屏 1280x720。其他尺寸说明 normalized.mp4
+    # 是旧批次残留或归一化没跑，必须重跑归一化，不能带病出片。
+    if (W, H) not in ((720, 1280), (1280, 720)):
+        raise SystemExit(f"源尺寸 {W}x{H} 不合规（只允许 720x1280 / 1280x720），请删除 normalized.mp4 重新归一化")
     fps = info["fps"]
     total_frames = cfg.get("total_frames", info["frames"])
     duration = total_frames / fps

@@ -108,6 +108,18 @@ def main():
     ap.add_argument("--step", type=int, default=12, help="OCR 抽样间隔帧")
     a = ap.parse_args()
     cfg = load_json(a.config)
+    # 第一关：尺寸硬校验。尺寸不对后面全白做，所以放在最前。
+    for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
+        if not os.path.exists(path):
+            raise SystemExit(f"缺少成片: {path}")
+        pre = probe_video(path)
+        if (pre["width"], pre["height"]) not in ((720, 1280), (1280, 720)):
+            print(f"[失败] {label} 尺寸 {pre['width']}x{pre['height']} 不符合规格（竖屏 720x1280 / 横屏 1280x720）")
+            sys.exit(1)
+        if pre.get("sar", "1:1") not in ("1:1", "0:1"):
+            print(f"[失败] {label} SAR={pre['sar']}，必须 1:1（否则播放器显示尺寸会歪）")
+            sys.exit(1)
+        print(f"[{label}] 尺寸 {pre['width']}x{pre['height']} SAR={pre.get('sar', '1:1')} ✅")
     src_md5 = audio_md5(cfg["src"])
     orig_md5 = audio_md5(a.original)
     dub_md5 = audio_md5(a.dubbed)
@@ -131,8 +143,6 @@ def main():
         print("[失败] 音轨版本不符合要求")
         sys.exit(1)
     for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
-        if not os.path.exists(path):
-            raise SystemExit(f"缺少成片: {path}")
         info, bad = check_video(path, cfg, label, step=a.step)
         loudness(path, label)
         if bad:

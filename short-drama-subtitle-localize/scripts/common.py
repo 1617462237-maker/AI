@@ -41,12 +41,13 @@ def resolve_voice(spec, profile, gender=None):
 def probe_video(path):
     out = subprocess.check_output([
         FFPROBE, "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration",
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration,sample_aspect_ratio",
         "-of", "json", path]).decode()
     st = json.loads(out)["streams"][0]
     fps = float(st["r_frame_rate"].split("/")[0]) / float(st["r_frame_rate"].split("/")[1]) if "/" in st["r_frame_rate"] else float(st["r_frame_rate"])
     return dict(width=int(st["width"]), height=int(st["height"]), fps=fps,
-                frames=int(st.get("nb_frames", 0)), duration=float(st["duration"]))
+                frames=int(st.get("nb_frames", 0)), duration=float(st["duration"]),
+                sar=st.get("sample_aspect_ratio") or "1:1")
 
 
 def extract_wav(src, dst, sr=16000, ch=1):
