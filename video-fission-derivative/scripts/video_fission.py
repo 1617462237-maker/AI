@@ -710,6 +710,8 @@ def extract_drama(filename: str) -> str:
         tokens = parts[start:cut]
         if not had_prefix:
             tokens = _strip_edge_noise(tokens)   # 无前缀的历史素材继续剥元数据噪声
+        # 2026-12-18: 剥掉素材库自带的长数字 ID 段（如 110060000000027），它不是剧名
+        tokens = [t for t in tokens if not re.fullmatch(r"\d{6,}", t)]
         if tokens:
             return normalize_name("-".join(tokens))
     # 无日期: 段数很少时整段当剧名(如 ADX-BS-01A), 否则取第一段有效内容
