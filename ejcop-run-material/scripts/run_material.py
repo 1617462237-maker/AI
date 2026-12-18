@@ -172,6 +172,9 @@ def find_same_content(out_root, days, size, md5):
         if not os.path.isdir(sub):
             continue
         for f in os.listdir(sub):
+            # 2026-12-18 修复: 跳过 .part 临时文件，否则会把正在下载的文件当同内容副本，删掉后丢失
+            if f.endswith(".part"):
+                continue
             p = os.path.join(sub, f)
             if not os.path.isfile(p) or os.path.getsize(p) != size:
                 continue
@@ -213,9 +216,11 @@ def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_ro
             dup = find_same_content(out_root, days, got, file_md5(tmp))
             if dup:
                 os.remove(tmp)
+                # 2026-12-18 修复: 迁移时用期望的目标文件名(原名)，不能沿用来源可能带 .part 的名字
+                dst = os.path.join(dest_dir, expect_name)
                 if os.path.dirname(os.path.abspath(dup)) != os.path.abspath(dest_dir):
-                    shutil.move(dup, os.path.join(dest_dir, os.path.basename(dup)))
-                return "moved", os.path.join(dest_dir, os.path.basename(dup))
+                    shutil.move(dup, dst)
+                return "moved", dst
         os.replace(tmp, path)
         return "done", path
     except Exception as e:  # noqa: BLE001
