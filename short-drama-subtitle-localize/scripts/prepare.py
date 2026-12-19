@@ -764,6 +764,26 @@ def main():
         except Exception as _e:
             print(f"[警告] ASR 交叉校验失败（主流程继续）: {type(_e).__name__}", flush=True)
 
+    # 去除"整句 + 其中半句"重复（卡拉OK式分行字幕切换时会出现）：
+    # 半句文本是整句子串、且时间与整句重叠 → 丢半句（否则同一句话配两遍）
+    _keep = []
+    for i, sx in enumerate(segs):
+        _drop = False
+        _tx = (sx.get("text") or "").strip()
+        for j, sy in enumerate(segs):
+            if i == j or not _tx:
+                continue
+            _ty = (sy.get("text") or "").strip()
+            if (len(_ty) > len(_tx) and sx["f0"] <= sy["last"] and sy["f0"] <= sx["last"]
+                    and _tx in _ty):
+                _drop = True
+                break
+        if not _drop:
+            _keep.append(sx)
+    if len(_keep) < len(segs):
+        print(f"[过滤] 去除整句/半句重复 {len(segs) - len(_keep)} 句", flush=True)
+        segs = _keep
+
     _t("band_ocr")
     # 4) 翻译
     from common import lang_profile
