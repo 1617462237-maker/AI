@@ -11,12 +11,13 @@ async (job) => {
   await document.fonts.load(job.weight + ' ' + job.size + 'px "' + job.font + '"');
   const c = document.createElement('canvas'); c.width = job.W; c.height = job.H;
   const ctx = c.getContext('2d');
-  let size = job.size;
-  ctx.font = job.weight + ' ' + size + 'px "' + job.font + '"';
-  // 字号固定，不因文本长而缩小（缩到 14px 根本看不清）。超宽改为换行，
-  // 最多 2 行，仍放不下才截断——用户明确要求"字号别变小"。
+  // 字幕：字号固定（用户要求"字号别变小"），超宽换行最多 2 行，仍放不下才截断加省略号。
+  // CTA：job.shrink=true 时允许逐级缩小字号直到 2 行放得下，绝不允许截断 CTA 文字
+  //（2026-12-19 实测印尼语 CTA 被截成 "…episode berikutnya…"，丢了 "secara gratis"）。
   const MAXLINES = 2;
-  const wrapText = (text) => {
+  const wrapAt = (sz) => {
+    ctx.font = job.weight + ' ' + sz + 'px "' + job.font + '"';
+    const text = job.text;
     if (!job.maxW || ctx.measureText(text).width + job.stroke <= job.maxW) return [text];
     const lines = [];
     let cur = '';
@@ -35,15 +36,22 @@ async (job) => {
       } else { cur = w; }
     }
     push();
-    if (lines.length > MAXLINES) {
-      lines.length = MAXLINES;
-      let last = lines[MAXLINES - 1];
-      while (last.length > 1 && ctx.measureText(last + '…').width + job.stroke > job.maxW) last = last.slice(0, -1);
-      lines[MAXLINES - 1] = last + '…';
-    }
     return lines;
   };
-  const lines = wrapText(job.text);
+  let size = job.size;
+  let lines = wrapAt(size);
+  if (job.shrink) {
+    const minSize = job.minSize || 18;
+    while (lines.length > MAXLINES && size > minSize) { size -= 1; lines = wrapAt(size); }
+  }
+  let truncated = false;
+  if (lines.length > MAXLINES) {
+    lines.length = MAXLINES;
+    let last = lines[MAXLINES - 1];
+    while (last.length > 1 && ctx.measureText(last + '…').width + job.stroke > job.maxW) last = last.slice(0, -1);
+    lines[MAXLINES - 1] = last + '…';
+    truncated = true;
+  }
   const lh = size * 1.22;
   const draw = (cx, cy) => {
     ctx.clearRect(0, 0, job.W, job.H);
@@ -69,7 +77,7 @@ async (job) => {
   for (let y = 0; y < job.H; y++) for (let x = 0; x < job.W; x++) {
     if (d2[(y * job.W + x) * 4 + 3] > 8) { if (x < a0) a0 = x; if (x > a1) a1 = x; if (y < b0) b0 = y; if (y > b1) b1 = y; }
   }
-  return { size: size, bbox: [a0, b0, a1, b1], dataUrl: c.toDataURL('image/png') };
+  return { size: size, bbox: [a0, b0, a1, b1], truncated: truncated, dataUrl: c.toDataURL('image/png') };
 }
 """
 
@@ -119,7 +127,9 @@ def main():
             res = save_layer(page.evaluate(JS_TEXT, job), a.out_dir, s.get("key", f"L{i+1:02d}"))
             s["key"] = s.get("key", f"L{i+1:02d}")
             s["size"] = res["size"]; s["bbox"] = res["bbox"]
-            print(f'{s["key"]} size={res["size"]:.1f} bbox={[round(v) for v in res["bbox"]]} frames={s["sub_f0"]}-{s["sub_f1"]}')
+            s["truncated"] = bool(res.get("truncated", False))
+            print(f'{s["key"]} size={res["size"]:.1f} bbox={[round(v) for v in res["bbox"]]} frames={s["sub_f0"]}-{s["sub_f1"]}'
+                  + (" [截断]" if s["truncated"] else ""))
         # 合并句后 sched 可能缺某些原始句 key，但原声版字幕时间轴仍会用到 → 补渲染
         rendered = {s.get("key") for s in sched}
         for ln in cfg.get("lines", []):
@@ -138,11 +148,13 @@ def main():
                        maxW=cta_style["max_width"], stroke=cta_style["stroke_width"],
                        fillColor=cta_style["fill"], strokeColor=cta_style["stroke"],
                        tx=cta_style["center"][0], ty=cta_style["center"][1],
-                       W=W, H=H, font=font)
+                       W=W, H=H, font=font, shrink=True, minSize=18)
             res = save_layer(page.evaluate(JS_TEXT, job), a.out_dir, "cta")
             meta["cta"] = dict(text=cta_text, size=res["size"], bbox=res["bbox"],
+                               truncated=bool(res.get("truncated", False)),
                                frames=cta_cfg.get("frames", [0, None]))
-            print("cta", res["size"], [round(v) for v in res["bbox"]], cta_text)
+            print("cta", res["size"], [round(v) for v in res["bbox"]], cta_text,
+                  " [截断!]" if res.get("truncated") else "")
         browser.close()
     save_json(os.path.join(a.out_dir, "meta.json"), dict(sched=sched, meta=meta))
 

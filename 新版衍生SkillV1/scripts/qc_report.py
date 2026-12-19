@@ -59,8 +59,9 @@ def audit(cfg_path, check_schedule=True):
                 ta, tb = (a_.get("zh") or ""), (b_.get("zh") or "")
                 if ta and tb and ta != tb and (tb in ta or ta in tb):
                     dup += 1
-    # ② 配音排布重叠 / 末句超片长
+    # ② 配音排布重叠 / 末句超片长 / 配音截断
     ov, over = 0, 0.0
+    trunc = sev_trunc = 0
     sp = os.path.join(os.path.dirname(cfg_path), "schedule_dubbed.json")
     if check_schedule and os.path.exists(sp):
         try:
@@ -71,6 +72,21 @@ def audit(cfg_path, check_schedule=True):
                     ov += 1
             if sch and sch[-1].get("end", 0) > sec + 0.30:
                 over = sch[-1]["end"] - sec
+            # 配音截断（2026-12-19 新增）：schedule 里带 truncated/trunc_ratio；
+            # 砍掉 ≥15% 时长记严重（硬缺陷），其余只提示
+            trunc = sum(1 for x in sch if x.get("truncated"))
+            sev_trunc = sum(1 for x in sch if x.get("truncated")
+                            and float(x.get("trunc_ratio", 0)) >= 0.15)
+        except Exception:
+            pass
+    # 渲染层（合成后才有 layers/meta.json）：CTA 截断 = 硬缺陷；字幕截断 = 提示
+    cta_trunc = sub_trunc = 0
+    lm = os.path.join(os.path.dirname(cfg_path), "layers", "meta.json")
+    if os.path.exists(lm):
+        try:
+            mj = json.load(open(lm, encoding="utf-8"))
+            cta_trunc = 1 if ((mj.get("meta") or {}).get("cta") or {}).get("truncated") else 0
+            sub_trunc = sum(1 for x in mj.get("sched", []) if x.get("truncated"))
         except Exception:
             pass
 
@@ -91,9 +107,17 @@ def audit(cfg_path, check_schedule=True):
         warns.append(f"重叠{ov}")
     if over > 0:
         warns.append(f"末句超{over:.1f}s")
+    if cta_trunc:
+        warns.append("CTA截断")
+    if sub_trunc:
+        warns.append(f"字幕截断{sub_trunc}")
+    if trunc:
+        warns.append(f"配音截断{trunc}句")
+    if sev_trunc:
+        warns.append(f"严重截断{sev_trunc}")
     name = os.path.basename(os.path.dirname(cfg_path))
     tag = name if len(name) <= 6 else name[:24]
-    HARD_PREFIX = ("台词含声明", "重复句", "重叠", "末句超", "字幕框", "音色与同源不一致")
+    HARD_PREFIX = ("台词含声明", "重复句", "重叠", "末句超", "字幕框", "音色与同源不一致", "CTA截断", "严重截断")
     hard = any(w.startswith(HARD_PREFIX) for w in warns)
     return dict(ep=tag, sec=sec, lines=len(lines), voices=dict(vc), hmax=hmax, avg=avg,
                 dens=dens, big=big, warns=warns, hard=hard,

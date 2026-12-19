@@ -136,6 +136,21 @@ def main():
         if any(it.get("start", 0) >= _dur_v for it in _sched):
             print("[失败] 存在起始时间超出片长的配音句（完全没声）")
             sys.exit(1)
+        # ③ 配音对位（2026-12-19 接入；与 check_alignment.py 同口径）：
+        #    开口偏差 ≤0.12s；收声 ≤0.25s，或借空档（不压下一句开口 0.03s 内）算通过
+        if _sched and "orig_start" in _sched[0]:
+            _af = []
+            for _i, _s in enumerate(_sched):
+                _se = _s["start"] - _s["orig_start"]
+                _ee = _s["end"] - _s["orig_end"]
+                _ns = _sched[_i + 1]["start"] if _i + 1 < len(_sched) else 1e9
+                _borrow = _s["end"] <= _ns - 0.03 + 1e-6
+                if abs(_se) > 0.12 or not (_ee <= 0.25 or _borrow):
+                    _af.append((_s.get("key"), round(_se, 2), round(_ee, 2)))
+            if _af:
+                print(f"[失败] 配音对位超限 {len(_af)} 句（开口偏>0.12s 或 收声越界且压下一句）: {_af[:4]}")
+                sys.exit(1)
+            print(f"[对位] {len(_sched)} 句全部通过（开口≤0.12s，收声≤0.25s 或借空档）")
 
     # 第一关：尺寸硬校验。尺寸不对后面全白做，所以放在最前。
     for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
@@ -183,9 +198,27 @@ def main():
         ys, xs = np.where(cv2.inRange(hsv, (18, 110, 170), (35, 255, 255)) > 0)
         if len(xs):
             print("CTA 黄字包围盒(首帧):", (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())))
+    # 渲染层检查（layers/meta.json，2026-12-19 新增）：
+    # CTA 被截断（加"…"丢字）直接判失败；字幕截断只提示（44px 固定字号下允许截断，但要可见）
+    _meta_p = os.path.join(os.path.dirname(os.path.abspath(a.config)), "layers", "meta.json")
+    if os.path.exists(_meta_p):
+        try:
+            _m = load_json(_meta_p)
+            _cta = (_m.get("meta") or {}).get("cta") or {}
+            if _cta.get("truncated"):
+                print(f"[失败] CTA 被截断成省略号，文案丢字: {_cta.get('text', '')[:60]}")
+                sys.exit(1)
+            _st = [s.get("key") for s in _m.get("sched", []) if s.get("truncated")]
+            if _st:
+                print(f"[提示] 字幕被截断加… {len(_st)} 句: {_st}")
+        except SystemExit:
+            raise
+        except Exception as _e:
+            print(f"[警告] 读取 layers/meta.json 失败: {type(_e).__name__}: {_e}")
     if os.path.exists(WHISPER) and os.path.exists(MODEL) and not a.no_whisper:
         prof = lang_profile(cfg["lang"])
-        wav = os.path.join(os.path.dirname(os.path.abspath(a.dubbed)), "_check_audio.wav")
+        import tempfile
+        wav = os.path.join(tempfile.gettempdir(), f"_sd_check_audio_{os.getpid()}.wav")
         extract_wav(a.dubbed, wav)
         p = subprocess.run([WHISPER, "-m", MODEL, "-l", prof["whisper_lang"], "-f", wav, "-np"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -194,6 +227,13 @@ def main():
         print(f"[配音版 whisper-{prof['whisper_lang']}] 识别 {len(segs)} 段")
         for s in segs[-3:]:
             print("   ", s.strip())
+        try:
+            os.remove(wav)
+        except Exception:
+            pass
+        if cfg.get("lines") and not segs:
+            print("[失败] whisper 回听没有识别到任何台词（疑似没声音/音轨不对）")
+            sys.exit(1)
     print("校验完成")
 
 

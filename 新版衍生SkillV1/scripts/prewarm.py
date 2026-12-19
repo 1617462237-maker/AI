@@ -41,11 +41,11 @@ def _load_cfgs(configs_dir):
 
 
 def stage_translate(configs, cache_dir, jobs=4):
-    from prepare import translate
+    from prepare import translate, CPS_CHAR
     from common import lang_profile
     t0 = time.time()
-    # 按语种汇总待译文本（去重）
-    by_lang = {}   # lang -> {work_dir: [texts]}
+    # 按语种汇总待译文本（去重）+ 每句字数预算（与 prepare.py 同口径）
+    by_lang = {}   # lang -> {work_dir: [(text, budget)]}
     for f, cfg in configs:
         lang = cfg.get("lang", "")
         wd = cfg.get("work_dir") or ""
@@ -58,12 +58,29 @@ def stage_translate(configs, cache_dir, jobs=4):
         except Exception as e:
             print(f"[跳过] {f}: segments 读取失败 {e}")
             continue
+        fps, frames = 25.0, 0
+        lp = os.path.join(wd, "layout.json")
+        if os.path.exists(lp):
+            try:
+                lv = json.load(open(lp, encoding="utf-8")).get("video", {})
+                fps = float(lv.get("fps", 25.0) or 25.0)
+                frames = int(lv.get("frames", 0) or 0)
+            except Exception:
+                pass
+        cps = CPS_CHAR.get(lang)
+        bmap = {}
+        ls = sorted(segs, key=lambda s: s.get("f0", 0))
+        if cps and fps:
+            for i, s in enumerate(ls):
+                t0s = s.get("f0", 0) / fps
+                nxt = (ls[i + 1].get("f0", 0) / fps) if i + 1 < len(ls) else ((frames / fps) if frames else t0s + 2.0)
+                bmap[s.get("text", "")] = max(8, int(round(max(0.25, nxt - t0s - 0.05) * cps)))
         by_lang.setdefault(lang, {}).setdefault(wd, []).extend(
-            s["text"] for s in segs if s.get("text"))
+            (s.get("text", ""), bmap.get(s.get("text", ""), 0)) for s in segs if s.get("text"))
 
     os.makedirs(cache_dir, exist_ok=True)
-    total_new = total_hit = 0
-    for lang, per_wd in by_lang.items():
+
+    def do_lang(lang, per_wd):
         prof = lang_profile(lang)
         target = _target_name(lang, prof)
         cache_path = os.path.join(cache_dir, f"tr_{lang}.json")
@@ -73,19 +90,23 @@ def stage_translate(configs, cache_dir, jobs=4):
                 cache = json.load(open(cache_path, encoding="utf-8"))
             except Exception:
                 cache = {}
-        all_texts = set()
-        for texts in per_wd.values():
-            all_texts.update(t for t in texts if t)
-        missing = [t for t in sorted(all_texts) if t not in cache]
+        all_texts, budget = set(), {}
+        for items in per_wd.values():
+            for t, b in items:
+                if t:
+                    all_texts.add(t)
+                    if b:
+                        budget[t] = b
+        missing = sorted(t for t in all_texts if t not in cache)
         hit = len(all_texts) - len(missing)
-        total_hit += hit
         print(f"[翻译预热] {lang}: 共 {len(all_texts)} 句，已缓存 {hit}，待译 {len(missing)}（目标语种={target}）", flush=True)
         if not missing:
-            continue
+            return 0, hit
         batches = [missing[i:i + 20] for i in range(0, len(missing), 20)]
 
         def work(b):
-            return b, translate(b, target)
+            bs = [budget.get(t, 0) for t in b] if budget else None
+            return b, translate(b, target, budgets=bs)
 
         ok_n = fail_n = 0
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
@@ -99,15 +120,23 @@ def stage_translate(configs, cache_dir, jobs=4):
                             ok_n += 1
                 except Exception as e:
                     fail_n += 1
-                    print(f"  [警告] 一批翻译失败（运行时重试）: {type(e).__name__} {str(e)[:60]}", flush=True)
+                    print(f"  [警告] {lang} 一批翻译失败（运行时重试）: {type(e).__name__} {str(e)[:60]}", flush=True)
                 if k % 5 == 0 or k == len(futs):
                     # 增量落盘，避免中断白干
                     tmp = cache_path + f".{os.getpid()}.tmp"
                     json.dump(cache, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
                     os.replace(tmp, cache_path)
-                    print(f"  [{k}/{len(futs)}] 累计已译 {ok_n} 句，失败批次 {fail_n}", flush=True)
-        total_new += ok_n
+                    print(f"  [{lang} {k}/{len(futs)}] 累计已译 {ok_n} 句，失败批次 {fail_n}", flush=True)
         print(f"[翻译预热] {lang} 完成：新增 {ok_n}，失败批次 {fail_n}，耗时 {time.time()-t0:.0f}s", flush=True)
+        return ok_n, hit
+
+    # 各语种并行（2026-12-19）：以前按语种串行，印尼 171s + 泰语 155s 白等
+    total_new = total_hit = 0
+    with ThreadPoolExecutor(max_workers=max(1, len(by_lang))) as ex:
+        for fu in as_completed([ex.submit(do_lang, lang, per_wd) for lang, per_wd in by_lang.items()]):
+            n, h = fu.result()
+            total_new += n
+            total_hit += h
     print(f"[翻译预热] 全部完成：新增 {total_new}，命中已有 {total_hit}，总耗时 {time.time()-t0:.0f}s", flush=True)
     return 0
 
@@ -145,8 +174,12 @@ def stage_tts(configs, cache_dir, jobs=6):
             else:
                 voice = resolve_voice(role, prof, ln.get("voice_hint"))
                 pitch = "+0Hz"
-            tag = hashlib.md5(f"{text}|{voice}|{rate}|{pitch}".encode("utf-8")).hexdigest()[:10]
-            jobs_map[tag] = (text, voice, rate, pitch)
+            # 预热两档语速（2026-12-19）：运行时 fit 会把放不下的句子切到 rate=55
+            # （实测 196 句里 113 句），以前只预热基准 rate，运行时 2 并发联网补合成极慢。
+            rates = sorted({rate, 55}) if rate < 55 else [rate]
+            for _r in rates:
+                tag = hashlib.md5(f"{text}|{voice}|{_r}|{pitch}".encode("utf-8")).hexdigest()[:10]
+                jobs_map[tag] = (text, voice, _r, pitch)
     todo = {t: j for t, j in jobs_map.items()
             if not (os.path.exists(os.path.join(out_dir, f"{t}.mp3"))
                     and os.path.getsize(os.path.join(out_dir, f"{t}.mp3")) > 1200)}

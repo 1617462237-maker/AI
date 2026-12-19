@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """准备阶段：读批量清单 → 归一化 → 快速定位 → 字幕带 OCR 取台词 → 翻译 → 生成 config.json。
 只处理固定字幕带，不再全片 OCR；每条有自己的 layout。"""
-import argparse, concurrent.futures, glob, json, os, re, subprocess, sys, time, urllib.request
+import argparse, concurrent.futures, glob, json, os, re, subprocess, sys, time, urllib.request, math
 import numpy as np
 from common import get_ocr, probe_video
 
@@ -19,6 +19,9 @@ def call(script, *args):
 
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
+# 语种每秒可读字符数（实测 rate55 + atempo1.15 的上限：泰语≈26、印尼语≈30），
+# 用于给翻译设字数预算（prepare 与 prewarm 共用）
+CPS_CHAR = {"th": 26.0, "id": 30.0}
 
 # 全片声明/贴片特征词：这些不是台词，命中一律剔除（两处防线：band_ocr + 这里）
 BAN_CLAIM = ("本故事纯属虚构", "内容由AI生成", "热门短剧", "请勿模仿", "剧情虚构", "如有雷同")
@@ -30,14 +33,26 @@ def has_banned_text(t):
     return any(k in t or k in low for k in BAN_CLAIM)
 
 
-def translate(texts, target="西班牙语"):
+def translate(texts, target="西班牙语", budgets=None):
+    """budgets: 可选，与 texts 等长的每句字数上限（按句时长预算）。
+    给了预算就用带时长约束的 prompt，从源头压短译文，减少配音截断（2026-12-19）。"""
     if not texts:
         return []
     models = json.load(open(MODELS, encoding="utf-8"))
     m = next(x for x in models if x["id"] == MODEL_ID)
-    prompt = (f"把下面每行台词翻译成{target}，口语简短、适合配音朗读；"
-              f"输出必须是{target}文字，不要输出中文；"
-              "只输出 JSON 数组，顺序与输入一致，不要解释：\n" + json.dumps(texts, ensure_ascii=False))
+    use_budget = bool(budgets) and len(budgets) == len(texts) and all(b for b in budgets)
+    if use_budget:
+        items = [{"原文": t, "字数上限": int(b)} for t, b in zip(texts, budgets)]
+        prompt = (f"把下面每行台词翻译成{target}，口语简短、适合配音朗读；"
+                  f"输出必须是{target}文字，不要输出中文；"
+                  f"每句译文要直接拿去配音：朗读必须塞进原句时长，所以每句译文的字符数"
+                  f"绝对不能超过该条的“字数上限”，能精简就精简（省略冗余主语、用短词）；"
+                  "只输出 JSON 数组，数组元素是每句的译文（字符串），顺序与输入一致，不要解释：\n"
+                  + json.dumps(items, ensure_ascii=False))
+    else:
+        prompt = (f"把下面每行台词翻译成{target}，口语简短、适合配音朗读；"
+                  f"输出必须是{target}文字，不要输出中文；"
+                  "只输出 JSON 数组，顺序与输入一致，不要解释：\n" + json.dumps(texts, ensure_ascii=False))
     body = dict(model=MODEL_ID, messages=[{"role": "user", "content": prompt}],
                 temperature=0.2, max_tokens=1800)
     req = urllib.request.Request(m["url"], data=json.dumps(body).encode(),
@@ -52,7 +67,18 @@ def translate(texts, target="西班牙语"):
             mm = re.search(r"\[.*\]", content, re.S)
             arr = json.loads(mm.group(0) if mm else content)
             if isinstance(arr, list) and len(arr) == len(texts):
-                arr = [str(x).strip() for x in arr]
+                out = []
+                for x in arr:
+                    if isinstance(x, dict):
+                        x = x.get("译文") or x.get("translation") or x.get("text") or next(iter(x.values()), "")
+                    out.append(str(x).strip())
+                arr = out
+                if use_budget:
+                    # 预算只是 prompt 约束：模型偶尔仍会超一点，直接接受（整批重试太慢），
+                    # 只在日志里提示，真正的兜底是 tts 的合并/截断与 qc 告警。
+                    over = [1 for t, x, b in zip(texts, arr, budgets) if len(x) > int(b) * 1.15 + 4]
+                    if over:
+                        print(f"[翻译] 提示：{len(over)}/{len(arr)} 句超出字数预算（已接受）", flush=True)
                 # 非中文目标若返回中文，视为失败重试
                 if "中文" not in target and "汉语" not in target and any(CJK.search(x) for x in arr):
                     last = "translation contains Chinese"
@@ -595,13 +621,32 @@ def assign_voices(src, segs, fps, work=None, cache_dir=None):
     def band_role(v):
         if v is None:
             return None
-        if v < 160:
+        if v < 150:
             return "male"
         if v > 265:
             return "child"
-        return "female"
+        if v >= 170:
+            return "female"
+        return "grey"
 
+    # 灰区归属（2026-12-19 修）：150~170Hz 正处男女交界，pyin 3Hz 的测量误差就能让整条翻面
+    # （同一源 Sub_02：旧批 9男1女 ↔ 这次 7女3男）。灰区不硬判，按非灰区锚点的簇中位数
+    # 取对数距离最近的角色；整条都在灰区时按整条中位一次性定档，保证全片同一角色。
     raw = [band_role(v) for v in vals]
+    _anchor = {}
+    for _r in ("male", "female", "child"):
+        _xs = [v for v, rr in zip(vals, raw) if rr == _r and v]
+        if _xs:
+            _anchor[_r] = float(np.median(_xs))
+    if _anchor:
+        for _i, rr in enumerate(raw):
+            if rr == "grey":
+                v = vals[_i]
+                raw[_i] = min(_anchor, key=lambda k: abs(math.log(v / _anchor[k]))) if v else "female"
+    elif any(raw):
+        _gm = float(np.median([v for v in vals if v]))
+        _one = "female" if _gm >= 160 else "male"
+        raw = [_one if r == "grey" else r for r in raw]
     roles = list(raw)
     for i in range(n):
         if roles[i] is None:
@@ -817,9 +862,23 @@ def main():
         except Exception:
             pass
     todo = [s["text"] for s in segs if s["text"] and s["text"] not in cache]
+    # 译文长度预算（2026-12-19）：按"本句开口→下一句开口"可用的时长 × 语种每秒可读字符数
+    # 给每句设字数上限，让翻译从源头写短，减少配音因塞不下被截断 / 超速。
+    # 每秒字符数来自实测：泰语 rate55+atempo1.15 下约 26、印尼语约 30。
+    budget_of = {}
+    if base["lang"] in CPS_CHAR:
+        _fps = float(layout["video"]["fps"])
+        _dur = layout["video"]["frames"] / _fps
+        _ls = sorted(segs, key=lambda x: x["f0"])
+        for _i, _s in enumerate(_ls):
+            _t0 = _s["f0"] / _fps
+            _nxt = _ls[_i + 1]["f0"] / _fps if _i + 1 < len(_ls) else _dur
+            _allowed = max(0.25, _nxt - _t0 - 0.05)
+            budget_of[_s["text"]] = max(8, int(round(_allowed * CPS_CHAR[base["lang"]])))
     for i in range(0, len(todo), 20):
         batch = todo[i:i + 20]
-        arr = translate(batch, target)
+        _bs = [budget_of.get(t, 0) for t in batch] if budget_of else None
+        arr = translate(batch, target, budgets=_bs)
         for k, v in zip(batch, arr):
             cache[k] = v
         json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
@@ -852,7 +911,7 @@ def main():
     scy = base.get("subtitle_center_y")
     if scy is None and landscape:
         scy = int(H * 0.89)   # 1280x720 → 640，对应播放器截图红框
-    maxw = int(W * 0.90)
+    maxw = int(W * 0.96)   # 2026-12-19 0.90→0.96：减少长句子幕被截断加"…"（仍固定 44px/最多 2 行）
 
     regions = []
     # 打码：不再整条字幕带全程糊。按每句字幕实际文字框 + 只在说话那几秒打码。
@@ -911,6 +970,14 @@ def main():
     _t("auto_leftover+regions")
     voices_by_line, _clusters = assign_voices(norm_path, segs, info["fps"],
                                               cache_dir=base.get("separate_cache") or work)
+    # 人工覆盖：base config 里 "voice_overrides": {"S03": "male", ...}（灰区判不准时兜底）
+    _vov = base.get("voice_overrides") or {}
+    if _vov:
+        for _i in range(len(segs)):
+            _k = f"S{_i + 1:02d}"
+            if _k in _vov:
+                voices_by_line[_i] = _vov[_k]
+        print(f"音色覆盖 voice_overrides: {_vov}", flush=True)
     _t("assign_voices")
 
     lines = []

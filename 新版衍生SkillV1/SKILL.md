@@ -343,3 +343,14 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 4. **参数**：`--jobs 2`（6 核机器）、每进程 2 线程；`TTS_CONCURRENCY=2`；band_ocr step=8；打码窗口前后各 0.5s
 5. **流程**：禁止跳步；gate 不过不合成；verify 必须 100% PASS；失败任务单列清单、自动重试 2 次仍失败需人工确认
 6. **交付口径**：交付前必须跑完 `qc_report.py`（无硬缺陷）与 `verify_batch.py`（全 PASS）
+
+## 第十二轮：V1 全量重测后的 6 项修复（2026-12-19 晚）
+重测 `work/v1_retest_adx`（22 任务）22/22 PASS 但暴露 6 个问题（旧版同样存在）；已修，`work/v1_fix_test/` 6 个重点任务 6/6 PASS。备份 `~/.workbuddy/skills/新版衍生SkillV1.bak-20261219-2016`。
+1. **CTA 截断（必修）**：`render_layers.py` 加 `shrink`：CTA 逐级缩字号（印尼语 34→29px，最小 18）直到 2 行内放完，绝不加"…"；`layers/meta.json` 记 `cta.truncated` 和每条字幕 `truncated`；`verify.py` 遇 CTA 截断直接失败 + 提示被截断字幕。字幕仍固定 44px 不缩。
+2. **配音倍率封顶 + 截断可见**：`tts.py` 截断兜底的再加速受 `1.30/atempo` 约束（总 atempo ≤1.30；旧版能叠到 1.38、总倍率 2.14×）；schedule 写 `truncated`/`trunc_ratio`；`qc_report.py` 新增告警：`配音截断N句`（软）、`严重截断N`（ratio≥15%，硬）、`CTA截断`（硬）、`字幕截断N`（软）。
+3. **对位统一 + 接入 verify**：`tts.py` 定义 `NEXT_GAP=0.03`，`check_alignment.py` 同步用 0.03（旧 0.02 vs 0.04 让 8/22 任务误判 FAIL）；`verify.py` 第零关内置对位检查（开口偏差 ≤0.12s；收声 ≤0.25s 或借空档不压下一句 0.03s 内）。
+4. **字幕截断**：`prepare.py` 字幕 max_width `0.90W→0.96W`；翻译 prompt 带每句字数预算（按"本句开口→下一句开口"可用时长 × 语速上限，`CPS_CHAR = {th:26, id:30}` 字符/秒，prepare 与 prewarm 同口径）；超预算只提示不重试。
+5. **音色灰区**：`assign_voices` 150~170Hz 不硬判，按非灰区锚点簇中位数的对数距离就近归属；整条全灰区按整条中位一次定档；base config 支持 `voice_overrides: {"S03": "male"}` 人工覆盖。
+6. **批量验收回听**：`verify_batch.py` 默认开 whisper（新增 `--no-whisper` 关闭）；verify 回听 0 段且有台词 → 失败；临时 wav 改放系统临时目录。
+7. **提速/防重**：prewarm 翻译各语种并行；prewarm 配音预热基准 rate + 55 两档（实测 196 句里 113 句用 55，以前运行时 2 并发补合成很慢）；`pipeline.py` 加单实例锁（同 work-root 第二份自动退出，防重复跑双倍 API 费用）。
+实测：CTA 全部完整；6 任务配音截断 23→14 句、严重截断 10→5 句；verify 全过且带 whisper 回听；剩余严重截断集中在印尼语密集短句（Sub_04/10/11），由 qc 硬告警拦截。

@@ -2,7 +2,7 @@
 """批量验收：给批次里每个任务找到对应成片，逐个跑 verify.py（尺寸/音轨/漏码/排布/声明）。
 输出 PASS/FAIL 汇总，有任何 FAIL 返回码 1。
 
-用法：python verify_batch.py --configs <配置目录> --work-root <批次目录> [--jobs 2] [--step 16]
+用法：python verify_batch.py --configs <配置目录> --work-root <批次目录> [--jobs 2] [--step 16] [--no-whisper]
 """
 import argparse, datetime, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -50,6 +50,8 @@ def main():
     ap.add_argument("--work-root", required=True)
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--step", type=int, default=16, help="verify OCR 抽样间隔（越大越快）")
+    ap.add_argument("--no-whisper", action="store_true",
+                    help="跳过 whisper 回听（默认开启：每条配音版都回听一遍，确认有目标语台词）")
     ap.add_argument("--only", default="", help="只验指定 stem（逗号分隔）")
     a = ap.parse_args()
 
@@ -75,9 +77,11 @@ def main():
             return stem, False, f"读取配置/计算文件名失败: {type(e).__name__}"
         if not os.path.exists(dub) or not os.path.exists(org):
             return stem, False, f"缺成片: {os.path.basename(dub)}"
-        p = subprocess.run([PY, os.path.join(HERE, "verify.py"), "--config", cfg_path,
-                            "--dubbed", dub, "--original", org, "--no-whisper",
-                            "--step", str(a.step)],
+        cmd = [PY, os.path.join(HERE, "verify.py"), "--config", cfg_path,
+               "--dubbed", dub, "--original", org, "--step", str(a.step)]
+        if a.no_whisper:
+            cmd.append("--no-whisper")
+        p = subprocess.run(cmd,
                            capture_output=True, text=True, errors="ignore")
         out = (p.stdout or "") + (p.stderr or "")
         key = [l.strip() for l in out.splitlines() if "失败" in l or "检出" in l or "校验完成" in l]

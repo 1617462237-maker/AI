@@ -16,6 +16,9 @@ from common import (load_json, save_json, lang_profile, resolve_voice,
 
 SR = 48000
 VAD_SR = 16000
+# 句间最小留白（秒）。tts 排布与 check_alignment 共用同一口径——以前 tts 用 0.02、
+# check_alignment 用 0.04，导致"借空档"句全被判 FAIL（2026-12-19 修）。
+NEXT_GAP = 0.03
 
 
 def synth_all(jobs, cache_dir):
@@ -317,8 +320,8 @@ def main():
                 wav, dur, rate_used, atempo_used = fit_line_wav(
                     paths0[f"F{round_i}_{i}"], wav, target_dur, rate, ln["_voice"], ln["text"], f"F{round_i}_{i}", cache,
                     ln.get("_pitch", "+0Hz"))
-                next_on = targets[i + 1][0] if i + 1 < len(work) else duration - 0.02
-                allowed = max(0.25, next_on - 0.02 - t_s)
+                next_on = targets[i + 1][0] if i + 1 < len(work) else duration - NEXT_GAP
+                allowed = max(0.25, next_on - NEXT_GAP - t_s)
                 if dur > allowed + 0.01:
                     # 总加速上限 1.12：fit_line_wav 里已经乘过一次 atempo，这里再乘会叠加
                     extra = min(1.12 / max(1.0, atempo_used), max_line_tempo, dur / allowed)
@@ -335,10 +338,13 @@ def main():
             for i in range(len(work) - 1):
                 # 用下一句"对齐后的实际开口"判断，不能用字幕 f0 —— 对齐会把开口
                 # 提前到字幕前 0.25s，用字幕起点会漏判（Sub_01 印尼语实测）
-                if fitted[i]["start"] + fitted[i]["dur"] > fitted[i + 1]["start"] + 0.02:
+                if fitted[i]["start"] + fitted[i]["dur"] > fitted[i + 1]["start"] + NEXT_GAP:
                     bad_i = i
                     break
-            last_over = bool(fitted) and (fitted[-1]["start"] + fitted[-1]["dur"] > duration - 0.02)
+            last_over = bool(fitted) and (fitted[-1]["start"] + fitted[-1]["dur"] > duration - NEXT_GAP)
+            if bad_i < 0 and last_over and len(work) >= 2:
+                # 2026-12-19：末句超片尾也尝试与上一句合并（以前末句直接进截断）
+                bad_i = len(work) - 2
             if bad_i < 0 and not last_over:
                 break
             if bad_i >= 0:
@@ -354,12 +360,14 @@ def main():
             # 合并到上限仍放不下 / 末句超片尾 → 截断兜底（带淡出），绝不让它压到下一句
             for i, f in enumerate(fitted):
                 nxt = fitted[i + 1]["start"] if i + 1 < len(fitted) else duration
-                limit = nxt - 0.02
+                limit = nxt - NEXT_GAP
                 if f["start"] + f["dur"] <= limit + 0.001:
                     continue
                 allowed = max(0.20, limit - f["start"])
                 if f["dur"] > allowed * 1.02:
-                    extra = min(1.20, f["dur"] / allowed)
+                    # 总 atempo 封顶 1.30（V1 硬规则）：fit 阶段可能已用 1.15，这里不能再盲乘 1.20
+                    # （实测叠到 1.38、总倍率 2.14×）。宁可截断也不把语速拉到听不清。
+                    extra = min(1.20, max(1.0, 1.30 / max(1e-6, f["atempo"])), f["dur"] / allowed)
                     if extra > 1.02:
                         tmp = f["wav"] + ".sp.wav"
                         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f["wav"], "-af", f"atempo={extra:.4f}",
@@ -372,6 +380,7 @@ def main():
                     cut_wav(f["wav"], allowed)
                     f["dur"] = wav_duration(f["wav"])
                     f["truncated"] = True
+                    f["trunc_ratio"] = round(1.0 - f["dur"] / max(1e-6, _orig), 3)
                     print(f"  [截断] {work[i]['key']} {_orig:.2f}s -> {f['dur']:.2f}s（窗口不够且已到合并上限）")
             break
 
@@ -447,6 +456,7 @@ def main():
             item.update(start=round(f["start"], 3), end=round(end, 3),
                         orig_start=round(f["orig_start"], 3), orig_end=round(f["orig_end"], 3),
                         rate_used=f["rate"], atempo_used=f["atempo"],
+                        truncated=bool(f.get("truncated", False)), trunc_ratio=f.get("trunc_ratio", 0.0),
                         f_start=int(round(f["start"] * fps)), f_end=int(round(end * fps)))
             sched.append(item)
             max_start_err = max(max_start_err, abs(f["start"] - f["orig_start"]))

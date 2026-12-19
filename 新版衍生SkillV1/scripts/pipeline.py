@@ -76,6 +76,58 @@ def main():
     ap.add_argument("--ignore-gate", action="store_true", help="质检闸失败仍继续合成（不建议）")
     a = ap.parse_args()
 
+    # ---------- 单实例锁（2026-12-19）：同一 work-root 同时只允许一个 pipeline ----------
+    # 实测同一命令可能被并发拉起两份：OCR/翻译/合成全做两遍、API 互相拖慢、日志互相覆盖。
+    os.makedirs(a.work_root, exist_ok=True)
+    _lock = os.path.join(a.work_root, ".pipeline.lock")
+
+    def _pid_alive(pid):
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return False
+            code = ctypes.c_ulong(0)
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok and code.value == 259)
+        except Exception:
+            return False
+
+    _got = False
+    for _try in range(2):
+        try:
+            with open(_lock, "x", encoding="utf-8") as _f:
+                _f.write(str(os.getpid()))
+            _got = True
+            break
+        except FileExistsError:
+            try:
+                _old = int((open(_lock, encoding="utf-8").read() or "0").strip())
+            except Exception:
+                _old = 0
+            if _old and _old != os.getpid() and _pid_alive(_old):
+                print(f"[pipeline] 已有实例在跑 (pid={_old})，本次退出，避免重复执行。", flush=True)
+                sys.exit(3)
+            try:
+                os.remove(_lock)
+            except Exception:
+                pass
+    if not _got:
+        print("[pipeline] 无法获取单实例锁，退出", flush=True)
+        sys.exit(3)
+
+    def _release_lock():
+        try:
+            if os.path.exists(_lock):
+                os.remove(_lock)
+        except Exception:
+            pass
+
+    import atexit
+    atexit.register(_release_lock)
+
     log_dir = a.log_dir or os.path.join(a.work_root, "logs")
     os.makedirs(log_dir, exist_ok=True)
     cache_dir = os.path.join(a.work_root, "prewarm_cache")
@@ -88,7 +140,7 @@ def main():
     cfgs = load_configs(a.configs)
     if not cfgs:
         raise SystemExit(f"配置目录为空: {a.configs}")
-    print(f"[pipeline] 共 {len(cfgs)} 个任务，阶段 {a.from_stage} → {a.to_stage}，并行 {a.jobs}", flush=True)
+    print(f"[pipeline] pid={os.getpid()} 共 {len(cfgs)} 个任务，阶段 {a.from_stage} → {a.to_stage}，并行 {a.jobs}", flush=True)
 
     si = STAGES.index(a.from_stage) if a.from_stage in STAGES else 0
     ei = STAGES.index(a.to_stage) if a.to_stage in STAGES else len(STAGES) - 1
