@@ -755,9 +755,10 @@ def main():
                     add.append(a_c)
                     new_segs.append(a_c)    # 补进来的段也参与后续判重
                 if replaced or add:
+                    # 注意：下面的 add 已并入 new_segs，不能再 + add（否则重复一句）
                     print(f"ASR 交叉校验：替换长字幕 {replaced} 条、补漏 {len(add)} 句"
-                          f"（OCR {len(segs)} 句 / ASR {len(_asr)} 段 → 最终 {len(new_segs)+len(add)} 句）", flush=True)
-                    segs = sorted(new_segs + add, key=lambda x: x["f0"])
+                          f"（OCR {len(segs)} 句 / ASR {len(_asr)} 段 → 最终 {len(new_segs)} 句）", flush=True)
+                    segs = sorted(new_segs, key=lambda x: x["f0"])
                     json.dump(dict(segments=segs, extra_boxes=band_extra),
                               open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         except Exception as _e:

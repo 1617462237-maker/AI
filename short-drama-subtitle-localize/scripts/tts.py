@@ -306,8 +306,9 @@ def main():
                                    orig_start=t_s, orig_end=t_e, sub_s=sub_s, sub_e=sub_e))
             bad_i = -1
             for i in range(len(work) - 1):
-                nxt_on = work[i + 1]["f0"] / fps
-                if fitted[i]["start"] + fitted[i]["dur"] > nxt_on + 0.02:
+                # 用下一句"对齐后的实际开口"判断，不能用字幕 f0 —— 对齐会把开口
+                # 提前到字幕前 0.25s，用字幕起点会漏判（Sub_01 印尼语实测）
+                if fitted[i]["start"] + fitted[i]["dur"] > fitted[i + 1]["start"] + 0.02:
                     bad_i = i
                     break
             last_over = bool(fitted) and (fitted[-1]["start"] + fitted[-1]["dur"] > duration - 0.02)
