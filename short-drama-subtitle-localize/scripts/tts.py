@@ -163,6 +163,17 @@ def align_targets(lines, fps, total_frames, ivs):
     return res
 
 
+def cut_wav(path, seconds):
+    """把配音 wav 截到 seconds 秒（结尾 30ms 淡出，避免爆音）"""
+    seconds = max(0.05, float(seconds))
+    out = path + ".cut.wav"
+    st = max(0.0, seconds - 0.03)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
+                    "-af", f"atrim=0:{seconds:.3f},afade=t=out:st={st:.3f}:d=0.03",
+                    "-ar", str(SR), "-ac", "1", "-c:a", "pcm_s16le", out], check=True)
+    os.replace(out, path)
+
+
 def fit_line_wav(mp3, wav, target_dur, base_rate, voice, text, key, cache_dir, pitch="+0Hz"):
     """单句合成并按目标时长适配：先改 edge-tts rate，再用 atempo 精修。返回 (wav_path, dur, rate, atempo)"""
     rate0 = int(base_rate)
@@ -260,8 +271,14 @@ def main():
             item["key"] = ln.get("key", f"S{i+1:02d}")
             work.append(item)
         print(f"[align] 原声语音段 {len(ivs)} 个，字幕句 {len(work)} 句")
+        # -------- 排布：合并有上限 + 严禁任何时间重叠（2026-12-19 修） --------
+        # 旧实现两处坑：① 合并循环最多 8 轮、每轮只并 1 对，句子密集时轮次用完就停，
+        # 剩下句子仍超窗；② 混音直接 += 不检查重叠 → "声音都叠加"。
+        MAX_MERGE = 2          # 单条最多由 2 句合并而来（防无限合并出巨型句）
         fitted = []
-        for round_i in range(8):
+        round_i = 0
+        while round_i < 40:
+            round_i += 1
             targets = align_targets(work, fps, total_frames, ivs)
             jobs0 = [(f"F{round_i}_{i}", w["text"], w["_voice"], rate, w.get("_pitch", "+0Hz")) for i, w in enumerate(work)]
             paths0 = synth_all(jobs0, cache)
@@ -273,11 +290,10 @@ def main():
                 wav, dur, rate_used, atempo_used = fit_line_wav(
                     paths0[f"F{round_i}_{i}"], wav, target_dur, rate, ln["_voice"], ln["text"], f"F{round_i}_{i}", cache,
                     ln.get("_pitch", "+0Hz"))
-                next_on = targets[i + 1][0] if i + 1 < len(work) else duration - 0.05
-                allowed = max(0.25, next_on - 0.05 - t_s)
+                next_on = targets[i + 1][0] if i + 1 < len(work) else duration - 0.02
+                allowed = max(0.25, next_on - 0.02 - t_s)
                 if dur > allowed + 0.01:
-                    # 总加速上限 1.12：fit_line_wav 里已经乘过一次 atempo，
-                    # 这里再乘会叠加（1.15×1.15=1.32，再配 rate 60% 就是 2 倍语速）
+                    # 总加速上限 1.12：fit_line_wav 里已经乘过一次 atempo，这里再乘会叠加
                     extra = min(1.12 / max(1.0, atempo_used), max_line_tempo, dur / allowed)
                     if extra > 1.01:
                         tmp = wav + ".tmp.wav"
@@ -288,24 +304,55 @@ def main():
                         dur = wav_duration(wav)
                 fitted.append(dict(wav=wav, start=t_s, dur=dur, rate=rate_used, atempo=atempo_used,
                                    orig_start=t_s, orig_end=t_e, sub_s=sub_s, sub_e=sub_e))
-            # 仍有句子压到下一句开口 → 与下一句合并为一条再重排
             bad_i = -1
             for i in range(len(work) - 1):
-                # 只在下句几乎紧接着开口时才合并。原来只要超出 0.04s 就合并，
-                # 导致"一句配音盖住两段对话"，听感像配错了人（用户 2026-12-18 反馈）。
-                # 允许本句最多压到下一句开口后 0.15s（自然对话本来就有轻微重叠）。
                 nxt_on = work[i + 1]["f0"] / fps
-                if fitted[i]["start"] + fitted[i]["dur"] > nxt_on + 0.15:
+                if fitted[i]["start"] + fitted[i]["dur"] > nxt_on + 0.02:
                     bad_i = i
                     break
-            if bad_i < 0:
+            last_over = bool(fitted) and (fitted[-1]["start"] + fitted[-1]["dur"] > duration - 0.02)
+            if bad_i < 0 and not last_over:
                 break
-            a1, a2 = work[bad_i], work[bad_i + 1]
-            print(f"  [合并] 句窗口过短，合并 {a1['key']}+{a2['key']}：{a1['text'][:16]} + {a2['text'][:16]}")
-            merged = dict(a1)
-            merged["text"] = a1["text"].rstrip() + " " + a2["text"].lstrip()
-            merged["f1"] = a2["f1"]
-            work[bad_i:bad_i + 2] = [merged]
+            if bad_i >= 0:
+                a1, a2 = work[bad_i], work[bad_i + 1]
+                if a1.get("_merge_n", 1) + a2.get("_merge_n", 1) <= MAX_MERGE:
+                    print(f"  [合并] 句窗口过短，合并 {a1['key']}+{a2['key']}：{a1['text'][:16]} + {a2['text'][:16]}")
+                    merged = dict(a1)
+                    merged["text"] = a1["text"].rstrip() + " " + a2["text"].lstrip()
+                    merged["f1"] = a2["f1"]
+                    merged["_merge_n"] = a1.get("_merge_n", 1) + a2.get("_merge_n", 1)
+                    work[bad_i:bad_i + 2] = [merged]
+                    continue
+            # 合并到上限仍放不下 / 末句超片尾 → 截断兜底（带淡出），绝不让它压到下一句
+            for i, f in enumerate(fitted):
+                nxt = fitted[i + 1]["start"] if i + 1 < len(fitted) else duration
+                limit = nxt - 0.02
+                if f["start"] + f["dur"] <= limit + 0.001:
+                    continue
+                allowed = max(0.20, limit - f["start"])
+                if f["dur"] > allowed * 1.02:
+                    extra = min(1.20, f["dur"] / allowed)
+                    if extra > 1.02:
+                        tmp = f["wav"] + ".sp.wav"
+                        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f["wav"], "-af", f"atempo={extra:.4f}",
+                                        "-ar", str(SR), "-ac", "1", "-c:a", "pcm_s16le", tmp], check=True)
+                        os.replace(tmp, f["wav"])
+                        f["atempo"] = round(f["atempo"] * extra, 4)
+                        f["dur"] = wav_duration(f["wav"])
+                if f["dur"] > allowed + 0.001:
+                    _orig = f["dur"]
+                    cut_wav(f["wav"], allowed)
+                    f["dur"] = wav_duration(f["wav"])
+                    f["truncated"] = True
+                    print(f"  [截断] {work[i]['key']} {_orig:.2f}s -> {f['dur']:.2f}s（窗口不够且已到合并上限）")
+            break
+
+        # 硬校验：排布不得有任何重叠（发现即报错，不出坏音频）
+        for i in range(len(fitted) - 1):
+            if fitted[i]["start"] + fitted[i]["dur"] > fitted[i + 1]["start"] + 0.06:
+                raise RuntimeError(
+                    f"配音排布重叠: {work[i]['key']} 结束 {fitted[i]['start'] + fitted[i]['dur']:.3f}s > "
+                    f"{work[i + 1]['key']} 开口 {fitted[i + 1]['start']:.3f}s")
 
         n = int(round((duration + 0.05) * SR))
         mix = np.zeros(n, dtype=np.float32)

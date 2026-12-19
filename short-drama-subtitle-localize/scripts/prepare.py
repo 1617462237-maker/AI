@@ -20,6 +20,15 @@ def call(script, *args):
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
 
+# 全片声明/贴片特征词：这些不是台词，命中一律剔除（两处防线：band_ocr + 这里）
+BAN_CLAIM = ("本故事纯属虚构", "内容由AI生成", "热门短剧", "请勿模仿", "剧情虚构", "如有雷同")
+
+
+def has_banned_text(t):
+    t = t or ""
+    low = t.lower()
+    return any(k in t or k in low for k in BAN_CLAIM)
+
 
 def translate(texts, target="西班牙语"):
     if not texts:
@@ -56,18 +65,27 @@ def translate(texts, target="西班牙语"):
     raise RuntimeError("翻译失败: " + last)
 
 
-def band_ocr(src, band, fps, n, out_json, step=8):
+def band_ocr(src, band, fps, n, out_json, step=8, sub_cy=None, ban_texts=None):
     """逐帧 OCR 扫字幕带，按文本变化切句。
     - 上下留白 pad：band 常常只框到字幕第一行，第二行会被切掉
     - 多行拼接：同一句可能被 OCR 拆成多行
     - 相似度聚类 + 变体投票：抗字幕切换过渡帧的截断/混叠
-    - 链式区间：相邻句不重叠"""
+    - 链式区间：相邻句不重叠
+    - sub_cy：字幕所在水平线中心。字幕固定在这条线上，偏离超过 70px 的行
+      （底部声明、角标、场景字）不算台词——这是 2026-12-19 的事故防线：
+      字幕带被声明撑到 287px 时，声明被当成台词配了 7 句假对白。
+    - ban_texts：全片常驻贴片/声明文本（来自 layout overlays），相似度 >=0.6 直接丢。
+    """
     import cv2
     import difflib
     import numpy as np
 
     ocr = get_ocr()
     y0, y1 = band if band else [int(n * 0.6), int(n * 0.9)]
+    # 全片声明/贴片特征词（底部免责声明、顶部剧名标签），命中一律不算台词
+    BAN_KW = ("本故事纯属虚构", "内容由AI生成", "热门短剧", "请勿模仿", "剧情虚构",
+              "如有雷同", "纯属虚构", "内容由ai生成", "本故事纯属", "请勿模仿")
+    ban_texts = [t for t in (ban_texts or []) if t and len(t) >= 4]
 
     cap = cv2.VideoCapture(src)
     ok, fr0 = cap.read()
@@ -93,8 +111,20 @@ def band_ocr(src, band, fps, n, out_json, step=8):
     def sim(a, b):
         return difflib.SequenceMatcher(None, norm_key(a), norm_key(b)).ratio()
 
+    def is_banned(text):
+        t = (text or "").strip()
+        if not t:
+            return False
+        low = t.lower()
+        if any(k in t or k in low for k in BAN_KW):
+            return True
+        for bt in ban_texts:
+            if sim(t, bt) >= 0.6:
+                return True
+        return False
+
     def pick(res):
-        """全帧 OCR 结果里挑字幕行：中心落在字幕带内、宽度够宽。
+        """全帧 OCR 结果里挑字幕行：中心落在字幕带内、贴近字幕中心线、不是声明文本。
         返回 (字幕行, 其他文字框)。"""
         rows_ = []
         for it in (res or []):
@@ -106,6 +136,12 @@ def band_ocr(src, band, fps, n, out_json, step=8):
             bb = [int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))]
             cy = (bb[1] + bb[3]) / 2
             if cy < y0 - 25 or cy > y1 + 25:
+                continue
+            # 字幕固定在同一水平线上：偏离字幕中心线 >70px 的不是字幕
+            # （底部声明/角落水印/场景招牌——它们由 scan_all_text 打码）
+            if sub_cy is not None and abs(cy - sub_cy) > 70:
+                continue
+            if is_banned(txt):
                 continue
             if (bb[2] - bb[0]) < 0.15 * W0:
                 continue
@@ -128,13 +164,15 @@ def band_ocr(src, band, fps, n, out_json, step=8):
         # 以最靠近字幕带中心的行为锚，只收锚附近的相邻行（覆盖两行字幕），
         # 远处的行（剧名/水印）留给 scan_all_text 单独处理。
         if len(pool) > 1:
-            band_cy = (y0 + y1) / 2
+            band_cy = sub_cy if sub_cy is not None else (y0 + y1) / 2
             pool.sort(key=lambda r: abs((r["bbox"][1] + r["bbox"][3]) / 2 - band_cy))
             anchor = (pool[0]["bbox"][1] + pool[0]["bbox"][3]) / 2
             pool = [r for r in pool
                     if abs((r["bbox"][1] + r["bbox"][3]) / 2 - anchor) < 90]
             pool.sort(key=lambda r: r["bbox"][1])
         text = "".join(r["text"] for r in pool)
+        if is_banned(text):
+            return None, []
         # 整行是《剧名》的不是台词（片头/片尾剧名标签），当场景文字交给 scan 打码
         t_strip = re.sub(r"^[《\s]+|[》\s]+$", "", text)
         if text.startswith("《") and text.endswith("》") and 4 <= len(t_strip) <= 40:
@@ -251,7 +289,7 @@ def band_ocr(src, band, fps, n, out_json, step=8):
         f0 = r["first"]
         last = max(r["last"], f0 + 1)
         segs.append(dict(f0=f0, last=last, text=r["rep"], bbox=r["bbox"] or [0, y0, 0, y1]))
-    segs = [s for s in segs if s["text"].strip()]
+    segs = [s for s in segs if s["text"].strip() and not is_banned(s["text"])]
 
     # 非中文成行文字（原片自带英文字幕/水印）按位置聚簇，输出成额外打码区
     oc = []
@@ -470,11 +508,33 @@ def line_f0_pyin(x, sr, t0, t1, fmax=380):
     return float(np.median(v))
 
 
-def assign_voices(src, segs, fps, work=None):
-    """说话人聚类 + 全片固定音色：
-    逐句测基频 → 按音高相近程度聚成若干说话人簇（同一人同一簇）→
-    每簇统一给一个 voice（male/female/child），同簇的所有句子音色完全相同。
+def _source_md5(path):
+    """源片指纹：大小 + 前 8MB + 后 1MB 的 md5（不读全文件，大文件也快）"""
+    import hashlib
+    h = hashlib.md5()
+    sz = os.path.getsize(path)
+    h.update(str(sz).encode())
+    with open(path, "rb") as f:
+        h.update(f.read(8 * 1024 * 1024))
+        if sz > 9 * 1024 * 1024:
+            f.seek(max(0, sz - 1024 * 1024))
+            h.update(f.read(1024 * 1024))
+    return h.hexdigest()
+
+
+def assign_voices(src, segs, fps, work=None, cache_dir=None):
+    """音色分配（2026-12-19 重写：解决男女混判、同人忽男忽女、串片）：
+    1) 逐句测基频：优先用 demucs 分离后的 vocals，pyin 取有声帧中位数（失败回退自相关法）；
+       短句窗口向两侧补到至少 0.45s，提高稳定性。
+    2) 绝对音高带分档：男 <160Hz / 女 160~265 / 童 >265。不再用整条中位数做相对
+       分档——整片中位数一变（如全是高音童声），整条的分档就歪。
+    3) 时间平滑：相邻句同角色；孤立单句（左右同角色且与自己不同、音高差 <1.5 倍）
+       并入两侧，避免同一个人一句男一句女。
+    4) 音色表按【源片】隔离存档：cache_dir/voice_map.json，写源片指纹(md5)+句数+f0 序列；
+       读时逐项校验，对不上就重算。同一源片的泰语/印尼语共用一份，但绝不跨源片串用
+       （每个源片一个目录，指纹校验兜底）。
     """
+    import hashlib
     import numpy as np
     work = work or os.path.dirname(os.path.abspath(src))
     wav16 = os.path.join(work, "src_audio16k.wav")
@@ -495,70 +555,90 @@ def assign_voices(src, segs, fps, work=None):
     vals = []
     for s in segs:
         t0, t1 = s["f0"] / fps, (s["last"] + 1) / fps
+        if t1 - t0 < 0.45:          # 短句窗口太短基频测不稳，向两侧补到 0.45s
+            mid = (t0 + t1) / 2
+            t0, t1 = max(0.0, mid - 0.225), mid + 0.225
         v = line_f0_pyin(x, sr, t0, t1)
         if v is None:
             v = line_f0(use_wav, t0, t1)
-        vals.append(v)
+        vals.append(round(v, 1) if v else None)
+
+    n = len(segs)
+    # ---------- 尝试复用同源片的音色表（先校验，不匹配就重算） ----------
+    src_key = _source_md5(src)
+    vmap_path = os.path.join(cache_dir or work, "voice_map.json")
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    try:
+        if os.path.exists(vmap_path):
+            vm = json.load(open(vmap_path, encoding="utf-8"))
+            same = (vm.get("src_md5") == src_key and vm.get("n") == n
+                    and len(vm.get("voices", [])) == n)
+            if same:
+                for a, b in zip(vals, vm.get("f0") or []):
+                    if a is None or b is None:
+                        continue
+                    if a / b > 1.4 or b / a > 1.4:
+                        same = False
+                        break
+            if same:
+                print("VOICES 复用同源片音色表:", vm["voices"],
+                      "f0:", [round(v) if v else None for v in vals])
+                return list(vm["voices"]), vm.get("clusters", [])
+    except Exception:
+        pass
 
     known = [v for v in vals if v]
     if not known:
-        return ["female"] * len(segs), []
+        return ["female"] * n, []
 
-    # 1) 八度校正：短句上 pyin 常把 220Hz 测成 110Hz（差一个八度）。
-    #    相对中位数偏离超过 ~1.7 倍的拉回一个八度，否则后面分角色会被测量误差带偏。
-    _m0 = float(np.median(known))
-    fixed = []
-    for v in vals:
-        if v:
-            r = v / _m0
-            if r < 0.58:
-                v = v * 2
-            elif r > 1.72:
-                v = v / 2
-        fixed.append(v)
-    known = [v for v in fixed if v]
-    med = float(np.median(known))
-
-    # 2) 单说话人检验：只有音高高度集中才是同一人（解说/旁白）。
-    #    原来阈值 2.0 太宽——真实男女对话(120 vs 220)的 10~90 分位比值只有 1.5~1.8，
-    #    会被整条吞成单人音色（261218 批次 26 条里 20 条因此只剩一种音色）。
-    #    改为 1.35：波动 <35% 才算同一人。
-    lo, hi = float(np.percentile(known, 10)), float(np.percentile(known, 90))
-    if len(segs) < 3 or hi / max(lo, 1.0) < 1.35:
-        role = "male" if med < 150 else ("child" if med > 250 else "female")
-        clusters = [dict(items=list(range(len(segs))), med=med, role=role)]
-        print("VOICES f0:", [round(v) if v else None for v in fixed],
-              "SINGLE-SPEAKER med=", round(med), "->", role)
-        return [role] * len(segs), clusters
-
-    # 3) 多角色：按相对中位数的比值分档（比绝对 150/250 稳，不受整片音区偏移影响）
-    print("VOICES f0:", [round(v) if v else None for v in fixed],
-          "MULTI med=", round(med), "disp=", round(hi / max(lo, 1.0), 2))
-    # 先按绝对音区定"基准角色"，再用相对比值分叉。
-    # 纯相对分档在"全片偏高音/偏低音"时会整片判错——05 号全片 309/315Hz（童声）
-    # 被当成女声基准，177Hz 的成人反而判成男声。
-    idx = sorted(range(len(fixed)), key=lambda i: (fixed[i] is None, fixed[i] or 0))
-    roles = ["female"] * len(segs)
-    for i in idx:
-        v = fixed[i]
+    def band_role(v):
         if v is None:
-            continue
-        r = v / med
-        if med > 265:              # 童声区：基准 child，明显偏低是成人
-            roles[i] = "child" if r > 0.78 else ("male" if r < 0.55 else "female")
-        elif med < 145:            # 男声区：基准 male
-            roles[i] = "male" if r < 1.55 else "female"
-        else:                      # 女声区（常态）
-            roles[i] = "male" if r < 0.80 else ("child" if r > 1.22 else "female")
+            return None
+        if v < 160:
+            return "male"
+        if v > 265:
+            return "child"
+        return "female"
+
+    raw = [band_role(v) for v in vals]
+    roles = list(raw)
+    for i in range(n):
+        if roles[i] is None:
+            roles[i] = roles[i - 1] if (i > 0 and roles[i - 1]) else (
+                roles[i + 1] if (i + 1 < n and roles[i + 1]) else "female")
+
+    def close_enough(vi, vj):
+        if vi is None or vj is None:
+            return True
+        return max(vi, vj) / max(1e-6, min(vi, vj)) < 1.5
+
+    for _ in range(6):
+        changed = False
+        for i in range(1, n - 1):
+            if roles[i - 1] == roles[i + 1] and roles[i] != roles[i - 1] \
+                    and close_enough(vals[i], vals[i - 1]) and close_enough(vals[i], vals[i + 1]):
+                roles[i] = roles[i - 1]
+                changed = True
+        if not changed:
+            break
+
+    print("VOICES f0:", [round(v) if v else None for v in vals], "raw:", raw, "->", roles)
     clusters = []
     for role in ("male", "female", "child"):
         items = [i for i, rr in enumerate(roles) if rr == role]
         if items:
-            # 有些句子基频测不出（None），默认落进 female 簇，算中位数时必须排除，
-            # 否则 np.median 对 None 抛 TypeError（08 号实测崩溃）
-            _cv = [fixed[i] for i in items if fixed[i] is not None]
-            clusters.append(dict(items=items, med=float(np.median(_cv)) if _cv else med, role=role))
+            cv = [vals[i] for i in items if vals[i] is not None]
+            clusters.append(dict(items=items, med=float(np.median(cv)) if cv else None, role=role))
+    try:
+        tmp = vmap_path + ".tmp"
+        json.dump(dict(src_md5=src_key, n=n, voices=roles, f0=vals, clusters=clusters),
+                  open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+        os.replace(tmp, vmap_path)
+    except Exception as e:
+        print(f"[警告] 写音色表失败: {type(e).__name__}", flush=True)
     return roles, clusters
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -600,9 +680,20 @@ def main():
     # 3) 字幕带 OCR 取台词
     segs_path = os.path.join(work, "segments.json")
     if not os.path.exists(segs_path):
-        band_ocr(norm_path, layout.get("band"), layout["video"]["fps"], layout["video"]["frames"], segs_path)
+        # 字幕中心线：优先用 layout 的 subtitle_center，但若它落在底部条带
+        # （y>86%H，就是被常驻声明带偏了）则不采用，仅靠 ban 过滤兜底
+        _sc = layout.get("subtitle_center") or [0, 0]
+        _H = layout["video"]["height"]
+        _sub_cy = _sc[1] if 0 < _sc[1] < 0.86 * _H else None
+        _ban = [o.get("text", "") for o in layout.get("overlays", [])]
+        band_ocr(norm_path, layout.get("band"), layout["video"]["fps"], layout["video"]["frames"],
+                 segs_path, sub_cy=_sub_cy, ban_texts=_ban)
     segs_data = json.load(open(segs_path, encoding="utf-8"))
     segs = segs_data["segments"]
+    _n0 = len(segs)
+    segs = [x for x in segs if not has_banned_text(x.get("text", ""))]
+    if len(segs) < _n0:
+        print(f"[过滤] 剔除 {_n0 - len(segs)} 句声明/贴片文本", flush=True)
     band_extra = segs_data.get("extra_boxes", [])
     if not segs:
         print("字幕带 OCR 无结果，启用 ASR 兜底")
@@ -610,17 +701,15 @@ def main():
         json.dump(dict(segments=segs, extra_boxes=band_extra),
                   open(segs_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     elif base.get("asr_crosscheck", True):
-        # ASR 交叉校验：字幕是花字/低对比度时 OCR 会漏句（实测 261218 的 15 号
-        # 只有 3 句、实际对白 8 句，漏掉的 5 句完全没配音）。
-        # ASR 段数明显多于 OCR 句数（>=1.6 倍）时，把时间不重叠的段补进来。
+        # ASR 交叉校验（2026-12-19 改为始终执行、逐段比对）：
+        # ① 原片字幕是"长条字幕"（一条字幕盖 4~5 句对白）→ 用 ASR 细分段替换（继承打码框）
+        # ② 任何有人声但没字幕覆盖的时间段 → 补成台词（原来只在 ASR 段数 >= OCR×1.6
+        #    才启动，偶然漏 1 句就悄悄过去了，表现为"某个人物没有配音"）
         try:
             _fps = layout["video"]["fps"]
+            _dur = layout["video"]["frames"] / _fps
             _asr = asr_segments(norm_path, work, _fps, layout["video"]["frames"])
-            if len(_asr) >= len(segs) * 1.6:
-                # 两种情况都要处理：
-                # a) 时间空隙里漏掉的句子 → 直接补
-                # b) 原片字幕是"长条字幕"（一条字幕盖住 4~5 句对白，跨度 >2.5s）→
-                #    用 ASR 的细分段替换它，否则配音只会念第一条，后面全丢
+            if _asr:
                 new_segs = []
                 replaced = 0
                 for x in segs:
@@ -637,8 +726,34 @@ def main():
                         new_segs.append(x)
                 add = []
                 for a_s in _asr:
-                    if not any(a_s["f0"] <= y["last"] and a_s["last"] >= y["f0"] for y in new_segs):
-                        add.append(a_s)
+                    a0, a1 = a_s["f0"] / _fps, (a_s["last"] + 1) / _fps
+                    if a1 - a0 < 0.35:
+                        continue
+                    if a0 >= _dur or a1 > _dur + 0.3:
+                        continue
+                    # 去重（2026-12-19 收紧）：ASR 时间与字幕时间有轻微偏移，
+                    # 只按"重叠 >0.5s"会把已识别的短句重复补进来（Apa? + Apa?）。
+                    # 判重三条任一命中即认为已有字幕：重叠 >25%、起点相差 <0.6s 且文本相似、
+                    # 或落在已有句的 ±0.5s 范围内。
+                    dup = False
+                    for y in new_segs:
+                        y0_, y1_ = y["f0"] / _fps, (y["last"] + 1) / _fps
+                        ovl = max(0.0, min(a1, y1_) - max(a0, y0_))
+                        if ovl > 0.25 * (a1 - a0):
+                            dup = True
+                            break
+                        if abs(a0 - y0_) < 0.6 and sim_text(a_s["text"], y.get("text", "")) >= 0.45:
+                            dup = True
+                            break
+                        if y0_ - 0.35 <= a0 and a1 <= y1_ + 0.35:
+                            dup = True
+                            break
+                    if dup:
+                        continue
+                    a_c = dict(a_s)
+                    a_c["bbox"] = None      # ASR 段没有字幕框，用字幕中心窄带打码
+                    add.append(a_c)
+                    new_segs.append(a_c)    # 补进来的段也参与后续判重
                 if replaced or add:
                     print(f"ASR 交叉校验：替换长字幕 {replaced} 条、补漏 {len(add)} 句"
                           f"（OCR {len(segs)} 句 / ASR {len(_asr)} 段 → 最终 {len(new_segs)+len(add)} 句）", flush=True)
@@ -738,7 +853,8 @@ def main():
     # 按原片每句音高判定说话人：男(<145Hz) / 女(145-225Hz) / 童声(>225Hz)。
     # 先逐句算基频，再用整体分布校正阈值，避免整片女声被误判成童声。
     _t("auto_leftover+regions")
-    voices_by_line, _clusters = assign_voices(norm_path, segs, info["fps"])
+    voices_by_line, _clusters = assign_voices(norm_path, segs, info["fps"],
+                                              cache_dir=base.get("separate_cache") or work)
     _t("assign_voices")
 
     lines = []

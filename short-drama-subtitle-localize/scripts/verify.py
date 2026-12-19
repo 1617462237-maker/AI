@@ -108,6 +108,35 @@ def main():
     ap.add_argument("--step", type=int, default=12, help="OCR 抽样间隔帧")
     a = ap.parse_args()
     cfg = load_json(a.config)
+
+    # 第零关：质量硬闸（2026-12-19 事故后新增，任一不过直接判失败）
+    # ① 台词里不得混入全片声明/贴片文本（"本故事纯属虚构 内容由AI生成…" 被当台词配音）
+    BAN_CLAIM = ("本故事纯属虚构", "内容由AI生成", "热门短剧", "请勿模仿", "剧情虚构", "如有雷同")
+    _bad_txt = [l.get("zh") or l.get("text", "") for l in cfg.get("lines", [])
+                if any(k in (l.get("zh") or l.get("text", "")) for k in BAN_CLAIM)]
+    if _bad_txt:
+        print(f"[失败] 台词混入声明/贴片文本 {len(_bad_txt)} 句: {_bad_txt[:2]}")
+        sys.exit(1)
+    # ② 配音排布不得重叠、不得越出片长（声音叠加事故）
+    _sched_path = os.path.join(os.path.dirname(os.path.abspath(a.config)), "schedule_dubbed.json")
+    if os.path.exists(_sched_path):
+        _sched = sorted(load_json(_sched_path).get("sched", []), key=lambda x: x.get("start", 0))
+        _dur_v = probe_video(a.dubbed)["duration"] if os.path.exists(a.dubbed) else cfg.get("total_frames", 0) / 25.0
+        _ov = []
+        for _i in range(len(_sched) - 1):
+            _e = _sched[_i].get("end", 0)
+            if _e > _sched[_i + 1].get("start", 0) + 0.06:
+                _ov.append((_sched[_i].get("key"), round(_e - _sched[_i + 1]["start"], 2)))
+        if _ov:
+            print(f"[失败] 配音排布重叠 {len(_ov)} 处: {_ov[:3]}")
+            sys.exit(1)
+        if _sched and _sched[-1].get("end", 0) > _dur_v + 0.30:
+            print(f"[失败] 末句配音结束 {_sched[-1]['end']:.2f}s 超出片长 {_dur_v:.2f}s（会被裁掉）")
+            sys.exit(1)
+        if any(it.get("start", 0) >= _dur_v for it in _sched):
+            print("[失败] 存在起始时间超出片长的配音句（完全没声）")
+            sys.exit(1)
+
     # 第一关：尺寸硬校验。尺寸不对后面全白做，所以放在最前。
     for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
         if not os.path.exists(path):
