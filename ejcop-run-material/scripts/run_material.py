@@ -66,6 +66,55 @@ def fetch_day(date_str, token):
     return rows
 
 
+def fetch_range(start, end, token):
+    """整周一次性拉取（pageSize 必须 <=100，接口对大 pageSize 返回空）。"""
+    rows, page = [], 1
+    while True:
+        q = urllib.parse.urlencode({"startDate": start, "endDate": end,
+                                    "pageNum": page, "pageSize": 100})
+        data = http_json(BASE + "/ad/tiktok/report/material-metric/list?" + q, token)
+        batch = data.get("rows") or []
+        rows += batch
+        total = data.get("total") or 0
+        if not batch or len(rows) >= total or page > 40:
+            break
+        page += 1
+    return rows
+
+
+def collect_whole(start, end, token):
+    """按整周拉取，每条素材的消耗归到它自己的 uploadTime 日期（搜索自定义列=上传时间口径）。"""
+    rows = fetch_range(start, end, token)
+    lo = dt.date.fromisoformat(start)
+    hi = dt.date.fromisoformat(end)
+    agg = {}
+    for r in rows:
+        spend = float(r.get("spend") or 0)
+        if spend <= 0:
+            continue
+        ut = (r.get("uploadTime") or "")[:10]
+        try:
+            ud = dt.date.fromisoformat(ut)
+        except Exception:
+            ud = None
+        if ud is None or not (lo <= ud <= hi):
+            continue          # 上传时间不在窗口内的不要
+        m = COVER_FID.search(r.get("coverUrl") or "")
+        fid = m.group(1) if m else None
+        key = fid or f"name:{r.get('uploadUser')}|{r.get('videoName')}"
+        a = agg.get(key)
+        if not a:
+            a = agg[key] = {
+                "fileId": fid, "uploadUser": r.get("uploadUser"), "videoName": r.get("videoName"),
+                "coverUrl": r.get("coverUrl"), "days": {}, "videoId": r.get("videoId"),
+            }
+        ds = ud.isoformat()
+        a["days"][ds] = round(a["days"].get(ds, 0) + spend, 2)
+        if r.get("coverUrl"):
+            a["coverUrl"] = r["coverUrl"]
+    return agg
+
+
 def collect(start, end, token):
     """按天拉取，返回 {key: agg}，key 优先用素材库 fileId。"""
     day = dt.date.fromisoformat(start)
@@ -190,9 +239,18 @@ def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_ro
         if expect_size and os.path.getsize(path) == expect_size:
             return "skip", path
     acc = http_json(BASE + "/assets/drive/files/%s/download-access" % uid, token, method="POST", payload={})
-    url = (acc.get("data") or {}).get("url")
+    data = acc.get("data") or {}
+    url = data.get("url")
     if not url:
         return "fail", "no download url: %s" % json.dumps(acc, ensure_ascii=False)[:160]
+    # 2026-12-18: 网站“操作-下载”给的文件名在 download-access.data.fileName
+    # （素材详情的 fileName 没有这个 U<数字> 前缀），必须用它，保持原样不加不减。
+    dl_name = data.get("fileName") or expect_name
+    if dl_name != expect_name:
+        expect_name = dl_name
+        path = os.path.join(dest_dir, expect_name)
+        if os.path.exists(path) and not force and expect_size and os.path.getsize(path) == expect_size:
+            return "skip", path
     tmp = path + ".part"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -321,12 +379,13 @@ def main():
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--dedupe-apply", action="store_true", help="把窗口内同名重复的旧副本挪到 _重复")
     ap.add_argument("--manifest", default=None)
+    ap.add_argument("--whole-window", action="store_true", help="整周一次拉取并按 uploadTime 归档（搜索自定义列=上传时间口径）；按天查为空时用这个")
     a = ap.parse_args()
     if not a.list_only and not a.out:
         ap.error("--out 必填；只想看名单请加 --list-only")
 
     token = load_token(a)
-    agg = collect(a.start, a.end, token)
+    agg = collect_whole(a.start, a.end, token) if a.whole_window else collect(a.start, a.end, token)
 
     hits = []
     for a_item in agg.values():

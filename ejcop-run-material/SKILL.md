@@ -86,6 +86,14 @@ python scripts/daily_auto.py --skip-report    # 不导出下载数据 CSV（默�
 - 登录态过期会先自动试 `refresh_token.py`（需要带 playwright 的解释器，脚本里已候选 `envs/default/Scripts/python.exe`）；失败再提示手动。
 - 裂变完如需人工归并修正（合并同剧异名、把「印尼素材 / 印尼素材1212」这类被自动合并的拆回），用 `unify_drama.py apply`。
 
+## 整周口径 --whole-window（2026-12-19 新增，重要）
+
+- **坑**：报表页有「搜索自定义列」筛选。网页上默认按 statDate 展示，而数据行的 `statDate` 全是 null；只有把自定义列改成「上传时间」才会按 `uploadTime` 查全。脚本直接调 list 接口时，`startDate=endDate` 按天查几乎全空（12.14 只 34 条/24.25），但 `startDate<>endDate` 整周一次拉能返回 2503 条、uploadTime 全落在本周。
+- **接口限制**：`pageSize` 必须 <=100，传 500/2000 直接返回空。
+- **正确做法**：查一段日期窗口的消耗时，用 `--whole-window`：整周一次拉取，每条消耗归到它自己的 `uploadTime` 那天，peakDay 也按 uploadTime。命中数和网页「上传时间」口径一致。
+- 本次实测：12.14–12.19 整周，--threshold 100 命中 23 条；按天查只有 3~34 条/天、命中 0。
+- 用法：`python scripts/run_material.py --start ... --end ... --threshold 100 --whole-window --out ...`
+
 ## 结果核对
 
 1. 每个子目录条目数 + 总大小，和脚本摘要对得上。
