@@ -354,3 +354,17 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 6. **批量验收回听**：`verify_batch.py` 默认开 whisper（新增 `--no-whisper` 关闭）；verify 回听 0 段且有台词 → 失败；临时 wav 改放系统临时目录。
 7. **提速/防重**：prewarm 翻译各语种并行；prewarm 配音预热基准 rate + 55 两档（实测 196 句里 113 句用 55，以前运行时 2 并发补合成很慢）；`pipeline.py` 加单实例锁（同 work-root 第二份自动退出，防重复跑双倍 API 费用）。
 实测：CTA 全部完整；6 任务配音截断 23→14 句、严重截断 10→5 句；verify 全过且带 whisper 回听；剩余严重截断集中在印尼语密集短句（Sub_04/10/11），由 qc 硬告警拦截。
+
+## 第十三轮：adx 261221 批次（30 源 × 泰/印尼双版本，2026-12-21）
+`work/adx261221`：60 任务，首轮 verify 51 PASS / 9 FAIL，修复后 **60/60 PASS**；qc：平均糊 8.9%、多音色 50/60、硬缺陷 17（主要印尼语严重截断）。
+1. **`tts.py` 旧模式解包崩溃**：continuous/anchor 分支 `for i,(key,text,voice,_) in enumerate(jobs)` 但 jobs 已是 5 元组（含 pitch）→ 任何没写 `tts.mode=align` 的 config 直接报 ValueError 不出片。改为 `(key,text,voice,_rate,_pitch)`。
+2. **`prepare.py` 去重两处增强**（都在台词生成前）：
+   - 同文本且时间重叠 ≥50% 只留跨度大的（ASR 补漏与 OCR 重复，例：Sub_01“好漂亮啊”配两遍）；
+   - 相似文本去重（数字写法差异"3天后…"vs"三天后…"，`s_norm` 数字转中文 + `s_sim≥0.80`，例：Sub_27 开头同句两份，前面那句被截 33%）。
+3. **对位容差**：`verify.py`/`check_alignment.py` 的"借空档"判据加 0.02s（原 1e-6 把 2~10ms 的帧粒度舍入误差判 FAIL，全批 6 条误伤）。
+4. **`tts.py` 收尾尾裁**：排布循环判据是"越过下一句开口 +0.03"，verify 要求"开口前 0.03"，这 60ms 灰区里的句子必被 verify 判 FAIL；新增收尾对 `end > next-0.03` 的句子削尾（≤80ms，听不出），把两侧口径统一。
+5. **`MAX_MERGE` 可配**（`config.tts.max_merge`，默认 2）：印尼语遇到 0.28~0.5s 超短窗口必须并 3 句才塞得下（Sub_26 直降 4 条严重截断）。
+6. **语种基准语速必须与翻译预算对齐**：prepare 的字数预算按 rate55+atempo1.15 算（CPS th26/id30），印尼语 config 仍用默认 rate20 时预算被吃穿（30 条 id 全批 111 句截断/38 句严重）；改 rate=55 后降到 84/30。这个坑以后开新语种必查。
+7. **定向缩短脚本 `fix_short.py`**（批次目录内）：对 trunc_ratio≥0.20 的句子按"实际窗口×CPS×0.92"给字数预算，LLM 只重写这些句子，重跑后严重截断再降一档。剩余严重截断集中在物理上塞不下的单字/双字超短句（如 0.28s 念 "Setahun"），属语言膨胀硬限制。
+8. **CTA 位置**：竖屏 cta center 用 `max(24, fs*1.1)`→ y48，与 720x1280 红框一致；假阳性：verify 的"CTA 黄字包围盒"会把画面里的黄色道具一起框进来，仅作参考。
+实测：60 任务（30 源 × th/id），输出 `adx导出/泰语|印尼语` 各 60 个（配音版+原配音版），全部 720x1280/25fps；verify 60/60 PASS（尺寸/音轨/漏码/排布/声明/whisper 回听全过）。
