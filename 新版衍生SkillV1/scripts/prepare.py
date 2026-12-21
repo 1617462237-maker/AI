@@ -685,20 +685,6 @@ def assign_voices(src, segs, fps, work=None, cache_dir=None):
     return roles, clusters
 
 
-def s_norm(t):
-    """去空白/标点，阿拉伯数字与常见中文数字统一，用于近似去重"""
-    _d = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
-          "6": "六", "7": "七", "8": "八", "9": "九"}
-    t = t or ""
-    t = "".join(_d.get(ch, ch) for ch in t)
-    return "".join(ch for ch in t if ch.isalnum())
-
-
-def s_sim(a, b):
-    import difflib
-    return difflib.SequenceMatcher(None, s_norm(a), s_norm(b)).ratio()
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True, help="基础配置 JSON（含 src/out_dir/lang/work_dir/naming/tts 等）")
@@ -844,34 +830,6 @@ def main():
     if len(_keep) < len(segs):
         print(f"[过滤] 去除整句/半句重复 {len(segs) - len(_keep)} 句", flush=True)
         segs = _keep
-
-    # 完全相同文本且时间重叠（ASR 补漏与 OCR 重复）→ 只留跨度更大的一条
-    if len(segs) > 1:
-        _ord = sorted(range(len(segs)), key=lambda k: -(segs[k]["last"] - segs[k]["f0"]))
-        _drop = set()
-        for _i in _ord:
-            if _i in _drop:
-                continue
-            _a = segs[_i]
-            _ta = (_a.get("text") or "").strip()
-            if not _ta:
-                continue
-            for _j in _ord:
-                if _j == _i or _j in _drop:
-                    continue
-                _b = segs[_j]
-                _tb = (_b.get("text") or "").strip()
-                if not _tb:
-                    continue
-                if s_norm(_tb) != s_norm(_ta) and s_sim(_tb, _ta) < 0.80:
-                    continue
-                _ov = min(_a["last"], _b["last"]) - max(_a["f0"], _b["f0"])
-                _short = min(_a["last"] - _a["f0"], _b["last"] - _b["f0"]) + 1
-                if _ov > 0.5 * _short:
-                    _drop.add(_j)
-        if _drop:
-            print(f"[过滤] 去除同文本重叠重复 {len(_drop)} 句", flush=True)
-            segs = [s for k, s in enumerate(segs) if k not in _drop]
 
     if a.ocr_only:
         json.dump(dict(segments=segs, extra_boxes=band_extra, asr_done=True),

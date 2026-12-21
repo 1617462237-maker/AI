@@ -22,7 +22,7 @@ def main():
         next_start = sched[i + 1]["start"] if i + 1 < len(sched) else 1e9
         # 与 tts.py 的 NEXT_GAP 保持一致（0.03s）：以前这里写 0.04、tts 用 0.02，
         # 导致"借空档"句被判 FAIL（2026-12-19 统一口径）
-        borrow_ok = s["end"] <= next_start - 0.03 + 0.02   # 偏长时可借后面静音，不压下一句开口（20ms 容差）
+        borrow_ok = s["end"] <= next_start - 0.03 + 1e-6   # 偏长时可借后面静音，不压下一句开口
         ok = abs(se) <= a.max_start_err and (ee <= a.max_end_err or borrow_ok)   # 收声早于原声不算错（不拉长语速）
         if not ok: fail += 1
         tag = "OK" if (ok and abs(ee) <= a.max_end_err) else ("OK(提前收)" if (ok and ee < -a.max_end_err) else ("OK(借空档)" if ok else "FAIL"))
