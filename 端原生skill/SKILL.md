@@ -64,34 +64,26 @@ def clean_name(s):
 - 改名只允许 `put_tool_highlight_fragment_task_id_title {taskName}`（参数是 `taskName`，不是 `title`），改任务名不改视频。
 - 复制后不要重新分析；副本继承标记。要减集数：素材全传，用 `trim_markers(..., max_ep=N)` 在标记层删多余集，不新建任务。
 
-## 五、裁剪 + 剪辑（第二步「开始剪辑」里一轮做完）
+## 五、裁剪 + 剪辑（**必须走网页前端「批量裁剪」**，后端改 markers 不算裁剪）
 
-顺序：**第一步「开始分析」到 100% 且 markers 出来** → 测试片尾 → 写标记 → 提交 clip。分析没跑完就调裁剪等于白做。
+> 2026-12-22 用户定：裁剪**必须像人工一样在前端点「批量裁剪」**。实测（2026-12-22 对比任务 2133397056230281216）：前端裁剪落库后的形态是每集追加 2 条 `clips`：`{videoIndex, start:0.0, end:0.3, source:"manual", reason:null}` 与 `{videoIndex, start:dur-tail, end:dur, source:"manual"}`（15 集 → clips 30 条），`markers` 原样不动（落在裁剪区里的也不删）。
+> 后端直接挪 markers 时间的旧做法结果 `clips=0`，平台判定裁剪没应用到 → **禁止**。
 
-1. **测片尾**：`python scripts/static_tail.py <第一集.mp4> 20` → 读尾部静帧 T。
-   裁剪值 = **T − 0.5**（目标：剪完结尾静止 ≤0.5 秒；T ≤ 0.5 不裁）。
+顺序：**分析 100% 且 markers 出来** → 测片尾 → 浏览器开任务页点「批量裁剪」→ 再点「开始剪辑」。
+
+0. **建任务时把剪辑参数一次带齐**（前端点「开始剪辑」用的是任务自身存的参数，默认值 120/360/0 是错的）：
+   `durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 80`、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
+1. **测片尾**：`python scripts/static_tail.py <第一集.mp4> 20` → 尾部静帧 T；裁剪值 = **T − 0.5**（T ≤ 0.5 不裁）。
    例：T=1.0 → 0.5；T=1.4 → 0.9；T=0.6 → 0.1。
-2. **写标记**：`trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)` →
-   `put_tool_highlight_fragment_task_id_markers {task_id, markers, clips, masks}`（整体替换，clips/masks 带原值）。
-3. **立刻提交剪辑**（同一轮，别拆开）：
-
-```
-post_tool_highlight_fragment_task_id_clip {
-  task_id, taskName: "AI剪-<外文剧名>-SYY-<日期>",
-  materialIds,                       # 必须用任务 params.materials 那批（源分析素材），全传
-  clipModeId: "2113150205380800512",
-  templateId, texts,
-  durationMin: 10, durationMax: 150,
-  startRepeatLimit: 2, outputCount: 80, playSpeed: 1.15,
-  durationFilterManual: true, startRepeatFilterManual: true, outputCountFilterManual: true
-}
-```
-
-- `outputCount 80` 是封顶；三个 `FilterManual` **必须 true**（默认就是 true，别传 false，传 false 会放过人工锚点导致过百）。
-- 提交一次后**只轮询、绝不重复提交**：重复提交会把任务打回 `awaiting_review`，已渲染的作废。
-- 轮询判据：`status=success && outputs.length>0`；进度卡 5% 是假象，看 outputs 涨没涨。
-- 「重投」= 新建任务当新剧重跑（不是对老任务调 clip）。「重新剪辑」= 同一任务再调一次 clip（不传 overwriteVersion）出新版 V2，只取 `version==2` 的 outputId 入库。
-- 前端等价路径：任务页「批量裁剪」填 0.3 / T−0.5 + 选集数 → 确认裁剪 → 再点「开始剪辑」（已出片点「重新剪辑→新增一版」）。只点确认裁剪不落库。
+2. **浏览器操作**（browser-agent 常驻服务，`browser_agent.py serve --port 8753 --browser chromium`）：
+   - `launch` → `add_cookies` 注入 `{name:"Admin-Token", value:<JWT>, domain:"ec.adsl.cn", path:"/"}`（前端登录态在 cookie，不是 localStorage）
+   - `goto https://ec.adsl.cn/tool/highlight-fragment?taskId=<taskId>`
+   - `snapshot` 找「批量裁剪」→ click → 弹窗填 片头裁剪(秒)=0.3、片尾裁剪(秒)=T−0.5、选集数（默认全选）→ 点「确认裁剪」→ 等 toast「已按集删除片头/片尾」
+   - 立刻点「开始剪辑」（未剪辑任务）或「重新剪辑 → 新增一版」（已出片任务）——前端这一步才会把 markers+clips PUT 落库并提交 clip；**只点确认裁剪不落库**
+3. **落库验证**（必做）：`get_task_task_id` 看 `clips` 是否有 `2×集数` 条 `source="manual"` 的区间（片头 0→0.3、片尾 dur−tail→dur）；仍是 0 = 没落库，回去重点「开始剪辑」。
+4. 之后只轮询：`status=success && outputs.length>0`；**绝不重复提交**（重复提交会把任务打回 awaiting_review）。
+5. 提交 clip 的其他固定值（体现在任务参数上）：`clipModeId 2113150205380800512`、`templateId/texts` 按语种、`outputCount 80`、`durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、三个 `FilterManual` 全 true。
+6. 「重投」= 新建任务当新剧重跑；「重新剪辑」= 同一任务再出一版（V2），只取 `version==2` 的输出入库。
 
 ## 六、入库（素材库）
 
@@ -127,11 +119,14 @@ post_tool_highlight_fragment_task_id_outputs_save {
 素材入库/建好剧目录后，必须把该剧在易投的实际目录回填到飞书表格，交付才算闭环。
 
 - 表格：飞书 wiki《漫剧分销每日剧目》→ 子表「每日端原生剧目」（bitable，`base_token AEyqbPw70aJgyEsTpk4cKRjYnqI`，`table_id tblBgTEzArMeAFQY`）
-- 列：**「易投素材库目录」**（文本）← 填全路径 `/海外漫剧/端原生原片/<供应商>/<日期>AI/<外文剧名>`
+- 三列必填（2026-12-22 用户定）：
+  - **「易投素材库目录」**（文本）← 全路径 `/海外漫剧/端原生原片/<供应商>/<日期>AI/<外文剧名>`
+  - **「剪辑人员」**（多选）← 选 `月圆`
+  - **「是否完成剪辑」**（单选）← 选 `是`
 - 剧名段必须是**易投里真实存在的目录名**（例 `Vida robada: La esposa talla grande del millonario`，冒号半角、空格保留），不要自己改写、不要带中文
 - 匹配记录用 **「原剧名」** 列（可能带前导空格）；`中文剧名` 列放的是 AIGC 编号，不能用来匹配。匹配不到或多条命中先问用户，不要新写记录
-- 命令：`base +record-batch-update ... --json '{"update_records":{"<record_id>":{"易投素材库目录":"<全路径>"}}}'`，写完 `+record-get` 回读核对整串
-- 只改「易投素材库目录」这一个单元格，其他列（是否完成剪辑、剪辑人员、实际发布时间等）不擅自填
+- 命令：`base +record-batch-update ... --json '{"update_records":{"<record_id>":{"易投素材库目录":"<全路径>","剪辑人员":["月圆"],"是否完成剪辑":"是"}}}'`（`剪辑人员` 是多选传数组，`是否完成剪辑` 单选传字符串），写完 `+record-get` 回读核对三列
+- 其他列（上传时间/类型/实际发布时间等）不擅自填
 
 ## 八、推送（单一目录，无区域）
 
@@ -153,6 +148,7 @@ post_adint_push {
 - 素材库：本批条数、编号连续、无下划线、名字是 `AI剪-…-SYY-<日期>-N` 空格版。
 - 网盘目录：只筛 `AI剪-` 且含 `-SYY-<日期>-` 的文件计数，条数 = 该剧输出数；**编号必须 1..N 连续、无 ` (2)` 重复名**；**别人的文件不计入、不动**。
 - 目录：每剧一个目录、无子目录、没有「国内」「国外」目录、多余目录 0。
+- **推送前先过核对**：素材库编号 1..N 连续、目标目录无同名前缀旧文件或 ` (2)`，任一项不过就**不推**，先报给用户。
 - 任何一项不符先在报告里写清楚，再问用户怎么处理，不自作主张删改。
 
 ## 十、汇报（每完成一步都报）
@@ -190,15 +186,15 @@ post_adint_push {
 ## 十二、单批标准顺序
 
 1. 定位素材（剧名清单 vendor+dramaId → REST 拉 15 集）。
-2. 选任务（认领无主 / 复制 / 新建），定死。
+2. 选任务（认领无主 / 复制 / 新建，**建任务时把剪辑参数带齐**），定死。
 3. 测片尾 `static_tail.py` 得 T。
-4. 等 analyze 100% + markers。
-5. `trim_markers(head=0.3, tail=T-0.5, max_ep=15)` → 写 markers → 立刻 clip。
-6. 只轮询到 `success`，取 outputs。
-7. `outputs_save`（`AI剪-<外文剧名>-SYY-<日期>`）→ 逐条 `put_material` 改空格。
+4. 等 analyze 100% + markers（**分析走后端/接口，不用等前端**）。
+5. **裁剪 + 剪辑走前端**：浏览器开任务页 → 「批量裁剪」填 0.3 / T−0.5 → 确认 → 「开始剪辑」；验证 `clips` 有 2×集数 条 `source=manual`。
+6. 只轮询到 `success`，取 outputs（80 条）。
+7. **一次** `outputs_save` 传全部 outputIds（`AI剪-<外文剧名>-SYY-<日期>`）→ 逐条 `put_material` 改空格 → 核对编号 1..N。
 8. 建剧目录（dry-run → 建 → 核对）。
-9. **回填飞书**「每日端原生剧目」→「易投素材库目录」= `/海外漫剧/端原生原片/<供应商>/<日期>AI/<外文剧名>`，回读核对。
-10. 逐剧 `post_adint_push` 到 `<根>/<外文剧名>/`，20/批，轮询 success。
+9. **回填飞书**「每日端原生剧目」三列：易投素材库目录（全路径）/ 剪辑人员=月圆 / 是否完成剪辑=是，回读核对。
+10. 推前核对（编号连续、无 ` (2)`、目录无旧文件），通过才逐剧 `post_adint_push` 到 `<根>/<外文剧名>/`，20/批，轮询 success。
 11. 核对条数/命名/无子目录。
 12. 按十汇报。
 
