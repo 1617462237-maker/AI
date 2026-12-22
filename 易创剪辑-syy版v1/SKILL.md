@@ -277,6 +277,16 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 **日期判定**：入库/推送用**平台当天新建的日期目录**（例：12-16 晚上传的剧在 261217 目录，命名就用 261217）。
 
+## 十二之二、配套 skill：e-create-mcp（2026-12-22 易创软件更新）
+
+易创官方给了通用操作包，已装到 `~/.workbuddy/skills/e-create-mcp/`。剪辑任务仍按本 skill 走，但下面三件事改用 e-create-mcp：
+
+1. **登录（不再靠手贴 JWT）**：`POST /agent/login` 账号密码换 token，JWT 只存内存。凭据在 `~/.workbuddy/skills/e-create-mcp/assets/tools/易创/.env`（`EC_BASE=https://ec.adsl.cn/prod-api`、`EC_USERNAME`、`EC_PASSWORD`）。本 skill 的 `ec_probe/token.txt` + `~/.workbuddy/mcp.json` 里的 Bearer 仍是日常主通道，**只有 token 过期（提示"用户token已失效"）时，才让用户给一次账号密码填 .env**，之后可自动换。
+2. **素材上传**：MCP 不暴露二进制上传。用 `python -X utf8 scripts/ec_cli.py upload "<本地文件>" --dir-path "<真实目录路径>" --episode N --drama-name "<剧名>" --tag-name 原片`。**分片上传必须串行（workers=1）**，并发 complete 有死锁坑。
+3. **素材库虚拟目录**：`ec_cli.py dir tree --summary` 看树、`dir ensure "<路径>"` 逐级建。比 EjCop 那套 adint 目录更直接。
+
+CLI 通用参数在最前面：`python -X utf8 scripts/ec_cli.py --base https://ec.adsl.cn/prod-api check`（`--base` 必须在子命令前）。所有输出 JSON，不打印密码/JWT。
+
 ## 十三、参考
 
 - 完整参数与字段：`references/api_reference.md`（注意：其中 v1.4 的"平台转下划线是正常行为"已在本文件修正）
