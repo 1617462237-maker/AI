@@ -96,33 +96,43 @@ def main():
         except Exception:
             return False
 
+    # 单实例锁（2026-12-22 重写）：改用 Windows 原生文件锁 msvcrt.locking，
+    # **锁文件永不删除**。旧实现用 os.remove 释放，长批次里会不断累积删除次数，
+    # 撞上沙箱安全守卫阈值（SAFE_DELETE_BULK_CONFIRM_REQUIRED, count=50）后
+    # 在 atexit 里抛 SystemExit，把整个 pipeline 的收尾打断。
+    # 原生锁：进程崩溃/退出时 OS 自动释放，无需 pid 存活检测。
+    import msvcrt
+    _lock_fd = os.open(_lock, os.O_CREAT | os.O_RDWR)
+    if os.fstat(_lock_fd).st_size == 0:
+        os.write(_lock_fd, str(os.getpid()).encode())
     _got = False
-    for _try in range(2):
+    try:
+        os.lseek(_lock_fd, 0, os.SEEK_SET)
+        msvcrt.locking(_lock_fd, msvcrt.LK_NBLCK, 1)
+        _got = True
+    except OSError:
         try:
-            with open(_lock, "x", encoding="utf-8") as _f:
-                _f.write(str(os.getpid()))
-            _got = True
-            break
-        except FileExistsError:
-            try:
-                _old = int((open(_lock, encoding="utf-8").read() or "0").strip())
-            except Exception:
-                _old = 0
-            if _old and _old != os.getpid() and _pid_alive(_old):
-                print(f"[pipeline] 已有实例在跑 (pid={_old})，本次退出，避免重复执行。", flush=True)
-                sys.exit(3)
-            try:
-                os.remove(_lock)
-            except Exception:
-                pass
+            _old = int((open(_lock, encoding="utf-8").read() or "0").strip())
+        except Exception:
+            _old = 0
+        print(f"[pipeline] 已有实例在跑 (pid={_old})，本次退出，避免重复执行。", flush=True)
+        try:
+            os.close(_lock_fd)
+        except Exception:
+            pass
+        sys.exit(3)
     if not _got:
         print("[pipeline] 无法获取单实例锁，退出", flush=True)
         sys.exit(3)
 
     def _release_lock():
         try:
-            if os.path.exists(_lock):
-                os.remove(_lock)
+            os.lseek(_lock_fd, 0, os.SEEK_SET)
+            msvcrt.locking(_lock_fd, msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+        try:
+            os.close(_lock_fd)
         except Exception:
             pass
 

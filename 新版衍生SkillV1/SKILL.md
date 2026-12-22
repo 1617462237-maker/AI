@@ -384,3 +384,23 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 - 补丁5 实跑对比（印尼语密集素材）：`max_merge=2` 合并 1 次 / 截断 4 次；`max_merge=3` 合并 5 次 / **截断 0 次**。
 - 补丁3b 分支行为：有对白+音轨未变→FAIL；无对白+同源音轨→按设计放行（不再误判）。
 - 端到端：`v1_restore_test` align 模式泰/印尼 2 任务 verify **2/2 PASS**（连续模式单任务出片 OK）。
+
+
+## 第十五轮：锁改 Windows 原生文件锁（2026-12-22 中午，261222 批次踩坑）
+备份 `~/.workbuddy/skills/新版衍生SkillV1.bak-20261222-1205`。
+**故障**：261222 批次（33 源 × 泰/印尼 = 66 任务）首轮只有 14 个出片，第 15 个起 prepare 进程连续被杀，52 个任务缺 `config.json` 被跳过，验收大面积 FAIL。
+**根因（不是磁盘/内存/网络）**：两处锁都用 `os.remove` 释放锁文件。
+- `prepare.py _sc_lock`：每任务 3 把锁（auto_leftover/auto_scan/音色表），66 任务近 200 次删除；
+- `pipeline.py` 单实例锁：atexit 里同样删。
+累积到第 50 次删除时撞上运行环境的安全守卫 `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] count=50, threshold=50, scope=turn`，守卫抛 `SystemExit(1)` 直接杀掉 prepare；pipeline 收尾的 atexit 也会被拦。
+**修法**：两处都改用 Windows 原生文件锁 `msvcrt.locking(fd, LK_NBLCK, 1)`。
+- 锁文件用 `os.O_CREAT | os.O_RDWR` 打开一次，**永不删除**；释放=解锁 + 关闭句柄。
+- 顺带去掉 pid 存活检测（`OpenProcess/GetExitCodeProcess`）：进程崩溃/被杀时 OS 自动释放文件锁，比 pid 判断可靠。
+- 锁文件至少写 1 字节，加锁前 `lseek(0)`。
+验证：同进程互斥（第二次 `timeout` 内拿不到）、释放可重入、锁文件始终存在、跨进程互斥（父进程等 2s 失败）、子进程 `os._exit` 崩溃后锁自动释放 —— 5/5。
+**结论（写进长期口径）**：批量流水线里**任何"用删文件表示释放"的锁都会在规模上炸**，一律用 OS 原生锁。
+**顺带修的两处验收误报**（都不是真漏码，是打码区间起点差几帧）：
+- S08 打码区 `x0-48 y1236-1279` 从 f306 起，实际 f175 就有；S11 打码区 `x571-685 y0-34` 从 f87 起，实际 f0 就有。`from` 拉到 0 后 4 任务全 PASS。
+- 排查手法：`scan_region.py` 扫全片定真实区间 → 对比 config 里该区间的 `from`。**verify 报漏码时先查"同区域打码区起点是否晚于实际出现帧"，别急着加新区域**。
+- 另有一条硬缺陷（S28_id 严重截断 28%）：源片本身是印尼语、S05+S06 被合并到 2.50s 窗口念 104 字符。缩短译文到 55 字符后**不再合并**（9 句各归原位）、截断 0 句。判断口径：2.50s × 实测 22.7 CPS ≈ 57 字符上限。
+**261222 批次结果**：66/66 任务 verify PASS，132 个文件（泰语 66 + 印尼语 66），全部 720x1280@25fps、ffprobe 全可读；qc 硬缺陷 0、平均糊 6.2%、平均台词 6 句。

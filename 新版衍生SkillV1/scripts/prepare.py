@@ -9,54 +9,52 @@ from common import get_ocr, probe_video
 def _sc_lock(sc, work, name, timeout=1200):
     """同源缓存计算锁（2026-12-22）：同一源片的泰/印任务并发进入 prepare 时，
     只让一个进程算 auto_leftover / auto_scan / 音色表，其它进程等它算完直接读缓存，
-    避免"并发时全都 miss、两份都重算"。锁文件在 separate_cache/.lock_<name>；
-    持有进程已退出则自动清陈旧锁；超时报错兜底放行（退回各自重算，不影响正确性）。"""
+    避免"并发时全都 miss、两份都重算"。
+
+    2026-12-22 重写：改用 Windows 原生文件锁 msvcrt.locking，**锁文件永不删除**。
+    旧实现用 os.remove 释放锁，批量跑时删除次数会被沙箱安全守卫累计到阈值
+    （SAFE_DELETE_BULK_CONFIRM_REQUIRED, count=50）直接把 prepare 进程杀掉，
+    表现是"prepare 未完成 → 无 config.json → 整个任务被跳过"。
+    原生锁的好处：进程崩溃时 OS 自动释放，不再需要 pid 存活检测。"""
     if not sc or not work or os.path.abspath(sc) == os.path.abspath(work):
         yield False
         return
     os.makedirs(sc, exist_ok=True)
     lp = os.path.join(sc, f".lock_{name}")
+    import msvcrt
+    fd = None
     got = False
     t0 = time.time()
     while time.time() - t0 < timeout:
         try:
-            fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
+            fd = os.open(lp, os.O_CREAT | os.O_RDWR)
+            # 保证至少 1 字节可供加锁（Windows 允许锁超出 EOF，但写足更稳）
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)   # 非阻塞独占锁
             got = True
             break
-        except FileExistsError:
-            pid = 0
-            try:
-                pid = int((open(lp, encoding="utf-8").read() or "0").strip())
-            except Exception:
-                pid = 0
-            alive = False
-            if pid:
+        except OSError:
+            if fd is not None:
                 try:
-                    import ctypes
-                    k32 = ctypes.windll.kernel32
-                    h = k32.OpenProcess(0x1000, False, pid)
-                    if h:
-                        code = ctypes.c_ulong(0)
-                        k32.GetExitCodeProcess(h, ctypes.byref(code))
-                        k32.CloseHandle(h)
-                        alive = (code.value == 259)
-                except Exception:
-                    alive = True
-            if not alive:
-                try:
-                    os.remove(lp)
+                    os.close(fd)
                 except Exception:
                     pass
-                continue
+                fd = None
             time.sleep(0.4)
     try:
         yield got
     finally:
-        if got:
+        if fd is not None:
+            if got:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except Exception:
+                    pass
             try:
-                os.remove(lp)
+                os.close(fd)
             except Exception:
                 pass
 
