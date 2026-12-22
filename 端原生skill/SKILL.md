@@ -80,7 +80,7 @@ def clean_name(s):
    - `goto https://ec.adsl.cn/tool/highlight-fragment?taskId=<taskId>`
    - `snapshot` 找「批量裁剪」→ click → 弹窗填 片头裁剪(秒)=0.3、片尾裁剪(秒)=T−0.5、选集数（默认全选）→ 点「确认裁剪」→ 等 toast「已按集删除片头/片尾」
    - 立刻点「开始剪辑」（未剪辑任务）或「重新剪辑 → 新增一版」（已出片任务）——前端这一步才会把 markers+clips PUT 落库并提交 clip；**只点确认裁剪不落库**
-3. **落库验证**（必做）：`get_task_task_id` 看 `clips` 是否有 `2×集数` 条 `source="manual"` 的区间（片头 0→0.3、片尾 dur−tail→dur）；仍是 0 = 没落库，回去重点「开始剪辑」。
+3. **落库验证**（必做）：`get_task_task_id` 看 `clips` 是否有 `source="manual"` 的区间（片头 0→0.3、片尾 dur−tail→dur）。条数 = 集数 ×（tail>0 ? 2 : 1）——**tail=0（片尾静帧≤0.5不裁）时只有片头，15 集=15 条，不是 30 条**，别误判成失败；仍是 0 = 没落库，回去重点「开始剪辑」。
 4. 之后只轮询：`status=success && outputs.length>0`；**绝不重复提交**（重复提交会把任务打回 awaiting_review）。
 5. 提交 clip 的其他固定值（体现在任务参数上）：`clipModeId 2113150205380800512`、`templateId/texts` 按语种、`outputCount 80`、`durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、三个 `FilterManual` 全 true。
 6. 「重投」= 新建任务当新剧重跑；「重新剪辑」= 同一任务再出一版（V2），只取 `version==2` 的输出入库。
@@ -182,6 +182,10 @@ post_adint_push {
 | 目录不存在直接推 | push 会被拒或落错；先按七建目录 |
 | 推送后视频打不开 | 检查有没有误调 `post_adint_rename`；禁用 |
 | 复制任务输出过百 | 三个 `FilterManual:true` + `outputCount:80` |
+| clips 只有 15 条（15 集） | 片尾静帧≤0.5 不裁，只有片头 manual 区间，属正常 |
+| 大批量分析很慢 | 平台 analyze 并发有限（实测约 7 个并行，其余 `pending`），会分波：逐部等、别重建 |
+| push success 但目录查不到文件 | 写入有延迟，隔 1~2 分钟再查 `get_adint_entries`，别重复推 |
+| 飞书记录更新失败（stdout 空） | 剧名含 `&` 时不能走 `cmd /c lark-cli.cmd`（cmd 会截断）；改用 `node <...>/@larksuite/cli/scripts/run.js base ... --json '<payload>'` 内联 JSON |
 
 ## 十二、单批标准顺序
 
