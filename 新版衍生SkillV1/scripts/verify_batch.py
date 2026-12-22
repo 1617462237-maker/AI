@@ -2,7 +2,7 @@
 """批量验收：给批次里每个任务找到对应成片，逐个跑 verify.py（尺寸/音轨/漏码/排布/声明）。
 输出 PASS/FAIL 汇总，有任何 FAIL 返回码 1。
 
-用法：python verify_batch.py --configs <配置目录> --work-root <批次目录> [--jobs 2] [--step 16] [--no-whisper]
+用法：python verify_batch.py --configs <配置目录> --work-root <批次目录> [--jobs 4] [--step 16] [--no-whisper]
 """
 import argparse, datetime, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -48,7 +48,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--configs", required=True)
     ap.add_argument("--work-root", required=True)
-    ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--step", type=int, default=16, help="verify OCR 抽样间隔（越大越快）")
     ap.add_argument("--no-whisper", action="store_true",
                     help="跳过 whisper 回听（默认开启：每条配音版都回听一遍，确认有目标语台词）")

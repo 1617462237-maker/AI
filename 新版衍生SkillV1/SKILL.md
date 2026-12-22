@@ -340,7 +340,7 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 1. **规格**：720x1280 / 1280x720，SAR 1:1，25fps，H.264 yuv420p；字幕固定 44px 不缩（最多 2 行换行）
 2. **文本**：台词不得含声明/贴片文字（本故事纯属虚构/内容由AI生成/热门短剧/请勿模仿）；不得有重复句、整句+半句重复
 3. **配音**：排布零重叠（>0.06s 直接报错）；末句不超片长；单条最多合并 2 句；rate 上限 +55%；音色表按源片指纹隔离，同源双语共用、跨源绝不共用
-4. **参数**：`--jobs 2`（6 核机器）、每进程 2 线程；`TTS_CONCURRENCY=2`；band_ocr step=8；打码窗口前后各 0.5s
+4. **参数**：`--jobs 4`（12 核 / 34G / 8G 显存默认；6 核机器用 `--jobs 2`），每进程 `OMP/ORT_NUM_THREADS=jobs`；`jobs>=4` 时 `TTS_CONCURRENCY` 默认 1（总并发=jobs，避免 edge-tts 限流），`jobs<4` 默认 2；band_ocr step=8；打码窗口前后各 0.5s
 5. **流程**：禁止跳步；gate 不过不合成；verify 必须 100% PASS；失败任务单列清单、自动重试 2 次仍失败需人工确认
 6. **交付口径**：交付前必须跑完 `qc_report.py`（无硬缺陷）与 `verify_batch.py`（全 PASS）
 
@@ -354,3 +354,13 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 6. **批量验收回听**：`verify_batch.py` 默认开 whisper（新增 `--no-whisper` 关闭）；verify 回听 0 段且有台词 → 失败；临时 wav 改放系统临时目录。
 7. **提速/防重**：prewarm 翻译各语种并行；prewarm 配音预热基准 rate + 55 两档（实测 196 句里 113 句用 55，以前运行时 2 并发补合成很慢）；`pipeline.py` 加单实例锁（同 work-root 第二份自动退出，防重复跑双倍 API 费用）。
 实测：CTA 全部完整；6 任务配音截断 23→14 句、严重截断 10→5 句；verify 全过且带 whisper 回听；剩余严重截断集中在印尼语密集短句（Sub_04/10/11），由 qc 硬告警拦截。
+
+
+## 第十三轮：并发提升 + 同源去重缓存（2026-12-22 上午）
+备份 `~/.workbuddy/skills/新版衍生SkillV1.bak-20261222-1030`；只改 `新版衍生SkillV1`，其他 skill 不动。
+1. **并行默认 2→4**：`pipeline.py --jobs` 默认 4（12 逻辑核 / 34G 内存实测；4 路 OCR 进程单进程约 370MB 显存，4 并发合计 2.6G/8G，无 OOM/回退）；`verify_batch.py --jobs` 同步默认 4。`jobs>=4` 时 pipeline 把 `TTS_CONCURRENCY` 默认设为 1（总并发=4 与原来 2×2 持平，不被 edge-tts 限流）；并发只改调度顺序、不改变任何计算结果（共享文件全部 tmp+os.replace 原子写）。
+2. **同源去重-切句 OCR**（`pipeline.py` ocr 阶段）：同一源片的泰/印等多语种任务只跑一次 `prepare.py --ocr-only`（归一化+locate+band_ocr+ASR 校验），其余任务硬链接 `normalized.mp4`、复制 `layout.json`/`segments.json`，内容逐字节一致；实测 4 任务（2 源）OCR 阶段从约 54s 降到 30~32s。
+3. **同源去重-音色表快速命中**（`prepare.py assign_voices`）：缓存增加 `segs_key`（句边界指纹），进入函数先用「源片 md5 + 句边界指纹 + 句数」校验，命中直接返回、不再逐句跑 pyin（同源第二语种/重跑秒过）；未命中仍走原逻辑并写新指纹。
+4. **同源去重-自动补漏与全片扫描**（`prepare.py`）：`auto_leftover` → `separate_cache/auto_leftover.json`，`scan_regions`（auto_scan）→ `separate_cache/auto_scan.json`，按「打码区 + W/H + 帧数(+cy/fs)」签名校验复用；`separate_cache` 缺失或签名不符时照常重算。
+5. **同源并发锁**（`prepare.py _sc_lock`）：同源两语种同时进入 prepare 时，auto_leftover / auto_scan / 音色表三个缓存计算各用 `separate_cache/.lock_<name>` 互斥（持有 pid 已退出自动清陈旧锁，超时放行退回重算）；保证并发时第二份等到结果直接命中缓存，而不是两份都 miss 各算一遍。
+验收：`work/v1_opt_test/`（2 源 4 任务，`--jobs 4` 默认）与 `work/v1_opt_test2/`（带锁同源缓存，续跑从 compose 接手）均 verify 4/4 PASS；两次 config 的打码 region / 台词框 / 音色完全一致（仅模型译文用词与 TTS 音频字节存在随机差异）；prepare 阶段 4 任务 59s→48s、OCR 30~32s（共享后按源只做一次）。注意 12-21 15:35 的 revert 移除了此前 261221 批次期间对 check_alignment/tts/verify 的几处小改，本轮未恢复；需要的话另行确认。

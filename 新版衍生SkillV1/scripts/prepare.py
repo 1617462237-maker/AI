@@ -1,9 +1,65 @@
 # -*- coding: utf-8 -*-
 """准备阶段：读批量清单 → 归一化 → 快速定位 → 字幕带 OCR 取台词 → 翻译 → 生成 config.json。
 只处理固定字幕带，不再全片 OCR；每条有自己的 layout。"""
-import argparse, concurrent.futures, glob, json, os, re, subprocess, sys, time, urllib.request, math
+import argparse, concurrent.futures, contextlib, glob, hashlib, json, os, re, subprocess, sys, time, urllib.request, math
 import numpy as np
 from common import get_ocr, probe_video
+
+@contextlib.contextmanager
+def _sc_lock(sc, work, name, timeout=1200):
+    """同源缓存计算锁（2026-12-22）：同一源片的泰/印任务并发进入 prepare 时，
+    只让一个进程算 auto_leftover / auto_scan / 音色表，其它进程等它算完直接读缓存，
+    避免"并发时全都 miss、两份都重算"。锁文件在 separate_cache/.lock_<name>；
+    持有进程已退出则自动清陈旧锁；超时报错兜底放行（退回各自重算，不影响正确性）。"""
+    if not sc or not work or os.path.abspath(sc) == os.path.abspath(work):
+        yield False
+        return
+    os.makedirs(sc, exist_ok=True)
+    lp = os.path.join(sc, f".lock_{name}")
+    got = False
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            got = True
+            break
+        except FileExistsError:
+            pid = 0
+            try:
+                pid = int((open(lp, encoding="utf-8").read() or "0").strip())
+            except Exception:
+                pid = 0
+            alive = False
+            if pid:
+                try:
+                    import ctypes
+                    k32 = ctypes.windll.kernel32
+                    h = k32.OpenProcess(0x1000, False, pid)
+                    if h:
+                        code = ctypes.c_ulong(0)
+                        k32.GetExitCodeProcess(h, ctypes.byref(code))
+                        k32.CloseHandle(h)
+                        alive = (code.value == 259)
+                except Exception:
+                    alive = True
+            if not alive:
+                try:
+                    os.remove(lp)
+                except Exception:
+                    pass
+                continue
+            time.sleep(0.4)
+    try:
+        yield got
+    finally:
+        if got:
+            try:
+                os.remove(lp)
+            except Exception:
+                pass
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -563,6 +619,20 @@ def assign_voices(src, segs, fps, work=None, cache_dir=None):
     import hashlib
     import numpy as np
     work = work or os.path.dirname(os.path.abspath(src))
+    # 快速命中（2026-12-22）：先用「源指纹 + 句边界指纹」校验缓存，命中直接返回，
+    # 不再逐句跑 pyin（prepare 最大耗时项；同源泰/印只算一次）。与重算结果一致。
+    _segs_key = hashlib.md5(json.dumps([[int(s["f0"]), int(s["last"])] for s in segs]).encode()).hexdigest()
+    _src_key0 = _source_md5(src)
+    _vmap0 = os.path.join(cache_dir or work, "voice_map.json")
+    if os.path.exists(_vmap0):
+        try:
+            _vm0 = json.load(open(_vmap0, encoding="utf-8"))
+            if (_vm0.get("src_md5") == _src_key0 and _vm0.get("n") == len(segs)
+                    and _vm0.get("segs_key") == _segs_key and len(_vm0.get("voices", [])) == len(segs)):
+                print("VOICES 复用同源片音色表(指纹命中):", _vm0["voices"])
+                return list(_vm0["voices"]), _vm0.get("clusters", [])
+        except Exception:
+            pass
     wav16 = os.path.join(work, "src_audio16k.wav")
     if not os.path.exists(wav16):
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vn", "-ac", "1", "-ar", "16000", wav16],
@@ -677,7 +747,7 @@ def assign_voices(src, segs, fps, work=None, cache_dir=None):
             clusters.append(dict(items=items, med=float(np.median(cv)) if cv else None, role=role))
     try:
         tmp = vmap_path + ".tmp"
-        json.dump(dict(src_md5=src_key, n=n, voices=roles, f0=vals, clusters=clusters),
+        json.dump(dict(src_md5=src_key, n=n, segs_key=_segs_key, voices=roles, f0=vals, clusters=clusters),
                   open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
         os.replace(tmp, vmap_path)
     except Exception as e:
@@ -961,15 +1031,43 @@ def main():
     # band 内非中文成行文字（原片英文字幕/水印）
     regions.extend(band_extra)
     # 自动补漏：全帧稀疏 OCR 找场景内文字（字幕带/CTA/贴片之外），替代人工逐条扫
+    # 同源缓存（2026-12-22）：同源多语种只扫一次，按「打码区+尺寸+帧数」指纹校验
     if base.get("auto_extra", True):
-        regions.extend(auto_leftover(norm_path, regions, info, W, H,
-                                     samples=int(base.get("auto_extra_samples", 0))))
+        _sc = base.get("separate_cache") or work
+        with _sc_lock(_sc, work, "auto_leftover"):
+            _samples = int(base.get("auto_extra_samples", 0))
+            _sig = hashlib.md5(json.dumps(
+                [[r.get("x0"), r.get("x1"), r.get("y0"), r.get("y1"), r.get("from"), r.get("to")] for r in regions]
+                + [[W, H, info["frames"], _samples]]).encode()).hexdigest()
+            _al_p = os.path.join(_sc, "auto_leftover.json")
+            _al = None
+            if os.path.abspath(_sc) != os.path.abspath(work) and os.path.exists(_al_p):
+                try:
+                    _c = json.load(open(_al_p, encoding="utf-8"))
+                    if _c.get("sig") == _sig:
+                        _al = _c.get("regions") or []
+                        print(f"auto_leftover 复用同源结果 {len(_al)} 处", flush=True)
+                except Exception:
+                    _al = None
+            if _al is None:
+                _al = auto_leftover(norm_path, regions, info, W, H, samples=_samples)
+                if os.path.abspath(_sc) != os.path.abspath(work):
+                    try:
+                        os.makedirs(_sc, exist_ok=True)
+                        _tmp = _al_p + f".{os.getpid()}.tmp"
+                        json.dump(dict(sig=_sig, regions=_al), open(_tmp, "w", encoding="utf-8"), ensure_ascii=False)
+                        os.replace(_tmp, _al_p)
+                    except Exception as _e:
+                        print(f"[警告] 写 auto_leftover 缓存失败: {type(_e).__name__}", flush=True)
+            regions.extend(_al)
 
     # 按原片每句音高判定说话人：男(<145Hz) / 女(145-225Hz) / 童声(>225Hz)。
     # 先逐句算基频，再用整体分布校正阈值，避免整片女声被误判成童声。
     _t("auto_leftover+regions")
-    voices_by_line, _clusters = assign_voices(norm_path, segs, info["fps"],
-                                              cache_dir=base.get("separate_cache") or work)
+    _v_sc = base.get("separate_cache") or work
+    with _sc_lock(_v_sc, work, "voices"):
+        voices_by_line, _clusters = assign_voices(norm_path, segs, info["fps"],
+                                                  cache_dir=_v_sc)
     # 人工覆盖：base config 里 "voice_overrides": {"S03": "male", ...}（灰区判不准时兜底）
     _vov = base.get("voice_overrides") or {}
     if _vov:
@@ -993,13 +1091,38 @@ def main():
     # 已有 extra_blur_regions 的（人工指定或上一轮结果）跳过，避免每次重跑都扫一遍。
     extra = [dict(r) for r in base.get("extra_blur_regions", [])]
     if base.get("auto_scan", True) and not extra:
+        _sc2 = base.get("separate_cache") or work
         try:
-            from scan_all_text import scan_regions
-            _ss = scan_regions(norm_path, [W // 2, cy], [W // 2, max(24, int(fs * 1.1))],
-                               regions, W, H, info["frames"])
-            if _ss:
-                print(f"全片扫描补漏 {len(_ss)} 处", flush=True)
-                extra = extra + _ss
+            with _sc_lock(_sc2, work, "auto_scan"):
+                _sig2 = hashlib.md5(json.dumps(
+                    [[r.get("x0"), r.get("x1"), r.get("y0"), r.get("y1"), r.get("from"), r.get("to")] for r in regions]
+                    + [[W, H, info["frames"], cy, fs]]).encode()).hexdigest()
+                _as_p = os.path.join(_sc2, "auto_scan.json")
+                _ss = None
+                if os.path.abspath(_sc2) != os.path.abspath(work) and os.path.exists(_as_p):
+                    try:
+                        _c2 = json.load(open(_as_p, encoding="utf-8"))
+                        if _c2.get("sig") == _sig2:
+                            _ss = _c2.get("regions") or []
+                            print(f"全片扫描补漏 复用同源结果 {len(_ss)} 处", flush=True)
+                    except Exception:
+                        _ss = None
+                if _ss is None:
+                    from scan_all_text import scan_regions
+                    _ss = scan_regions(norm_path, [W // 2, cy], [W // 2, max(24, int(fs * 1.1))],
+                                       regions, W, H, info["frames"])
+                    if os.path.abspath(_sc2) != os.path.abspath(work):
+                        try:
+                            os.makedirs(_sc2, exist_ok=True)
+                            _tmp2 = _as_p + f".{os.getpid()}.tmp"
+                            json.dump(dict(sig=_sig2, regions=_ss or []), open(_tmp2, "w", encoding="utf-8"), ensure_ascii=False)
+                            os.replace(_tmp2, _as_p)
+                        except Exception as _e2:
+                            print(f"[警告] 写 auto_scan 缓存失败: {type(_e2).__name__}", flush=True)
+                    if _ss:
+                        print(f"全片扫描补漏 {len(_ss)} 处", flush=True)
+                if _ss:
+                    extra = extra + _ss
         except Exception as _e:
             print(f"[警告] 自动全片扫描失败（主流程继续）: {type(_e).__name__}: {str(_e)[:80]}", flush=True)
     cfg = dict(base)

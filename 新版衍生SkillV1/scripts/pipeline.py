@@ -11,7 +11,7 @@
   python pipeline.py --configs <配置目录> --work-root <批次目录> --log-dir <日志目录> \\
       [--jobs 2] [--tr-jobs 4] [--tts-jobs 6] [--from ocr] [--to verify] [--skip-verify]
 """
-import argparse, json, os, subprocess, sys, time
+import argparse, json, os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,7 +65,8 @@ def main():
     ap.add_argument("--configs", required=True)
     ap.add_argument("--work-root", required=True)
     ap.add_argument("--log-dir", default="")
-    ap.add_argument("--jobs", type=int, default=2, help="CPU/GPU 并行任务数（6 核机器固定 2）")
+    ap.add_argument("--jobs", type=int, default=4,
+                    help="CPU/GPU 并行任务数（默认 4；6 核机器用 2）")
     ap.add_argument("--tr-jobs", type=int, default=4, help="预热翻译并发")
     ap.add_argument("--tts-jobs", type=int, default=6, help="预热配音并发")
     ap.add_argument("--from", dest="from_stage", default="probe",
@@ -136,6 +137,8 @@ def main():
     env["SD_PREWARM_DIR"] = cache_dir
     env["OMP_NUM_THREADS"] = str(a.jobs)
     env["ORT_NUM_THREADS"] = str(a.jobs)
+    # 多进程并行时每进程内 TTS 并发降为 1（jobs>=4 总并发=jobs，避免叠加成 8 路被 edge-tts 限流）
+    env.setdefault("TTS_CONCURRENCY", "1" if a.jobs >= 4 else "2")
 
     cfgs = load_configs(a.configs)
     if not cfgs:
@@ -205,17 +208,51 @@ def main():
     # ---------- 2 切句（prepare --ocr-only） ----------
     if "ocr" in run_stages:
         t0 = time.time()
-        tasks = [it for it in valid
-                 if not os.path.exists(os.path.join(work_of(it[2]), "segments.json"))]
+        # 同源共享（2026-12-22）：同一源片的多语种任务只做一次「归一化+locate+OCR」，
+        # 其余任务硬链接 normalized.mp4、复制 layout.json/segments.json（内容逐字节一致）。
+        all_groups = {}
+        for it in valid:
+            cfg = it[2]
+            all_groups.setdefault(cfg.get("separate_cache") or work_of(cfg), []).append(it)
+        groups = [v for v in all_groups.values()
+                  if any(not os.path.exists(os.path.join(work_of(it[2]), "segments.json")) for it in v)]
+        n_todo = sum(len(v) for v in groups)
 
-        def do_ocr(it):
-            f, p, cfg = it
-            lg = os.path.join(log_dir, f"ocr_{stem_of(f, cfg)}.log")
-            rc = call([PY, os.path.join(HERE, "prepare.py"), "--base", p, "--ocr-only"], lg, env)
-            return stem_of(f, cfg), rc, ""
+        def do_ocr(members):
+            lead = next((it for it in members
+                         if os.path.exists(os.path.join(work_of(it[2]), "segments.json"))), members[0])
+            lf, lp, lcfg = lead
+            lwd = work_of(lcfg)
+            rc = 0
+            if not os.path.exists(os.path.join(lwd, "segments.json")):
+                lg = os.path.join(log_dir, f"ocr_{stem_of(lf, lcfg)}.log")
+                rc = call([PY, os.path.join(HERE, "prepare.py"), "--base", lp, "--ocr-only"], lg, env)
+            if rc != 0:
+                return stem_of(lf, lcfg), rc, f"OCR rc={rc}"
+            for it in members:
+                f, p, cfg = it
+                wd = work_of(cfg)
+                if os.path.abspath(wd) == os.path.abspath(lwd):
+                    continue
+                os.makedirs(wd, exist_ok=True)
+                for name, is_link in (("normalized.mp4", True), ("layout.json", False), ("segments.json", False)):
+                    src = os.path.join(lwd, name)
+                    dst = os.path.join(wd, name)
+                    if os.path.exists(dst) or not os.path.exists(src):
+                        continue
+                    if is_link:
+                        try:
+                            os.link(src, dst)
+                        except OSError:
+                            shutil.copy2(src, dst)
+                    else:
+                        tmp = dst + f".{os.getpid()}.tmp"
+                        shutil.copy2(src, tmp)
+                        os.replace(tmp, dst)
+            return stem_of(lf, lcfg), 0, ""
 
-        print(f"[阶段] 切句 OCR：{len(tasks)} 个任务（已缓存 {len(valid)-len(tasks)}）", flush=True)
-        ok, fail, fails = run_parallel(tasks, do_ocr, a.jobs, "OCR")
+        print(f"[阶段] 切句 OCR：{len(groups)} 个源（{n_todo} 个任务，已缓存 {len(valid)-n_todo}）", flush=True)
+        ok, fail, fails = run_parallel(groups, do_ocr, a.jobs, "OCR")
         print(f"[阶段] 切句完成 ok={ok} fail={fail} 耗时 {time.time()-t0:.0f}s", flush=True)
         if fail:
             print("  OCR 失败:", [x[0] for x in fails][:10], flush=True)

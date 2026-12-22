@@ -133,17 +133,19 @@ def main():
     # 兼容两种 workdir 结构：workdir/<lang>/<ep>/ 与扁平 workdir/<tag>/
     # 合成前只有 config.json（prepare 产物），合成后是 config.resolved.json —— 两者都认
     def collect(base_pat):
-        out = []
+        # 跨模式全局去重：每个目录只保留一条，优先 config.resolved.json
+        seen = {}
         for pat in base_pat:
-            # 每个目录优先 resolved，其次 config
-            seen = {}
             for f in sorted(glob.glob(pat)):
                 d = os.path.dirname(f)
-                if d in seen and os.path.basename(f) == "config.json":
+                base = os.path.basename(f)
+                if base == "config.json" and d in seen:
                     continue
-                seen[d] = f
-            out.extend(sorted(seen.values()))
-        return out
+                if base == "config.resolved.json":
+                    seen[d] = f
+                else:
+                    seen.setdefault(d, f)
+        return sorted(seen.values())
 
     files = collect([os.path.join(a.work_root, "workdir", a.lang, "*", "config*.json")])
     if not files:
