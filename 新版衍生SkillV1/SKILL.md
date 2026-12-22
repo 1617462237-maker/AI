@@ -404,3 +404,16 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 - 排查手法：`scan_region.py` 扫全片定真实区间 → 对比 config 里该区间的 `from`。**verify 报漏码时先查"同区域打码区起点是否晚于实际出现帧"，别急着加新区域**。
 - 另有一条硬缺陷（S28_id 严重截断 28%）：源片本身是印尼语、S05+S06 被合并到 2.50s 窗口念 104 字符。缩短译文到 55 字符后**不再合并**（9 句各归原位）、截断 0 句。判断口径：2.50s × 实测 22.7 CPS ≈ 57 字符上限。
 **261222 批次结果**：66/66 任务 verify PASS，132 个文件（泰语 66 + 印尼语 66），全部 720x1280@25fps、ffprobe 全可读；qc 硬缺陷 0、平均糊 6.2%、平均台词 6 句。
+
+
+## 第十六轮：改 config 的正确位置 + 印尼语密集短句分级修法（2026-12-22 下午，adx261222）
+备份 `bak-20261222-1205` 为本轮基线。批次：16 源（720x1280@30fps 中文短剧）× 泰/印尼 = 32 任务。
+1. **改参数必须改 `workdir/<stem>/config.json`（以及同步 `config.resolved.json`），改批次 `config/<stem>.json` 无效**。
+   本轮先在批次 config 写了 `tts.max_merge=3`，重跑后 qc 数字一字未变 —— 因为 pipeline `--from prewarm_tts` 不重跑 prepare，`run.py` 只读 workdir 里的 config。**排查手法**：改完先 `json.load` 回读 workdir 的 `config.json` 和 `config.resolved.json` 确认字段真的在，再跑。
+2. **印尼语密集短句是这批的唯一硬缺陷来源**（泰语版 0 缺陷）。中文短剧台词密度高（平均 11 句/条、密度 0.6–1.2）+ 印尼语字符膨胀。分三级修，按顺序做：
+   - ① `tts.max_merge=3`：合并 2→5 次，截断 8→5 句（A03 从 8 句截断降到 5 句）。**但只改批次 config 会完全不生效**，见第 1 条。
+   - ② 定向缩短（`fix_short_id.py` 模式）：对 `trunc_ratio>=0.08` 的句子按 `窗口 × 30 CPS × 0.85` 给字数预算让 LLM 重写。本轮 15 句，硬缺陷 8→2。
+   - ③ **去合并重复**（关键、最有效）：合并 3 句时若原句语义重复（如 `Maksud?` + `Apa maksudnya?`、`rumah mewah 100jt tak dikasih` + `Rumah mewah 100 juta tak diberi`），会出现"内容说两遍"，光缩字没用。直接删掉重复那份（改成 `Eh?`/`Tak dapat apa-apa` 这种短替代），硬缺陷 2→0。
+3. **合并句的实际语速远低于单句**：A09_id 合并 3 句后 82 字符要 4.60s（17.8 CPS，单句是 22.9 CPS），因为句间标点停顿占时间。判断合并句能不能塞下，不能用"字符数 ÷ 单句 CPS"，要按 **每多一个句段就多约 0.3s 停顿** 估。
+4. 顺带确认：`--from prewarm_tts` 会跳过 prepare，所以**改台词只能改 workdir 的 config.json + config.resolved.json**，不要指望重跑 prepare 重新生成（那会重新翻译，丢掉手改）。
+**adx261222 批次结果**：32/32 verify PASS，64 个文件（泰国 32 + 印尼语 32），全部 720x1280@25fps、ffprobe 全可读；qc 硬缺陷 0、平均糊 7.8%、平均台词 11 句。
