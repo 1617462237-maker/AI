@@ -144,7 +144,7 @@ def main():
                 _se = _s["start"] - _s["orig_start"]
                 _ee = _s["end"] - _s["orig_end"]
                 _ns = _sched[_i + 1]["start"] if _i + 1 < len(_sched) else 1e9
-                _borrow = _s["end"] <= _ns - 0.03 + 1e-6
+                _borrow = _s["end"] <= _ns - 0.03 + 0.02   # 20ms 容差：25fps 帧粒度舍入
                 if abs(_se) > 0.12 or not (_ee <= 0.25 or _borrow):
                     _af.append((_s.get("key"), round(_se, 2), round(_ee, 2)))
             if _af:
@@ -183,9 +183,13 @@ def main():
                                              "-of", "csv=p=0", a.original]).decode().strip())
         orig_ok = pcm_md5(cfg["src"], max(1.0, dur - 1.0)) == pcm_md5(a.original, max(1.0, dur - 1.0))
         print(f"[音轨核对] 原声版前段PCM一致（尾部按视频时长裁剪）: {orig_ok}")
-    if not orig_ok or dub_md5 == src_md5:
+    # 无对白素材（lines 为空）：两版都保留源音轨是设计行为，不要求配音版音轨与源不同
+    _has_lines = bool(cfg.get("lines"))
+    if not orig_ok or (_has_lines and dub_md5 == src_md5):
         print("[失败] 音轨版本不符合要求")
         sys.exit(1)
+    if not _has_lines:
+        print("[音轨核对] 无对白素材：两版均保留源音轨（按设计）")
     for path, label in [(a.dubbed, "配音版"), (a.original, "原声版")]:
         info, bad = check_video(path, cfg, label, step=a.step)
         loudness(path, label)

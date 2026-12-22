@@ -304,7 +304,7 @@ def main():
         # -------- 排布：合并有上限 + 严禁任何时间重叠（2026-12-19 修） --------
         # 旧实现两处坑：① 合并循环最多 8 轮、每轮只并 1 对，句子密集时轮次用完就停，
         # 剩下句子仍超窗；② 混音直接 += 不检查重叠 → "声音都叠加"。
-        MAX_MERGE = 2          # 单条最多由 2 句合并而来（防无限合并出巨型句）
+        MAX_MERGE = int(tts_cfg.get("max_merge", 2))   # 单条最多合并句数（印尼语可调大，2026-12-21）
         fitted = []
         round_i = 0
         while round_i < 40:
@@ -383,6 +383,22 @@ def main():
                     f["trunc_ratio"] = round(1.0 - f["dur"] / max(1e-6, _orig), 3)
                     print(f"  [截断] {work[i]['key']} {_orig:.2f}s -> {f['dur']:.2f}s（窗口不够且已到合并上限）")
             break
+
+        # 收尾：给下一句留出 NEXT_GAP 间隙（只削 ≤80ms 的尾部，听不出）
+        # 2026-12-21：循环判据是"越过下一句开口 +0.03"，而 verify 要求"下一句开口前 0.03"，
+        # 中间这 60ms 灰区里的句子会被 verify 判 FAIL。这里统一削平。
+        for _i in range(len(fitted) - 1):
+            _nxt = fitted[_i + 1]["start"]
+            _limit = _nxt - NEXT_GAP - 0.001
+            _end = fitted[_i]["start"] + fitted[_i]["dur"]
+            _over = _end - _limit
+            if 0 < _over <= 0.08:
+                try:
+                    cut_wav(fitted[_i]["wav"], _limit - fitted[_i]["start"])
+                    fitted[_i]["dur"] = wav_duration(fitted[_i]["wav"])
+                    fitted[_i]["tail_trim"] = round(_over, 3)
+                except Exception as _e:
+                    print(f"  [警告] 尾裁失败 {work[_i]['key']}: {type(_e).__name__}", flush=True)
 
         # 硬校验：排布不得有任何重叠（发现即报错，不出坏音频）
         for i in range(len(fitted) - 1):
@@ -482,7 +498,7 @@ def main():
     paths = synth_all(jobs, cache)
 
     durs, wavs = [], []
-    for i, (key, text, voice, _) in enumerate(jobs):
+    for i, (key, text, voice, _rate, _pitch) in enumerate(jobs):
         wav = os.path.join(cache, f"{key}.wav")
         trim_silence(paths[key], wav)
         durs.append(wav_duration(wav)); wavs.append(wav)

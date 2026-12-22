@@ -363,4 +363,24 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 3. **同源去重-音色表快速命中**（`prepare.py assign_voices`）：缓存增加 `segs_key`（句边界指纹），进入函数先用「源片 md5 + 句边界指纹 + 句数」校验，命中直接返回、不再逐句跑 pyin（同源第二语种/重跑秒过）；未命中仍走原逻辑并写新指纹。
 4. **同源去重-自动补漏与全片扫描**（`prepare.py`）：`auto_leftover` → `separate_cache/auto_leftover.json`，`scan_regions`（auto_scan）→ `separate_cache/auto_scan.json`，按「打码区 + W/H + 帧数(+cy/fs)」签名校验复用；`separate_cache` 缺失或签名不符时照常重算。
 5. **同源并发锁**（`prepare.py _sc_lock`）：同源两语种同时进入 prepare 时，auto_leftover / auto_scan / 音色表三个缓存计算各用 `separate_cache/.lock_<name>` 互斥（持有 pid 已退出自动清陈旧锁，超时放行退回重算）；保证并发时第二份等到结果直接命中缓存，而不是两份都 miss 各算一遍。
-验收：`work/v1_opt_test/`（2 源 4 任务，`--jobs 4` 默认）与 `work/v1_opt_test2/`（带锁同源缓存，续跑从 compose 接手）均 verify 4/4 PASS；两次 config 的打码 region / 台词框 / 音色完全一致（仅模型译文用词与 TTS 音频字节存在随机差异）；prepare 阶段 4 任务 59s→48s、OCR 30~32s（共享后按源只做一次）。注意 12-21 15:35 的 revert 移除了此前 261221 批次期间对 check_alignment/tts/verify 的几处小改，本轮未恢复；需要的话另行确认。
+验收：`work/v1_opt_test/`（2 源 4 任务，`--jobs 4` 默认）与 `work/v1_opt_test2/`（带锁同源缓存，续跑从 compose 接手）均 verify 4/4 PASS；两次 config 的打码 region / 台词框 / 音色完全一致（仅模型译文用词与 TTS 音频字节存在随机差异）；prepare 阶段 4 任务 59s→48s、OCR 30~32s（共享后按源只做一次）。注意 12-21 15:35 的 revert 移除了此前 261221 批次期间对 check_alignment/tts/verify 的几处小改，已于第十四轮恢复。
+
+
+## 第十四轮：恢复 12-21 被 revert 的 5 个补丁（2026-12-22 上午）
+备份 `~/.workbuddy/skills/新版衍生SkillV1.bak-20261222-1100`；只改 `新版衍生SkillV1`，其他 skill 不动。
+背景：12-21 15:06 提交 `10651ed`（261221 adx 批次 60/60 PASS 的关键修复），15:35 被 `536c642` 整提交 revert，理由是"批次期间的私自改动"。这 5 个补丁不改画质、不改配音质量，纯粹防止批量验收假失败与重复配音，**本轮全部恢复**。
+1. **`tts.py` 旧模式解包崩溃（最关键，必须恢复）**：`continuous`/`anchor` 分支原写 `for i,(key,text,voice,_) in enumerate(jobs)`，但 jobs 自第十一轮起已是 5 元组（含 pitch）→ 任何没写 `tts.mode=align` 的 config 直接 ValueError 不出片。已改 `(key,text,voice,_rate,_pitch)`。
+2. **`prepare.py` 近似重复句清理**：台词生成前，同文本且时间重叠 ≥50% 只留跨度大的（ASR 补漏与 OCR 重复，例 Sub_01"好漂亮啊"配两遍）；相似文本去重（`s_norm` 阿拉伯数字转中文 + `s_sim≥0.80`，例 Sub_27 开头同句两份、前句被截 33%）。
+3. **对位 20ms 帧级容差**：`verify.py`/`check_alignment.py` 的"借空档"判据由 `1e-6` 放宽到 `+0.02`。原值把 2~10ms 的 25fps 帧粒度舍入误差判 FAIL，261221 批次全批误伤 6 条。
+4. **`tts.py` 收尾尾裁**：排布循环判据是"越过下一句开口 +0.03"，verify 要求"开口前 0.03"，中间 60ms 灰区里的句子必被 verify 判 FAIL。收尾统一削平（只削 ≤80ms，听不出），两侧口径一致。
+5. **`MAX_MERGE` 可配**：`config.tts.max_merge`（默认 2）。印尼语遇 0.28~0.5s 超短窗口必须并 3 句才塞得下（Sub_26 直降 4 条严重截断）。
+
+配套教训（写进 SKILL 备查）：**语种基准语速必须与翻译字数预算对齐**。prepare 的字数预算按 rate55+atempo1.15 算（CPS th26/id30），印尼语 config 若仍用默认 rate20，预算被吃穿 → 30 条 id 全批 111 句截断/38 句严重；改 rate=55 后降到 84/30。以后开新语种必查这一项。
+状态：4 个脚本已同步到 `~/.workbuddy/skills/新版衍生SkillV1/scripts/`（tts.py / verify.py / check_alignment.py / prepare.py），`py_compile` 全部通过。验收（`work/v1_restore_test/`）：
+- 补丁1 反证：同一 continuous config，恢复后正常出片；用 revert 前的旧 tts.py 跑 → `ValueError: too many values to unpack (expected 4)`，确认必需。
+- 补丁2 真实素材复现：`序列_02_Sub_27.00_id/_th` 各去 1 句重复（与 261221 历史日志一致）；`s_norm("3天后见")==s_norm("三天后见")`、`s_sim` 语义不同句 = 0.500 < 0.80 不误杀。
+- 补丁3 源码级：原 `1e-6` 判据在 end=4.988（25fps 帧粒度）判 FAIL，新判据放行；end=4.992 仍 FAIL（真压句不放水）。
+- 补丁4 闭环：构造灰区（end=next 开口）→ 尾裁前 verify FAIL → 执行原样尾裁代码后 tail_trim=0.031、end=4.9689、verify PASS，削量 31ms ≤ 80ms。
+- 补丁5 实跑对比（印尼语密集素材）：`max_merge=2` 合并 1 次 / 截断 4 次；`max_merge=3` 合并 5 次 / **截断 0 次**。
+- 补丁3b 分支行为：有对白+音轨未变→FAIL；无对白+同源音轨→按设计放行（不再误判）。
+- 端到端：`v1_restore_test` align 模式泰/印尼 2 任务 verify **2/2 PASS**（连续模式单任务出片 OK）。
