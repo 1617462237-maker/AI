@@ -283,7 +283,11 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 易创官方给了通用操作包，已装到 `~/.workbuddy/skills/e-create-mcp/`。剪辑任务仍按本 skill 走，但下面三件事改用 e-create-mcp：
 
-1. **登录（不再靠手贴 JWT）**：`POST /agent/login` 账号密码换 token，JWT 只存内存。凭据在 `~/.workbuddy/skills/e-create-mcp/assets/tools/易创/.env`（`EC_BASE=https://ec.adsl.cn/prod-api`、`EC_USERNAME`、`EC_PASSWORD`）。本 skill 的 `ec_probe/token.txt` + `~/.workbuddy/mcp.json` 里的 Bearer 仍是日常主通道，**只有 token 过期（提示"用户token已失效"）时，才让用户给一次账号密码填 .env**，之后可自动换。
+1. **登录（不再靠手贴 JWT，2026-12-22 起全自动）**：凭据已固化在 `~/.workbuddy/skills/e-create-mcp/assets/tools/易创/.env`（`EC_BASE=https://ec.adsl.cn/prod-api` + 账号密码）。**token 过期（提示"用户token已失效"）或 401 时，直接跑**：
+   ```bash
+   python -X utf8 "C:/Users/HP/.workbuddy/skills/e-create-mcp/scripts/refresh_ec_token.py"
+   ```
+   它会用账号密码换新 JWT 并写回 `ec_probe/token.txt` 和 `~/.workbuddy/mcp.json`（先备份 .bak）。**不要再找用户要 token 或密码**。探活用 `refresh_ec_token.py --check`。
 2. **素材上传**：MCP 不暴露二进制上传。用 `python -X utf8 scripts/ec_cli.py upload "<本地文件>" --dir-path "<真实目录路径>" --episode N --drama-name "<剧名>" --tag-name 原片`。**分片上传必须串行（workers=1）**，并发 complete 有死锁坑。
 3. **素材库虚拟目录**：`ec_cli.py dir tree --summary` 看树、`dir ensure "<路径>"` 逐级建。比 EjCop 那套 adint 目录更直接。**MCP 也已暴露同名接口**：`get_material_dir_tree` / `post_material_dir` / `post_material_dir_move` / `put_material_dir_dir_id` / `delete_material_dir_dir_ids`，可以直接在 ec_probe 里调，不必迁 CLI。
 4. **素材上传已进 MCP**：`post_material_upload_init` / `post_material_upload_complete` / `post_material_upload_abort` / `get_material_upload_material_id` / `post_material_upload_check_duplicates`（分片仍要直连 `POST /material/upload/part` 或走 ec_cli.py upload；**并发 complete 有死锁坑，串行**）。

@@ -35,6 +35,20 @@ metadata:
 - 写操作（建目录、上传、建任务、取消任务、保存产物）前先确认目标与影响；`post_task_task_id_cancel` 对 running 任务会**物理删除产物**，必须先向用户确认。
 - 用最小权限账号；每次请求自动带 `X-Agent-Session`（操作日志 `operator_type=3` 可溯源）。
 
+## token 自动续期（2026-12-22 加，日常主用）
+
+`scripts/refresh_ec_token.py` 用 `.env` 里的账号密码换 JWT，并写回两处，让所有对话共用同一 token：
+
+```bash
+python -X utf8 scripts/refresh_ec_token.py --check   # 只探活当前 token（调 /getInfo）
+python -X utf8 scripts/refresh_ec_token.py           # 续期：写 ec_probe/token.txt + ~/.workbuddy/mcp.json（先备份 .bak）
+```
+
+- 密码错误时**不循环重试**，直接把 `msg` 报出来（连续 5 次错误锁号 10 分钟）。
+- 不打印密码、不打印完整 JWT。
+- 已配置路径：`EC_BASE=https://ec.adsl.cn/prod-api`（官方默认内网 `192.168.10.200:18703` 本机不通）、token 写 `C:/Users/HP/WorkBuddy/spaces/2026_11_27_14-39-00/ec_probe/token.txt`、MCP 写 `C:/Users/HP/.workbuddy/mcp.json`（只改 `e-create` 那个 server 的 Authorization）。
+- **MCP 侧生效需要重连连接器**：`mcp.json` 改完后，WorkBuddy 的已连接会话不一定立刻换新 token；报 401 时重连连接器或重启客户端。
+
 ## 快速开始
 
 1. 配置凭据（首次）：
