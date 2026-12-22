@@ -15,6 +15,50 @@ def naming_subdir(cfg, stem):
     return ""
 
 
+def build_out_name(cfg, variant_zh, stem=None):
+    """导出文件名（2026-12-22 第十五轮新口径）
+
+    market 风格（默认，新批次）：
+        配音版   <市场>小剧场-<语种>-<YYMMDD>-<SYY>-<NN>.mp4
+                例：英语小剧场-英语-261222-SYY-04.mp4
+        原声版   <市场>小剧场-视频原配音-<YYMMDD>-<SYY>-<NN>.mp4
+                例：西班牙语小剧场-视频原配音-261222-SYY-04.mp4
+    旧口径（config 里显式给了 naming.prefix 或 naming.style="legacy"）：
+        国内素材-<XX配音|原配音>-小剧场-<YYMMDD>-SYY-<语言>[-NN].mp4
+
+    优先级：naming.template > naming.style(market/legacy) > 默认 market
+    """
+    naming = cfg.get("naming", {}) or {}
+    prof = lang_profile(cfg["lang"])
+    lang_label = prof["label_zh"]
+    market = prof.get("market_zh") or lang_label
+    category = naming.get("category", "小剧场")
+    operator = naming.get("operator", "SYY")
+    date = naming.get("date") or datetime.datetime.now().strftime("%y%m%d")
+    stem = stem or cfg.get("stem") or os.path.splitext(os.path.basename(cfg["src"]))[0]
+
+    ep = ""
+    if naming.get("episode"):
+        ep = "-" + str(naming["episode"])
+    elif naming.get("episode_suffix", False):
+        m = re.search(r"Sub[_-]?(\d+)", stem)
+        if not m:
+            nums = re.findall(r"\d+", stem)
+            m = re.match(r"(\d+)", nums[-1]) if nums else None
+        ep = f"-{m.group(1).zfill(2)}" if m else ""
+
+    tpl = naming.get("template")
+    if tpl:
+        suffix = "" if variant_zh == prof["dub_zh"] else "-" + variant_zh
+        return tpl.replace("{variant}", suffix)
+
+    style = naming.get("style") or ("legacy" if naming.get("prefix") else "market")
+    if style == "market":
+        mid = lang_label if variant_zh == prof["dub_zh"] else "视频原配音"
+        return f"{market}{category}-{mid}-{date}-{operator}{ep}.mp4"
+    return f"{naming.get('prefix', '国内素材')}-{variant_zh}-{category}-{date}-{operator}-{lang_label}{ep}.mp4"
+
+
 def call(script, *args):
     cmd = [PY, os.path.join(HERE, script), *[str(x) for x in args]]
     print("+", " ".join(cmd), flush=True)
@@ -70,30 +114,11 @@ def main():
         orig_sched.append(item)
     save_json(sched_original, dict(sched=orig_sched))
 
-    # 导出命名：国内素材-<原配音|XX配音>-小剧场-<YYMMDD>-SYY-<语言>.mp4
-    naming = cfg.get("naming", {})
-    prefix = naming.get("prefix", "国内素材")
-    category = naming.get("category", "小剧场")
-    operator = naming.get("operator", "SYY")
-    date = naming.get("date") or datetime.datetime.now().strftime("%y%m%d")
+    # 导出命名：见 build_out_name()（2026-12-22 新口径 <市场>小剧场-<语种|视频原配音>-<YYMMDD>-SYY-NN）
     prof = lang_profile(cfg["lang"])
-    lang_label = prof["label_zh"]
-    ep = ""
-    if naming.get("episode"):
-        ep = "-" + str(naming["episode"])
-    elif naming.get("episode_suffix", False):
-        m = re.search(r"Sub[_-]?(\d+)", stem)
-        if not m:
-            nums = re.findall(r"\d+", stem)
-            m = re.match(r"(\d+)", nums[-1]) if nums else None
-        ep = f"-{m.group(1).zfill(2)}" if m else ""
-    tpl = naming.get("template")   # 例如 "...-泰语{variant}.mp4"，{variant} 配音版为空、原配音版为 "-原配音"
 
     def out_name(variant_zh):
-        if tpl:
-            suffix = "" if variant_zh == prof["dub_zh"] else "-" + variant_zh
-            return tpl.replace("{variant}", suffix)
-        return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{lang_label}{ep}.mp4"
+        return build_out_name(cfg, variant_zh, stem)
 
     outputs = {}
     out_dub = os.path.join(out_dir, out_name(prof["dub_zh"]))

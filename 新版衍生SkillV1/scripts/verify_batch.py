@@ -13,35 +13,16 @@ PY = sys.executable
 
 
 def out_paths(cfg, stem):
+    """成片路径：命名规则统一由 run.build_out_name 决定（2026-12-22 起不再各写一份）"""
     from common import lang_profile
+    from run import build_out_name
     prof = lang_profile(cfg["lang"])
     naming = cfg.get("naming", {})
     out_dir = cfg["out_dir"]
     if naming.get("subdir"):
         out_dir = os.path.join(out_dir, stem)
-    prefix = naming.get("prefix", "国内素材")
-    category = naming.get("category", "小剧场")
-    operator = naming.get("operator", "SYY")
-    date = naming.get("date") or datetime.datetime.now().strftime("%y%m%d")
-    ep = ""
-    if naming.get("episode"):
-        ep = "-" + str(naming["episode"])
-    elif naming.get("episode_suffix", False):
-        m = re.search(r"Sub[_-]?(\d+)", stem)
-        if not m:
-            nums = re.findall(r"\d+", stem)
-            m = re.match(r"(\d+)", nums[-1]) if nums else None
-        ep = f"-{m.group(1).zfill(2)}" if m else ""
-    tpl = naming.get("template")
-
-    def out_name(variant_zh):
-        if tpl:
-            suffix = "" if variant_zh == prof["dub_zh"] else "-" + variant_zh
-            return tpl.replace("{variant}", suffix)
-        return f"{prefix}-{variant_zh}-{category}-{date}-{operator}-{prof['label_zh']}{ep}.mp4"
-
-    return (os.path.join(out_dir, out_name(prof["dub_zh"])),
-            os.path.join(out_dir, out_name("原配音")))
+    return (os.path.join(out_dir, build_out_name(cfg, prof["dub_zh"], stem)),
+            os.path.join(out_dir, build_out_name(cfg, "原配音", stem)))
 
 
 def main():

@@ -417,3 +417,25 @@ SK="C:/Users/HP/.workbuddy/skills/新版衍生SkillV1/scripts"
 3. **合并句的实际语速远低于单句**：A09_id 合并 3 句后 82 字符要 4.60s（17.8 CPS，单句是 22.9 CPS），因为句间标点停顿占时间。判断合并句能不能塞下，不能用"字符数 ÷ 单句 CPS"，要按 **每多一个句段就多约 0.3s 停顿** 估。
 4. 顺带确认：`--from prewarm_tts` 会跳过 prepare，所以**改台词只能改 workdir 的 config.json + config.resolved.json**，不要指望重跑 prepare 重新生成（那会重新翻译，丢掉手改）。
 **adx261222 批次结果**：32/32 verify PASS，64 个文件（泰国 32 + 印尼语 32），全部 720x1280@25fps、ffprobe 全可读；qc 硬缺陷 0、平均糊 7.8%、平均台词 11 句。
+
+## 第十五轮：导出命名新口径（2026-12-22 用户定，market 风格）
+
+**新默认**（config 的 `naming` 不写 `template` / `prefix` 时自动生效）：
+```
+配音版   <市场>小剧场-<语种>-<YYMMDD>-<SYY>-<NN>.mp4
+         英语小剧场-英语-261222-SYY-04.mp4
+         西班牙语小剧场-西语-261222-SYY-04.mp4
+         泰国小剧场-泰语-261222-SYY-01.mp4
+原声版   <市场>小剧场-视频原配音-<YYMMDD>-<SYY>-<NN>.mp4
+         西班牙语小剧场-视频原配音-261222-SYY-04.mp4
+         泰国小剧场-视频原配音-261222-SYY-01.mp4
+```
+- `<市场>` 取 `config/languages.json` 的 **`market_zh`**（新增字段）：th=泰国、id=印尼、en=英语、es=西班牙语、es-MX=墨西哥；`<语种>` 取 `label_zh`（泰语/印尼语/英语/西语/墨西哥语）。
+- `<NN>` 取 `naming.episode`（显式两位序号），没写但开了 `episode_suffix` 就从源名 `Sub_03.00` 之类自动解析；两者都没有就不带序号。
+- **实现单一入口**：`run.py` 的 `build_out_name(cfg, variant_zh, stem)`；`verify_batch.py` 的 `out_paths()` 直接复用它（以前各写一份，改口径要改两处，已合并）。
+- **向后兼容**（优先级 template > style > 默认 market）：
+  - `naming.template` 存在 → 原样用模板（`{variant}` 配音版为空、原声版为 `-原配音`），历史批次不受影响；
+  - `naming.prefix` 存在 → 走旧口径 `国内素材-<XX配音|原配音>-小剧场-<YYMMDD>-SYY-<语言>[-NN].mp4`；
+  - 想强制新口径又保留了 prefix 的，写 `naming.style="market"`。
+- `verify_all.py` 这类批次脚本如果自己拼原声版文件名，注意新命名把"视频原配音"放在日期**前面**，不能再按 `{variant}→-原配音` 替换（261222 端原生批次已踩过）。
+- 实测：261222 端原生（英语 78 / 西班牙语 156）+ adx/泰国 32 共 266 个文件按此口径改名，冒烟验收 2/2 PASS。

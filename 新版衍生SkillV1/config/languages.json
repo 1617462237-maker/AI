@@ -11,7 +11,8 @@
     "whisper_lang": "th",
     "label_zh": "泰语",
     "dub_zh": "泰国配音",
-    "child_pitch": "+55Hz"
+    "child_pitch": "+55Hz",
+    "market_zh": "泰国"
   },
   "id": {
     "voices": {
@@ -25,7 +26,8 @@
     "whisper_lang": "id",
     "label_zh": "印尼语",
     "dub_zh": "印尼配音",
-    "child_pitch": "+55Hz"
+    "child_pitch": "+55Hz",
+    "market_zh": "印尼"
   },
   "en": {
     "voices": {
@@ -39,7 +41,8 @@
     "whisper_lang": "en",
     "label_zh": "英语",
     "dub_zh": "英语配音",
-    "child_pitch": "+55Hz"
+    "child_pitch": "+55Hz",
+    "market_zh": "英语"
   },
   "es": {
     "voices": {
@@ -53,7 +56,8 @@
     "whisper_lang": "es",
     "label_zh": "西语",
     "dub_zh": "西语配音",
-    "child_pitch": "+55Hz"
+    "child_pitch": "+55Hz",
+    "market_zh": "西班牙语"
   },
   "es-MX": {
     "voices": {
@@ -67,6 +71,7 @@
     "whisper_lang": "es",
     "label_zh": "墨西哥语",
     "dub_zh": "墨西哥配音",
-    "child_pitch": "+55Hz"
+    "child_pitch": "+55Hz",
+    "market_zh": "墨西哥"
   }
 }
