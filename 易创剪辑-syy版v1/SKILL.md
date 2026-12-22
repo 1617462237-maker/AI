@@ -101,6 +101,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 平台自动加 `-1、-2…`，且把空格转下划线。返回 `saved[]` / `updated[]` 里有 materialId。
 
 **素材库名改空格**（安全，必做）：逐条 `put_material {materialId, version, name:<空格版>}`。version 用 `get_material_material_id` 回显值。
+**2026-12-22 提速：优先用批量改名 `post_material_batch_rename {items:[{materialId,name}]}`**——一部剧 80 条一次调用即可（实测一条消息"已重命名 N 个素材"，立即生效）。只有单条修正或批量失败回退时才用 put_material。name 传完整名称主体（含 `-SYY-<日期>-国内-N`，不带扩展名）。
 
 ## 七、推送国内/国外（核心，别踩坑）
 
@@ -112,9 +113,9 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 ### 国外（关键：改素材库名再推，绝不推送后改名）
 ```
-1. put_material 把这批素材名改成"国外"版（原片-<剧名(中英文)>-SYY-<日期>-国外-N）
+1. 把这批素材名改成"国外"版（原片-<剧名(中英文)>-SYY-<日期>-国外-N）：**优先 `post_material_batch_rename` 一次改完**，不行才逐条 put_material
 2. post_adint_push 推到 .../国外/  —— 推上去就是国外名，无需改名
-3. put_material 把素材库名改回"国内"版（保持素材库一份、国内名）
+3. 把素材库名改回"国内"版（保持素材库一份、国内名）：同样优先 `post_material_batch_rename` 批量改回
 ```
 **全程不调用 `post_adint_rename`。** 实测：推送后改名 → 视频打不开；改素材库名再推 → 视频正常。
 
@@ -226,6 +227,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 旧口径（错） | 跑通结论（对） |
 |---|---|
 | 下划线源于命名写错，平台不会转 | `outputs_save` 会把空格转下划线，源头挡不住，入库后必须 `put_material` 改回 |
+| 改名逐条太慢（80 条 80 次调用） | 用 `post_material_batch_rename {items:[{materialId,name}]}`，一部剧一次调用；实测立即生效（2026-12-22） |
 | `put_material` 会改坏视频，禁止 | 实测安全，视频 URL 独立、HTTP 200 可读 |
 | 禁止 `post_adint_rename`（当时归因错） | 确实禁止，但真因是它把网盘视频改坏；国外版改用"素材库改名→推送→改回" |
 | 入库后无法补救 | 素材库名可以 `put_material` 改回，网盘名靠推送前定好 |
@@ -283,7 +285,10 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 1. **登录（不再靠手贴 JWT）**：`POST /agent/login` 账号密码换 token，JWT 只存内存。凭据在 `~/.workbuddy/skills/e-create-mcp/assets/tools/易创/.env`（`EC_BASE=https://ec.adsl.cn/prod-api`、`EC_USERNAME`、`EC_PASSWORD`）。本 skill 的 `ec_probe/token.txt` + `~/.workbuddy/mcp.json` 里的 Bearer 仍是日常主通道，**只有 token 过期（提示"用户token已失效"）时，才让用户给一次账号密码填 .env**，之后可自动换。
 2. **素材上传**：MCP 不暴露二进制上传。用 `python -X utf8 scripts/ec_cli.py upload "<本地文件>" --dir-path "<真实目录路径>" --episode N --drama-name "<剧名>" --tag-name 原片`。**分片上传必须串行（workers=1）**，并发 complete 有死锁坑。
-3. **素材库虚拟目录**：`ec_cli.py dir tree --summary` 看树、`dir ensure "<路径>"` 逐级建。比 EjCop 那套 adint 目录更直接。
+3. **素材库虚拟目录**：`ec_cli.py dir tree --summary` 看树、`dir ensure "<路径>"` 逐级建。比 EjCop 那套 adint 目录更直接。**MCP 也已暴露同名接口**：`get_material_dir_tree` / `post_material_dir` / `post_material_dir_move` / `put_material_dir_dir_id` / `delete_material_dir_dir_ids`，可以直接在 ec_probe 里调，不必迁 CLI。
+4. **素材上传已进 MCP**：`post_material_upload_init` / `post_material_upload_complete` / `post_material_upload_abort` / `get_material_upload_material_id` / `post_material_upload_check_duplicates`（分片仍要直连 `POST /material/upload/part` 或走 ec_cli.py upload；**并发 complete 有死锁坑，串行**）。
+5. **批量接口（2026-12-22 新增，实用）**：`post_material_batch_rename`（批量改名，入库/推国外主力提速）；`post_tool_highlight_fragment_batch` + `get_tool_highlight_fragment_batch_list/candidates/batch_id` + `delete_tool_highlight_fragment_batch_*`（把多个任务组批次，批次内可 `POST .../tasks/{task_id}/reanalyze` 按参数建任务）；`post_material_api_materials_batch_patch`（素材批量更新）。
+6. **MCP 工具总数 367 个（2026-12-22 实测）**，比旧文档多出大量素材/目录/批次/选剧类接口。要用先 `tools/list` 查名，别凭记忆。
 
 CLI 通用参数在最前面：`python -X utf8 scripts/ec_cli.py --base https://ec.adsl.cn/prod-api check`（`--base` 必须在子命令前）。所有输出 JSON，不打印密码/JWT。
 
