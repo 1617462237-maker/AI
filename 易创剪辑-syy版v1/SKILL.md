@@ -121,6 +121,13 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 
 推送分批：每批 20 个 materialId，批间 sleep 15 秒。`get_task_task_id` 查推送任务到 success。
 
+> **限流会静默丢批（2026-12-23 实测，23a 批丢 69 批）**：`post_adint_push` 返回 `Error executing tool post_adint_push: 请求过于频繁，请稍后再试` 时**不等于没提交**，但也会真的没提交 —— 只要代码里"提交失败就跳过"，那一批 20 条就永久丢了，而台账仍记 success。5 线程 × 批间 12 秒必踩。
+> 硬规则：
+> 1. **提交必须重试**（退避 25s/40s/55s…最多 8 次），拿到 taskId 才算提交成功；
+> 2. **每批等 success 再提交下一批**（串行）；实测串行 20 条约 40 秒，一部 80 条 3 分钟，20 部 3200 条约 1 小时，比返工便宜；
+> 3. **核对只认网盘文件**：读出目标目录文件名 → 匹配 `-SYY-<date>-国内|国外-N` 取序号集合 → 和 1..80 diff → 缺的序号映射 `saved[i-1]` 重推。不要信台账、不要信推送返回值。
+> 4. 补推脚本样板：`ec_probe/repush23a.py`（按缺口补、失败重试、同侧改名先后顺序不变）。
+
 **推送调度（2026-12-17 用户定：可交叉并发，但必须记账）**
 
 推送是**独立任务**（每次 `post_adint_push` 返回一个 taskId），可以多部剧交叉并发，不必等一部推完再推下一部。硬规则只有三条：
