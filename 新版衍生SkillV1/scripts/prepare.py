@@ -75,7 +75,7 @@ def call(script, *args):
 CJK = re.compile(r"[\u4e00-\u9fff]")
 # 语种每秒可读字符数（实测 rate55 + atempo1.15 的上限：泰语≈26、印尼语≈30），
 # 用于给翻译设字数预算（prepare 与 prewarm 共用）
-CPS_CHAR = {"th": 26.0, "id": 30.0}
+CPS_CHAR = {"th": 26.0, "id": 30.0, "es": 28.0, "es-MX": 28.0}   # 西语 rate55+atempo1.15，拉丁字母 28 字符/秒
 
 # 全片声明/贴片特征词：这些不是台词，命中一律剔除（两处防线：band_ocr + 这里）
 BAN_CLAIM = ("本故事纯属虚构", "内容由AI生成", "热门短剧", "请勿模仿", "剧情虚构", "如有雷同")
