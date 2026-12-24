@@ -92,8 +92,10 @@ def main():
         created_date = True
 
     existing = set(list_dirs(root))
+    before = set(existing)
     todo = [n for n in names if n not in existing]
     kept = [n for n in names if n in existing]
+    others_before = sorted(before - set(names))
 
     if a.dry_run:
         print(json.dumps({"ok": True, "dry_run": True, "root": root, "total": len(names),
@@ -119,11 +121,12 @@ def main():
         if not r.get("ok") and not failed:
             failed.append(("_all", json.dumps(r, ensure_ascii=False)[:200]))
 
-    # 核对：目录数 / 缺失 / 多余
+    # 核对：目录数 / 缺失 / 多余（“多余”只算本次新冒出来但不在清单里的）
     final = list_dirs(root)
     fset = set(final)
     missing = [n for n in names if n not in fset]
-    extra = [n for n in final if n not in set(names)]
+    extra = sorted(n for n in fset if n not in before and n not in set(names))
+    untouched = sorted(n for n in fset if n not in set(names))
     # 本批目录子目录检查（抽查全量：本批目录内是否还有 dir）
     sub_bad = []
     for n in names:
@@ -134,12 +137,12 @@ def main():
 
     ok_n = len(names) - len(missing)
     summary = {
-        "ok": not missing and not failed,
+        "ok": not missing and not failed and not extra and not sub_bad,
         "root": root, "total": len(names), "created_this_run": len(todo), "already_existed": len(kept),
         "date_created": created_date, "missing": missing, "extra_dirs": extra,
-        "with_subdirs": sub_bad, "other_dirs_untouched": len(extra),
+        "with_subdirs": sub_bad, "other_dirs_untouched": len(untouched),
         "report": "%s：%d 个外文原片目录全部补建完成，%d/%d 全部成功，不含子目录，缺失 %d、多余 %d（原有 %d 个目录未动）" % (
-            root, len(names), ok_n, len(names), len(missing), len(extra), len(extra)),
+            root, len(names), ok_n, len(names), len(missing), len(extra), len(untouched)),
     }
     print(json.dumps(summary, ensure_ascii=False))
     return 0 if summary["ok"] else 5
