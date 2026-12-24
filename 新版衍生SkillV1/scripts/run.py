@@ -59,6 +59,28 @@ def build_out_name(cfg, variant_zh, stem=None):
     return f"{naming.get('prefix', '国内素材')}-{variant_zh}-{category}-{date}-{operator}-{lang_label}{ep}.mp4"
 
 
+def variant_subdir(prof, variant_zh):
+    """成片子目录（2026-12-24 第十九轮）：配音版 → '<语种>配音'，原声版 → '原片配音'。
+    目的：目标语配音版与原片配音版分目录存放，避免平铺混放时拿错文件。"""
+    return f"{prof['label_zh']}配音" if variant_zh == prof["dub_zh"] else "原片配音"
+
+
+def out_paths(cfg, stem=None):
+    """成片完整路径 (配音版, 原声版, profile)。目录与命名的唯一实现，run.py 与 verify_batch.py 共用，
+    避免两边各写一份导致改了这里、那边找不到文件。"""
+    prof = lang_profile(cfg["lang"])
+    out_dir = cfg["out_dir"]
+    naming = cfg.get("naming", {}) or {}
+    stem = stem or cfg.get("stem") or os.path.splitext(os.path.basename(cfg["src"]))[0]
+    if naming.get("subdir"):
+        out_dir = os.path.join(out_dir, stem)
+    d_dub = os.path.join(out_dir, variant_subdir(prof, prof["dub_zh"]))
+    d_orig = os.path.join(out_dir, variant_subdir(prof, "原配音"))
+    return (os.path.join(d_dub, build_out_name(cfg, prof["dub_zh"], stem)),
+            os.path.join(d_orig, build_out_name(cfg, "原配音", stem)),
+            prof)
+
+
 def call(script, *args):
     cmd = [PY, os.path.join(HERE, script), *[str(x) for x in args]]
     print("+", " ".join(cmd), flush=True)
@@ -114,15 +136,11 @@ def main():
         orig_sched.append(item)
     save_json(sched_original, dict(sched=orig_sched))
 
-    # 导出命名：见 build_out_name()（2026-12-22 新口径 <市场>小剧场-<语种|视频原配音>-<YYMMDD>-SYY-NN）
-    prof = lang_profile(cfg["lang"])
-
-    def out_name(variant_zh):
-        return build_out_name(cfg, variant_zh, stem)
-
+    # 导出命名与目录：见 out_paths()（配音版/原片配音版分两个子目录，2026-12-24 起）
     outputs = {}
-    out_dub = os.path.join(out_dir, out_name(prof["dub_zh"]))
-    out_orig = os.path.join(out_dir, out_name("原配音"))  # 音轨=源片原语言，绝不生成目标语言配音
+    out_dub, out_orig, prof = out_paths(cfg, stem)
+    os.makedirs(os.path.dirname(out_dub), exist_ok=True)
+    os.makedirs(os.path.dirname(out_orig), exist_ok=True)
 
     if a.variant == "both" and not cfg["lines"]:
         # 无对白素材：不生成配音，直接用源片音轨出两版（只打码 + CTA + 目标语字幕层为空）

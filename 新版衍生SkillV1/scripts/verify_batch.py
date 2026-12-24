@@ -13,16 +13,11 @@ PY = sys.executable
 
 
 def out_paths(cfg, stem):
-    """成片路径：命名规则统一由 run.build_out_name 决定（2026-12-22 起不再各写一份）"""
-    from common import lang_profile
-    from run import build_out_name
-    prof = lang_profile(cfg["lang"])
-    naming = cfg.get("naming", {})
-    out_dir = cfg["out_dir"]
-    if naming.get("subdir"):
-        out_dir = os.path.join(out_dir, stem)
-    return (os.path.join(out_dir, build_out_name(cfg, prof["dub_zh"], stem)),
-            os.path.join(out_dir, build_out_name(cfg, "原配音", stem)))
+    """成片路径：目录与命名统一由 run.out_paths 决定（含配音版/原片配音版分目录），
+    这里只做转发，不另写一份规则。"""
+    from run import out_paths as _op
+    d, o, _ = _op(cfg, stem)
+    return d, o
 
 
 def main():
