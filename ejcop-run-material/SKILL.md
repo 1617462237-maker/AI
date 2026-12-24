@@ -18,7 +18,7 @@ agent_created: true
 1. **筛选**：窗口内**合并消耗 ≥ 阈值**（默认 100），不是单日。
 2. **归档**：归到「单日消耗最高」的那一天子目录，如 `12.11/12.09`。每条只出现一次。
 3. **查重只在这个窗口内、按文件名**。绝不跨批次、绝不跨项目目录，绝不用内容哈希判重。名字不同内容一样的不算重复。
-4. **命名**：`报表uploadUser-素材库原名.扩展名`。报表名尾巴的 `_08100840` 之类广告编号不保留。
+4. **命名**：`f-<源素材ID>-<原视频名>.mp4`（素材指标页行内「下载」按钮给浏览器的保存名，例 `f-111211-old-126659-drama-1208-5.mp4`）。2026-12-24 用户定版；旧的 `U<上传人ID>-...` / 素材库原名口径作废。报表名尾巴的 `_08100840` 之类广告编号不保留。
 5. **精准定位**：报表 `coverUrl` 形如 `/previews/<租户>/<fileId>/<hash>/x.jpg`，第 3 段是素材库 `fileId`。必须按 fileId 匹配，光按文件名会拿错同名文件。
 6. 已存在且大小一致的文件跳过，不覆盖、不重下。
 
@@ -55,8 +55,22 @@ python scripts/run_material.py \
 | `--force` | 已存在的同名同大小文件也重下 |
 | `--dedupe-apply` | 窗口内同名重复时，把非峰值日的旧副本挪到 `<out>/_重复`（默认只报告不动） |
 | `--manifest` | 清单输出路径，默认 `<out>/manifest.json` |
+| `--profile` | 下载用浏览器持久化 profile，默认 `C:/Users/HP/.browser_profiles/adinte` |
+| `--no-browser` | 不用浏览器上下文，回退旧的文件级下载接口（文件名会变回 `U<上传人ID>-...`） |
 
 脚本输出：命中条数、新增下载数、跳过数、迁移数、失败数，以及每个日期目录的文件数。
+
+## 下载方式（2026-12-24 改：与人工点击下载一致）
+
+- 每条素材的下载走「素材指标」报表行内『下载』按钮背后的同一个接口：
+  `POST /prod-api/ad/tiktok/report/material-metric/download-access {"videoId": ...}`
+  → 返回 `data.fileName`（`f-<源素材ID>-<原视频名>.mp4`，就是人工点击下载时浏览器保存的名字）和 `data.url`（`/assets/drive/download/<id>`）。
+- **坑 1**：下载链接有风控，urllib 直接 GET 一律 403（带 Authorization / Cookie / 全套浏览器头都不行）。必须用 Playwright 持久化 profile 的 `ctx.request.get(url)` 取字节。
+- **坑 2**：`download-access` 和下载链接必须**同一个浏览器会话**——用 HTTP 接口拿的链接、换到浏览器上下文去下也是 403。所以 `BrowserFetcher.access(videoId)` 在上下文里调接口，`BrowserFetcher.get(url)` 在同一个上下文里下。
+- profile 默认 `C:/Users/HP/.browser_profiles/adinte`（`--profile` 可改）。未登录时脚本自动点登录页的「登录」按钮（profile 里存了 `ad_username/ad_password` 记住的账号，页面已回填，**不代填密码**）；仍不行再跑 `refresh_token.py` 或让用户手动登录一次。
+- `refresh_token.py` 同步加了自动点登录（2026-12-24）：token 是会话 cookie，关浏览器就掉，state 里的旧 token 还会 401。
+- 回退：`--no-browser` 走旧的文件级接口（`/assets/drive/files/<fileId>/download-access`），只在浏览器不可用时用。
+- 实测（261224 批次 23 条）：全部下成 `f-...` 名，字节数与历史批次同名视频一致；人工点击下载与接口结果 MD5 一致（`old-126659-drama-1208-5`）。
 
 ## 每日一条龙（daily_auto.py，2026-12-16 新增）
 
@@ -105,6 +119,11 @@ python scripts/daily_auto.py --skip-report    # 不导出下载数据 CSV（默�
 - **峰值日会随数据变化**：同一条素材今天冲高，峰值日就从 12.10 变 12.11，重跑时会在新目录再下一份、旧目录还留着。脚本按文件名判重，`--dedupe-apply` 保留峰值日那份，旧的进 `_重复`。
 - **同内容换名**：素材库里同一条片子可能有两个名字（`Nora…国内-syl-8` 与 `…国外-syl-3`、`drama-12` 与它的哈希名）。脚本下完会先在窗口内按大小+MD5 找同内容文件，命中就只保留一份（把它迁到峰值日目录），不会重复下载。注意这是「避免重复下载」，不是内容去重删除。
 - **2026-12-18 修复的坑**：`find_same_content()` 曾把正在下载的 `.part` 临时文件当成同内容副本，删掉后素材丢失；现在扫描时跳过 `.part`。迁移时的目标文件名改用原视频名，不再沿用来源文件可能带的 `.part` 后缀。
+
+## 2026-12-24 修正记录
+
+- 旧脚本自己拼 `U<上传人ID>-<视频名>` 当文件名（用户点名 `U666257559-old-126659-drama-1208-5` 不对）：网站人工点击下载给的是 `f-<源素材ID>-<原名>.mp4`。已改成 `BrowserFetcher` 走素材指标下载接口，文件名直接用接口返回的 `fileName`。
+- 修复当天已下载的 23 条：`work/yt_dl/fix_261224_names.py`（用 skill 的 `BrowserFetcher` 重下 f- 名并替换 U 名、同步 manifest）。
 
 ## 报告给用户
 

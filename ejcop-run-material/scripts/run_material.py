@@ -203,6 +203,97 @@ def target_name(lib, upload_user=None):
 
 
 # ---------------- 下载 ----------------
+def report_download_access(video_id, token):
+    """素材指标报表行内『下载』按钮背后的接口。
+
+    返回 (完整下载 URL, 保存文件名)。fileName 就是人工点击下载时浏览器的保存名：
+    f-<源素材ID>-<原视频名>.mp4（2026-12-24 用户定：必须用这个名字）。
+    """
+    acc = http_json(BASE + "/ad/tiktok/report/material-metric/download-access", token,
+                    method="POST", payload={"videoId": video_id})
+    data = acc.get("data") or {}
+    url = data.get("url") or ""
+    if url and not url.startswith("http"):
+        url = BASE + (url if url.startswith("/") else "/" + url)
+    return url, (data.get("fileName") or "")
+
+
+class BrowserFetcher:
+    """用 Playwright 持久化 profile 的请求上下文下载素材文件。
+
+    2026-12-24：素材指标『下载』链接（/prod-api/assets/drive/download/<id>）有风控，
+    urllib 直接 GET 返回 403；persistent context 的 ctx.request.get 带完整登录态/指纹，
+    能取回与人工点击一致的文件字节。
+    """
+
+    def __init__(self, profile, headless=True):
+        self.profile = profile
+        self.headless = headless
+        self._pw = None
+        self._ctx = None
+
+    def start(self):
+        from playwright.sync_api import sync_playwright
+        self._pw = sync_playwright().start()
+        self._ctx = self._pw.chromium.launch_persistent_context(
+            self.profile, headless=self.headless,
+            args=["--no-sandbox", "--no-first-run", "--no-default-browser-check"],
+            viewport={"width": 1440, "height": 900})
+        page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+        page.goto("https://adinte.ejcop.com/tiktok/report/material-metric",
+                  wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2500)
+        if "/login" in page.url:
+            # profile 存了记住的账号（ad_username/ad_password cookie），登录页已回填，点「登录」即可
+            try:
+                page.locator("button", has_text="登录").first.click(timeout=8000)
+                page.wait_for_timeout(4500)
+            except Exception:  # noqa: BLE001
+                pass
+            if "/login" in page.url:
+                raise RuntimeError("易投登录态失效且无法自动登录（profile=%s），先跑 scripts/refresh_token.py 或手动登录一次" % self.profile)
+        self.token = next((c["value"] for c in self._ctx.cookies() if c["name"] == "International-Admin-Token"), "")
+        if not self.token:
+            raise RuntimeError("浏览器上下文里没有 International-Admin-Token（profile=%s）" % self.profile)
+        return self
+
+    def access(self, video_id):
+        """在浏览器上下文里调素材指标『下载』接口（必须与下载同一会话，否则下载链接 403）。"""
+        hdr = {"Authorization": "Bearer " + self.token, "International-Admin-Token": self.token,
+               "Content-Type": "application/json"}
+        r = self._ctx.request.post(BASE + "/ad/tiktok/report/material-metric/download-access",
+                                   data=json.dumps({"videoId": video_id}), headers=hdr)
+        if r.status != 200:
+            raise RuntimeError("download-access HTTP %s" % r.status)
+        data = (r.json() or {}).get("data") or {}
+        url = data.get("url") or ""
+        if url and not url.startswith("http"):
+            url = BASE + (url if url.startswith("/") else "/" + url)
+        return url, (data.get("fileName") or "")
+
+    def get(self, url, timeout=300000):
+        r = self._ctx.request.get(url, timeout=timeout)
+        if r.status != 200:
+            raise RuntimeError("HTTP %s" % r.status)
+        return r.body()
+
+    def close(self):
+        try:
+            if self._ctx is not None:
+                self._ctx.close()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if self._pw is not None:
+                try:
+                    self._pw.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._ctx = None
+            self._pw = None
+
+
+
 def file_md5(path, limit=None):
     import hashlib
     h = hashlib.md5()
@@ -232,34 +323,54 @@ def find_same_content(out_root, days, size, md5):
     return None
 
 
-def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_root=None, days=None):
+def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_root=None, days=None,
+             video_id=None, fetcher=None):
     os.makedirs(dest_dir, exist_ok=True)
     path = os.path.join(dest_dir, expect_name)
     if os.path.exists(path) and not force:
         if expect_size and os.path.getsize(path) == expect_size:
             return "skip", path
-    acc = http_json(BASE + "/assets/drive/files/%s/download-access" % uid, token, method="POST", payload={})
-    data = acc.get("data") or {}
-    url = data.get("url")
+
+    # 2026-12-24 改口径：下载走「素材指标」报表行内『下载』按钮同一接口
+    # （POST /ad/tiktok/report/material-metric/download-access {videoId}），
+    # 返回的 fileName 就是人工点击下载时浏览器的保存名：f-<源素材ID>-<原视频名>.mp4。
+    # 该链接有风控，urllib 直连 403，要用浏览器上下文（fetcher）取字节。
+    url, dl_name, via_browser = "", "", False
+    if video_id and fetcher is not None:
+        try:
+            url, dl_name = fetcher.access(video_id)
+            via_browser = bool(url)
+        except Exception:  # noqa: BLE001
+            url, dl_name, via_browser = "", "", False
     if not url:
-        return "fail", "no download url: %s" % json.dumps(acc, ensure_ascii=False)[:160]
-    # 2026-12-18: 网站“操作-下载”给的文件名在 download-access.data.fileName
-    # （素材详情的 fileName 没有这个 U<数字> 前缀），必须用它，保持原样不加不减。
-    dl_name = data.get("fileName") or expect_name
-    if dl_name != expect_name:
+        if uid is None:
+            return "fail", "素材指标下载接口无返回，且无素材库 fileId 可回退"
+        # 回退：素材库文件级下载（旧接口，fileName 是 U<上传人ID>-<名>，不是人工点击的名字）
+        acc = http_json(BASE + "/assets/drive/files/%s/download-access" % uid, token, method="POST", payload={})
+        data = acc.get("data") or {}
+        url = data.get("url")
+        if not url:
+            return "fail", "no download url: %s" % json.dumps(acc, ensure_ascii=False)[:160]
+        dl_name = data.get("fileName") or expect_name
+    if dl_name and dl_name != expect_name:
         expect_name = dl_name
         path = os.path.join(dest_dir, expect_name)
         if os.path.exists(path) and not force and expect_size and os.path.getsize(path) == expect_size:
             return "skip", path
     tmp = path + ".part"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as fo:
-            while True:
-                chunk = r.read(1 << 20)
-                if not chunk:
-                    break
-                fo.write(chunk)
+        if via_browser:
+            raw = fetcher.get(url)
+            with open(tmp, "wb") as fo:
+                fo.write(raw)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as fo:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    fo.write(chunk)
         got = os.path.getsize(tmp)
         with open(tmp, "rb") as f:
             head = f.read(12)
@@ -380,6 +491,10 @@ def main():
     ap.add_argument("--dedupe-apply", action="store_true", help="把窗口内同名重复的旧副本挪到 _重复")
     ap.add_argument("--manifest", default=None)
     ap.add_argument("--whole-window", action="store_true", help="整周一次拉取并按 uploadTime 归档（搜索自定义列=上传时间口径）；按天查为空时用这个")
+    ap.add_argument("--profile", default="C:/Users/HP/.browser_profiles/adinte",
+                    help="下载用浏览器持久化 profile（存了易投登录态，默认 C:/Users/HP/.browser_profiles/adinte）")
+    ap.add_argument("--no-browser", action="store_true",
+                    help="不用浏览器上下文下载，回退旧的文件级接口（文件名会变回 U<上传人ID>-...）")
     a = ap.parse_args()
     if not a.list_only and not a.out:
         ap.error("--out 必填；只想看名单请加 --list-only")
@@ -415,20 +530,29 @@ def main():
         days_all = sorted(d for d in os.listdir(a.out)
                           if re.fullmatch(r"\d{2}\.\d{2}", d) and os.path.isdir(os.path.join(a.out, d)))
 
+    fetcher = None
+    if not a.no_browser:
+        try:
+            fetcher = BrowserFetcher(a.profile).start()
+        except Exception as e:  # noqa: BLE001
+            print("[警告] 浏览器下载上下文启动失败，回退旧接口: %s" % e)
+            fetcher = None
+
     stats = {"done": 0, "skip": 0, "moved": 0, "fail": 0}
     fails, manifest = [], []
     for h in hits:
         lib = resolve_file(h, token)
-        if not lib:
-            stats["fail"] += 1
-            fails.append({"name": h["videoName"], "reason": "素材库里按 fileId 找不到"})
-            continue
-        uid = lib.get("userFileId") or lib.get("id")
-        detail = file_detail(uid, token) if uid else lib
-        size = detail.get("fileSize") or lib.get("fileSize")
-        name = target_name(detail, h["uploadUser"])
+        uid = (lib.get("userFileId") or lib.get("id")) if lib else None
+        detail = file_detail(uid, token) if uid else (lib or {})
+        size = detail.get("fileSize") or (lib or {}).get("fileSize")
+        name = target_name(detail, h["uploadUser"]) or norm_name(h["videoName"])
         sub = os.path.join(a.out, h["peakDay"][5:].replace("-", "."))
-        status, info = download(uid, token, sub, name, size, force=a.force, out_root=a.out, days=days_all)
+        if not lib and (fetcher is None or not h.get("videoId")):
+            stats["fail"] += 1
+            fails.append({"name": name, "reason": "素材库里按 fileId 找不到"})
+            continue
+        status, info = download(uid, token, sub, name, size, force=a.force, out_root=a.out, days=days_all,
+                                video_id=h.get("videoId"), fetcher=fetcher)
         stats[status] = stats.get(status, 0) + 1
         if status == "fail":
             fails.append({"name": name, "reason": info})
@@ -436,6 +560,9 @@ def main():
                          "dir": os.path.basename(sub), "size": size, "spend": h["total"],
                          "days": h["days"], "peakDay": h["peakDay"], "status": status,
                          "videoName": h["videoName"], "uploadUser": h["uploadUser"]})
+
+    if fetcher is not None:
+        fetcher.close()
 
     days = sorted({h["peakDay"][5:].replace("-", ".") for h in hits}) or []
     dups, moved = dedupe_window(a.out, days_all or days, apply=a.dedupe_apply)

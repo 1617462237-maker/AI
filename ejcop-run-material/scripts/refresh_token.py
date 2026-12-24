@@ -47,6 +47,16 @@ def main():
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(SITE, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(4000)
+        if "/login" in page.url:
+            # 2026-12-24: profile 里存了记住的账号（ad_username/ad_password cookie），登录页已回填，
+            # 点一下「登录」按钮即可；不代填、不索取账号密码。
+            try:
+                page.locator("button", has_text="登录").first.click(timeout=8000)
+                page.wait_for_timeout(4500)
+                page.goto(SITE, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(3000)
+            except Exception as e:  # noqa: BLE001
+                print("[warn] 自动点登录失败: %s" % e)
         cookies = ctx.cookies()
         tok = [c["value"] for c in cookies if c["name"] == "International-Admin-Token"]
         ctx.storage_state(path=a.state)
