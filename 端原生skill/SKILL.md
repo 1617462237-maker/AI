@@ -186,6 +186,7 @@ post_adint_push {
 | 现象 | 处理 |
 |---|---|
 | analyze 卡 90~98% | 正常，等（25~45 分钟）；`status=failed` 才 retry/重建 |
+| 整批 `failed`、报「转写失败：模型服务鉴权失败…API Key」 | **平台侧故障**（ASR 鉴权掉了），不是任务参数问题：直接 `post_task_task_id_retry` 全部重提，50 秒内会转 `running`；重提后立即复跑驱动 |
 | 任务 `awaiting_review` 但 `markers=[]` | 标记损坏，弃用重建，别硬提交 clip |
 | 提交 clip 报"集群渲染服务不可用" | 平台临时故障，**重新提交一次**，通常 2 分钟出片 |
 | 提交后状态退回 awaiting_review | 重复提交打断渲染；一次后只轮询 |
