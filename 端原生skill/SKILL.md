@@ -216,6 +216,38 @@ post_adint_push {
    → outputs_save（一次全传）→ 强制命名 1..N → 飞书三列 → 按号补推 → 核对。
 8. 核对：每剧目录文件数 = 输出数、编号 1..N 连续、无 ` (2)`、无下划线；飞书三列回读一致；按十汇报。
 
+## 十二之二、飞书扫描 + 台账 + 对账（2026-12-25 迭代，必修）
+
+> 起因：12-25 上午飞书被补进 26 行（表由 393→419 行），而扫描在 03:42 已结束、扫完又没继续看，
+> 导致这批「素材早就上传」的剧被遗留；且「剧目新增时间」是**剧目上架日期**不是**行写入时间**，看着像早有、其实当时还不在表里。
+
+**判据（只用两列，别引入别的元数据）**
+- `易创素材库目录` 有值 → 易创有素材；`易投素材库目录` 有值 → 已交付（不再碰）。
+- 该剪 = 易创有 + 易投空 + 台账里没有「在剪」任务；缺素材 = 易创空（每轮复扫）。
+
+**两种「新增」信号（不看剧目新增时间）**
+1. 出现新的 `record_id`；
+2. 已有 `record_id` 的「易创素材库目录」从空变有值。
+
+**每次动手前，必须先扫一轮——不许直接信用户名单/上次快照**
+```
+python scripts/scan_feishu.py            # dump 全表 → 与快照 diff → 更新台账 → 写 pending.json + scan_report.txt
+python scripts/scan_feishu.py --reconcile-only   # 不重新 dump，只对账
+```
+- 产物：`feishu_snapshot.json`（上轮快照）、`ledger.json`（每剧状态：`缺素材/可剪/在剪/已交付` + 任务id）、`pending.json`（本轮待剪）。
+- `pending` 非空就走主流水（十二）；台账里已有 taskId 的不重复建任务。
+
+**收工必对账（把遗留变可见）**
+- 每批跑完跑一次 `scan_feishu.py`：打印「本轮待剪 N / 未交付存量 N（待剪/在剪）/ 缺素材 N」。
+- **未交付存量必须为 0 才收工**；非 0 就在汇报里点名，别让遗留过夜。
+
+**守候扫描（批次跑完别立刻停手）**
+```
+python scripts/scan_feishu.py --watch 7200 --interval 600
+```
+- 有新增可剪会打印 `FOUND=N` 提前退出 → 接着跑主流水；连续 3 轮无新增才退。
+- 会话断了也不怕：下次用户发任何消息，**第一条动作先 `scan_feishu.py` 补扫一轮**（防关会话期间被补录）。
+
 ## 十三、模板（按语种，端原生单版本）
 
 | 语种 | templateId | 剧名槽位 |
@@ -237,6 +269,7 @@ post_adint_push {
 | `scripts/ec_api.py` | 易创接口封装：`task_detail / outputs_of / save_outputs / force_names / list_dir / nums_in / push / push_missing` |
 | `scripts/browser_crop.py` | 前端「批量裁剪」自动化（片头/片尾填值 + 点「开始剪辑」） |
 | `scripts/feishu_fill.py` | 飞书三列回填与回读（node 直调，避开 `&` 被 cmd 截断） |
+| `scripts/scan_feishu.py` | **飞书增量扫描 + 台账 + 对账**（`--watch` 守候扫描；两种新增信号；禁用剧目新增时间当判据） |
 | `scripts/build_dirs.py` | 建剧目录（dry-run → 建 → 核对缺失/多余/子目录） |
 | `scripts/static_tail.py` | 测片尾静帧 T |
 | `scripts/push_ledger.py` | 推送台账（单版本，无国内/国外字段） |
