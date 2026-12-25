@@ -94,12 +94,12 @@ def _one_crop(t, port, path, tasks, log):
     return c2 >= need
 
 
-def phase_crop(tasks, path, log, budget, workers=1):
+def phase_crop(tasks, path, log, budget, workers=1, port_base=8753):
     """裁剪阶段：可并行（每 worker 独占一个浏览器端口），但**同一部剧只能裁一次**：
     进 pool 前在锁内打 claim 戳，claim 未过期(<10 分钟)的任务其他 worker 直接跳过；
     clips 已经够的任务不再点前端。"""
     workers = max(1, min(workers, 6))
-    ports = [browser_crop.PORT + i for i in range(workers)]
+    ports = [port_base + i for i in range(workers)]
     for p in ports:
         browser_crop.ensure_browser(ec_api.token(), log=None, port=p)
     t0 = time.time()
@@ -157,12 +157,12 @@ def _one_finish(t, root, sub_dir, records, path, tasks, log):
     mids, names, fixed = ec_api.force_names(t["taskName"], outs, log=log)
     update_task(path, tasks, t, out_mids=mids, out_names=names, renamed=fixed)
     log("入库 %s %d 条，改名 %d" % (t["title"][:24], len(mids), fixed))
-    rid = feishu_fill.find_record(t["title"], records)
+    rid = feishu_fill.find_record(t["title"], records, recut=bool(t.get("recut")))
     if rid:
         fr = feishu_fill.fill(rid, root.rstrip("/") + "/" + t["dirName"])
         update_task(path, tasks, t, feishu_ok=bool(fr.get("ok")), record_id=rid)
     else:
-        log("飞书找不到记录：%s" % t["title"][:26])
+        log("飞书找不到%s记录：%s" % ("「重新剪辑」" if t.get("recut") else "", t["title"][:26]))
     nums, cnt, extra = ec_api.push_missing(mids, names, root, t["dirName"] if sub_dir else None, log=log)
     ok = nums >= set(range(1, len(mids) + 1)) and extra == 0
     update_task(path, tasks, t, finish={"title": t["title"], "saved": len(mids), "folder": cnt,
@@ -241,13 +241,14 @@ if __name__ == "__main__":
     ap.add_argument("--sub-dir", action="store_true", help="推送时用 subDir 自动建目录（易投未登录时用）")
     ap.add_argument("--workers", type=int, default=1, help="收尾并行度（易创任务彼此独立，建议 4~6）")
     ap.add_argument("--crop-workers", type=int, default=1, help="裁剪并行度（每 worker 独占一个浏览器端口，建议 2~3）")
+    ap.add_argument("--port-base", type=int, default=8753, help="裁剪浏览器端口起点（多个批次并行时错开，避免抢同一实例）")
     ap.add_argument("--log", default="")
     a = ap.parse_args()
     log = log_factory(a.log or (os.path.dirname(os.path.abspath(a.tasks)) + "/pipeline.log"))
     tasks = load_tasks(a.tasks)
     log("==== pipeline phase=%s 任务 %d 个 ====" % (a.phase, len(tasks)))
     if a.phase == "crop":
-        phase_crop(tasks, a.tasks, log, a.budget, a.crop_workers)
+        phase_crop(tasks, a.tasks, log, a.budget, a.crop_workers, a.port_base)
     elif a.phase == "finish":
         phase_finish(tasks, a.tasks, log, a.budget, a.root, a.sub_dir, a.workers)
     else:

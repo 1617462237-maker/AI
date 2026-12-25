@@ -79,6 +79,7 @@ def scan(do_dump=True, log=print):
         if not rid or not title:
             continue
         rec = {"title": title, "cn": (r.get("中文剧名") or "").strip(),
+               "note": (r.get("备注") or "").strip(),
                "yc": (r.get("易创素材库目录") or "").strip(),
                "yt": (r.get("易投素材库目录") or "").strip(),
                "lang_raw": r.get("语言")}
@@ -91,17 +92,20 @@ def scan(do_dump=True, log=print):
 
     # 台账更新
     fresh = []
+    def lkey(rid, rec):
+        return (rec["title"] + " #recut:" + rid[:6]) if "重新剪辑" in (rec.get("note") or "") else rec["title"]
+
     for rid, rec in cur.items():
         title = rec["title"]
         st = row_state(rec)
-        ent = ledger.get(title) or {"first_seen": now(), "state": "缺素材"}
+        ent = ledger.get(lkey(rid, rec)) or {"first_seen": now(), "state": "缺素材", "title": title}
         ent.update({"record_id": rid, "cn": rec["cn"], "state": st, "last_scan": now()})
         if st in ("可剪", "缺素材") and ent.get("state") != st:
             ent["last_change"] = now()
         # 已交付的：清掉在剪标记
         if st == "已交付":
             ent["delivered_at"] = ent.get("delivered_at") or now()
-        ledger[title] = ent
+        ledger[lkey(rid, rec)] = ent
         if rid in new_ids or rid in filled:
             fresh.append({"record_id": rid, "title": title, "state": st,
                           "kind": "新行" if rid in new_ids else "易创刚填"})
@@ -114,11 +118,12 @@ def scan(do_dump=True, log=print):
     for rid, rec in cur.items():
         if row_state(rec) != "可剪":
             continue
-        ent = ledger.get(rec["title"]) or {}
+        ent = ledger.get(lkey(rid, rec)) or {}
         if ent.get("taskId") or ent.get("state") == "在剪":
             continue
         pending.append({"record_id": rid, "title": rec["title"], "cn": rec["cn"],
-                        "yc": rec["yc"], "lang_raw": rec["lang_raw"]})
+                        "yc": rec["yc"], "lang_raw": rec["lang_raw"],
+                        "recut": "重新剪辑" in (rec.get("note") or "")})
 
     save(PENDING, pending)
 
@@ -136,7 +141,7 @@ def scan(do_dump=True, log=print):
     undelivered = []
     for rid, rec in cur.items():
         if row_state(rec) == "可剪":
-            ent = ledger.get(rec["title"]) or {}
+            ent = ledger.get(lkey(rid, rec)) or {}
             undelivered.append((rec["title"], "在剪" if ent.get("taskId") else "待剪"))
     miss = [(t, e.get("cn", "")) for t, e in ledger.items()
             if e.get("state") == "缺素材" and any(r["title"] == t for r in cur.values())]

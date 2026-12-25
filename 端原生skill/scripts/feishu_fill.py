@@ -40,19 +40,22 @@ def norm(s):
     return re.sub(r" +", " ", s).strip()
 
 
-def find_record(title, records):
-    """按「原剧名」匹配；平台剧名常有全角/空格差异，做包含匹配兜底"""
+def is_recut(r):
+    return "重新剪辑" in (r.get("备注") or "")
+
+
+def find_record(title, records, recut=False):
+    """按「原剧名」匹配。**同一剧名可能有两行**：原始行 + 备注=重新剪辑 的新行。
+    recut=True 只认「备注 含 重新剪辑」的行；recut=False 只认没有该备注的行 —— 绝不互相覆盖。"""
     key = norm(title)
-    for r in records:
-        if norm(r.get("原剧名") or "") == key:
-            return r.get("record_id")
-    cands = [r for r in records if key and key in norm(r.get("原剧名") or "")]
-    if len(cands) == 1:
-        return cands[0].get("record_id")
-    for r in records:
-        k = norm(r.get("原剧名") or "")
-        if k and k in key:
-            return r.get("record_id")
+    exact = [r for r in records if norm(r.get("原剧名") or "") == key]
+    pool = exact or [r for r in records if key and key in norm(r.get("原剧名") or "")] or \
+           [r for r in records if norm(r.get("原剧名") or "") and norm(r.get("原剧名") or "") in key]
+    if not pool:
+        return None
+    want = [r for r in pool if is_recut(r)] if recut else [r for r in pool if not is_recut(r)]
+    if len(want) >= 1:
+        return want[0].get("record_id")
     return None
 
 
