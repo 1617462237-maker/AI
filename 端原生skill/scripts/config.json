@@ -1,0 +1,13 @@
+{
+  "_note": "端原生剪辑固定参数（单一数据源，2026-12-25 用户定：每条剧出 40 条、成片 60~150 秒）",
+  "outputCount": 40,
+  "durationMin": 60,
+  "durationMax": 150,
+  "startRepeatLimit": 2,
+  "playSpeed": 1.15,
+  "clipModeId": "2113150205380800512",
+  "teamId": 2101602923643408384,
+  "durationFilterManual": true,
+  "startRepeatFilterManual": true,
+  "outputCountFilterManual": true
+}

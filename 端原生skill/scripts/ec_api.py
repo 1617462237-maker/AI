@@ -50,6 +50,19 @@ def mcp_once(tool, args, timeout=300):
         return {"_err": str(e)[:160]}
 
 
+def clip_params():
+    """剪辑固定参数（单一数据源：同目录 config.json）。条数/时长改动只改 config.json"""
+    cfg = {"outputCount": 40, "durationMin": 60, "durationMax": 150, "startRepeatLimit": 2,
+           "playSpeed": 1.15, "clipModeId": "2113150205380800512", "teamId": 2101602923643408384,
+           "durationFilterManual": True, "startRepeatFilterManual": True, "outputCountFilterManual": True}
+    try:
+        import json as _j, os as _o
+        cfg.update(_j.load(open(_o.path.join(_o.path.dirname(_o.path.abspath(__file__)), "config.json"), encoding="utf-8")))
+    except Exception:
+        pass
+    return cfg
+
+
 def token():
     try:
         return open(TOKEN_FILE, encoding="utf-8").read().strip()
