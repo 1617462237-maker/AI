@@ -52,10 +52,18 @@ def load_token(args):
 
 
 # ---------------- 报表 ----------------
-def fetch_day(date_str, token):
+def fetch_day(date_str, token, spend_min=None, upload_from=None, upload_to=None):
     rows, page = [], 1
+    params = {"startDate": date_str, "endDate": date_str, "pageNum": page, "pageSize": 100}
+    if spend_min is not None:
+        params["spendMin"] = spend_min
+    if upload_from:
+        params["uploadStartDate"] = upload_from
+    if upload_to:
+        params["uploadEndDate"] = upload_to
     while True:
-        q = urllib.parse.urlencode({"startDate": date_str, "endDate": date_str, "pageNum": page, "pageSize": 100})
+        params["pageNum"] = page
+        q = urllib.parse.urlencode(params)
         data = http_json(BASE + "/ad/tiktok/report/material-metric/list?" + q, token)
         batch = data.get("rows") or []
         rows += batch
@@ -141,6 +149,58 @@ def collect(start, end, token):
                 a["coverUrl"] = r["coverUrl"]
         day += dt.timedelta(days=1)
     return agg
+
+
+def parse_daily_rules(spec):
+    """解析 '2026-12-23:100,2026-12-24:100,2026-12-25:50' -> [(date_iso, min_spend), ...]"""
+    out = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        d, sp = part.split(":", 1)
+        out.append((dt.date.fromisoformat(d.strip()).isoformat(), float(sp)))
+    if not out:
+        raise ValueError("--daily-rules 格式应为 YYYY-MM-DD:门槛，逗号分隔")
+    return out
+
+
+def collect_daily_rules(rules, token, upload_from=None, upload_to=None):
+    """按「单日门槛」采集（2026-12-25 固化，261221~261225 批次口径）：
+    每条规则独立查 startDate=endDate=当天 + spendMin=门槛 + uploadStartDate/uploadEndDate，
+    满足任一天门槛的素材入选（按 videoId 去重），归档到窗口内命中日消耗最高的一天（并列取更早一天）。
+    与 --threshold 的「窗口合并消耗」口径互斥。"""
+    uni = {}
+    for d, sp in rules:
+        rows = fetch_day(d, token, spend_min=sp, upload_from=upload_from, upload_to=upload_to)
+        cnt = 0
+        for r in rows:
+            if float(r.get("spend") or 0) < sp:
+                continue
+            vid = r.get("videoId") or f"{r.get('uploadUser')}|{r.get('videoName')}"
+            it = uni.get(vid)
+            if it is None:
+                it = uni[vid] = {
+                    "videoId": r.get("videoId"), "uploadUser": r.get("uploadUser"),
+                    "videoName": r.get("videoName"), "coverUrl": r.get("coverUrl"),
+                    "fileId": (COVER_FID.search(r.get("coverUrl") or "") or [None, None])[1],
+                    "sourceFileId": r.get("sourceFileId"),
+                    "tagEntryUserFileId": r.get("tagEntryUserFileId"),
+                    "uploadTime": r.get("uploadTime"), "days": {},
+                }
+            it["days"][d] = round(it["days"].get(d, 0) + float(r["spend"]), 2)
+            cnt += 1
+        print("  指标日 %s 消耗≥%g: 命中 %d 条" % (d, sp, cnt))
+
+    out = []
+    for vid, it in uni.items():
+        # 峰值日 = 消耗最高的一天，并列取更早日期（与 fetch_261225.py 口径一致）
+        peak = min(it["days"].items(), key=lambda kv: (-kv[1], kv[0]))[0]
+        it["peakDay"] = peak
+        it["total"] = round(sum(it["days"].values()), 2)
+        out.append(it)
+    out.sort(key=lambda x: (-x["total"], x.get("videoName") or ""))
+    return out
 
 
 # ---------------- 素材库 ----------------
@@ -323,11 +383,15 @@ def find_same_content(out_root, days, size, md5):
     return None
 
 
+F_NAME_RE = re.compile(r"^f-\d+-")
+
+
 def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_root=None, days=None,
-             video_id=None, fetcher=None):
+             video_id=None, fetcher=None, allow_legacy_name=False, only_web=True):
     os.makedirs(dest_dir, exist_ok=True)
     path = os.path.join(dest_dir, expect_name)
-    if os.path.exists(path) and not force:
+    if os.path.exists(path) and not force and only_web:
+        # 仅跳过「本批清单已标 done 且大小一致」的文件，避免把别的来源文件当作已下载
         if expect_size and os.path.getsize(path) == expect_size:
             return "skip", path
 
@@ -352,10 +416,13 @@ def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_ro
         if not url:
             return "fail", "no download url: %s" % json.dumps(acc, ensure_ascii=False)[:160]
         dl_name = data.get("fileName") or expect_name
+    if not allow_legacy_name and not F_NAME_RE.match(dl_name or ""):
+        return "fail", ("拒绝保存非 f- 前缀文件名（dl_name=%r，via_browser=%s）。"
+                        "2026-12-25 铁律：必须 f-<源素材ID>-<原名>，不静默回退旧命名" % (dl_name, via_browser))
     if dl_name and dl_name != expect_name:
         expect_name = dl_name
         path = os.path.join(dest_dir, expect_name)
-        if os.path.exists(path) and not force and expect_size and os.path.getsize(path) == expect_size:
+        if os.path.exists(path) and not force and only_web and expect_size and os.path.getsize(path) == expect_size:
             return "skip", path
     tmp = path + ".part"
     try:
@@ -381,7 +448,8 @@ def download(uid, token, dest_dir, expect_name, expect_size, force=False, out_ro
             os.remove(tmp)
             return "fail", "not a valid mp4"
         # 同内容换名：窗口里已有这份内容，就不留第二份，把已有的挪到峰值日目录
-        if out_root and days:
+        # （只在本批窗口内查重迁移，绝不从往期批次目录复制文件）
+        if out_root and days and only_web:
             dup = find_same_content(out_root, days, got, file_md5(tmp))
             if dup:
                 os.remove(tmp)
@@ -478,8 +546,8 @@ def export_list(a, hits):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--start", required=True)
-    ap.add_argument("--end", required=True)
+    ap.add_argument("--start", required=False)
+    ap.add_argument("--end", required=False)
     ap.add_argument("--out", default=None, help="素材下载根目录；--list-only 时可不填")
     ap.add_argument("--threshold", type=float, default=100.0)
     ap.add_argument("--state", default="./ejcop_state_live.json")
@@ -494,26 +562,74 @@ def main():
     ap.add_argument("--profile", default="C:/Users/HP/.browser_profiles/adinte",
                     help="下载用浏览器持久化 profile（存了易投登录态，默认 C:/Users/HP/.browser_profiles/adinte）")
     ap.add_argument("--no-browser", action="store_true",
-                    help="不用浏览器上下文下载，回退旧的文件级接口（文件名会变回 U<上传人ID>-...）")
+                    help="不用浏览器上下文下载（默认拒绝回退旧命名；须配合 --allow-legacy-name）")
+    ap.add_argument("--daily-rules", default=None,
+                    help="按单日门槛采集，如 '2026-12-23:100,2026-12-24:100,2026-12-25:50'（261221~261225 口径；与合并阈值互斥）")
+    ap.add_argument("--upload-from", default=None, help="报表列表查询的上传时间起（配合 --daily-rules）")
+    ap.add_argument("--upload-to", default=None, help="报表列表查询的上传时间止（配合 --daily-rules）")
+    ap.add_argument("--upload-month", action="store_true",
+                    help="上传时间自动设为窗口起始日所在月的 1 号 ~ 窗口结束日（261221~261225 的『本月上传』口径）")
+    ap.add_argument("--allow-legacy-name", action="store_true",
+                    help="允许回退旧接口/非 f- 文件名（默认禁止，避免产出 U<上传人ID>-... 的错名文件）")
     a = ap.parse_args()
     if not a.list_only and not a.out:
         ap.error("--out 必填；只想看名单请加 --list-only")
 
-    token = load_token(a)
-    agg = collect_whole(a.start, a.end, token) if a.whole_window else collect(a.start, a.end, token)
+    if not a.daily_rules and (not a.start or not a.end):
+        ap.error("非 --daily-rules 模式必须提供 --start 和 --end")
+    daily_rules = parse_daily_rules(a.daily_rules) if a.daily_rules else None
+    if daily_rules:
+        dates = [d for d, _ in daily_rules]
+        a.start, a.end = min(dates), max(dates)
+        if a.upload_month:
+            a.upload_from = a.start[:8] + "01"
+            a.upload_to = a.end
 
-    hits = []
-    for a_item in agg.values():
-        total = round(sum(a_item["days"].values()), 2)
-        if total < a.threshold:
-            continue
-        peak_day = max(a_item["days"].items(), key=lambda kv: (kv[1], kv[0]))[0]
-        a_item["total"] = total
-        a_item["peakDay"] = peak_day
-        hits.append(a_item)
-    hits.sort(key=lambda x: -x["total"])
+    need_dl = not a.list_only and not a.dry_run
+    token = None
+    try:
+        token = load_token(a)
+    except Exception as e:  # noqa: BLE001
+        print("[info] 本地 token/state 不可用（%s），改由浏览器上下文提供登录态" % e)
 
-    print("窗口 %s ~ %s  命中 %d 条（合并消耗 >= %g）" % (a.start, a.end, len(hits), a.threshold))
+    if need_dl and a.no_browser and not a.allow_legacy_name:
+        raise SystemExit("--no-browser 会回退旧接口产出非 f- 文件名；2026-12-25 起默认禁止（确需旧名请加 --allow-legacy-name）")
+
+    fetcher = None
+    if not a.no_browser and (need_dl or token is None):
+        try:
+            fetcher = BrowserFetcher(a.profile).start()
+            if token is None:
+                token = fetcher.token
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if any(k in msg.lower() for k in ("lock", "singleton", "profile", "process")):
+                msg += "（提示：该 profile 可能被另一个 Chrome 实例占用导致 cookie 未加载，先关闭占用它的窗口再重跑）"
+            if a.allow_legacy_name or (not need_dl and token is not None):
+                print("[警告] 浏览器上下文启动失败: %s" % msg)
+            else:
+                raise SystemExit("浏览器上下文启动失败，拒绝静默回退：%s" % msg)
+
+    if token is None:
+        raise SystemExit("无可用 International-Admin-Token，先跑 refresh_token.py 或检查 profile 登录态")
+
+    if daily_rules:
+        print("按日门槛 %s  上传时间 %s~%s" % (a.daily_rules, a.upload_from or "不限", a.upload_to or "不限"))
+        hits = collect_daily_rules(daily_rules, token, a.upload_from, a.upload_to)
+        print("窗口 %s ~ %s  去重后命中 %d 条（按单日门槛）" % (a.start, a.end, len(hits)))
+    else:
+        agg = collect_whole(a.start, a.end, token) if a.whole_window else collect(a.start, a.end, token)
+        hits = []
+        for a_item in agg.values():
+            total = round(sum(a_item["days"].values()), 2)
+            if total < a.threshold:
+                continue
+            peak_day = min(a_item["days"].items(), key=lambda kv: (-kv[1], kv[0]))[0]
+            a_item["total"] = total
+            a_item["peakDay"] = peak_day
+            hits.append(a_item)
+        hits.sort(key=lambda x: -x["total"])
+        print("窗口 %s ~ %s  命中 %d 条（合并消耗 >= %g）" % (a.start, a.end, len(hits), a.threshold))
     for i, h in enumerate(hits, 1):
         print("  %2d  %9.2f  %s  %s  %s" % (i, h["total"], h["peakDay"][5:].replace("-", "."),
                                             h["uploadUser"], h["videoName"]))
@@ -530,14 +646,6 @@ def main():
         days_all = sorted(d for d in os.listdir(a.out)
                           if re.fullmatch(r"\d{2}\.\d{2}", d) and os.path.isdir(os.path.join(a.out, d)))
 
-    fetcher = None
-    if not a.no_browser:
-        try:
-            fetcher = BrowserFetcher(a.profile).start()
-        except Exception as e:  # noqa: BLE001
-            print("[警告] 浏览器下载上下文启动失败，回退旧接口: %s" % e)
-            fetcher = None
-
     stats = {"done": 0, "skip": 0, "moved": 0, "fail": 0}
     fails, manifest = [], []
     for h in hits:
@@ -552,7 +660,8 @@ def main():
             fails.append({"name": name, "reason": "素材库里按 fileId 找不到"})
             continue
         status, info = download(uid, token, sub, name, size, force=a.force, out_root=a.out, days=days_all,
-                                video_id=h.get("videoId"), fetcher=fetcher)
+                                video_id=h.get("videoId"), fetcher=fetcher,
+                                allow_legacy_name=a.allow_legacy_name)
         stats[status] = stats.get(status, 0) + 1
         if status == "fail":
             fails.append({"name": name, "reason": info})
@@ -587,8 +696,11 @@ def main():
     mp = a.manifest or os.path.join(a.out, "manifest.json")
     os.makedirs(a.out, exist_ok=True)
     with open(mp, "w", encoding="utf-8") as f:
-        json.dump({"window": [a.start, a.end], "threshold": a.threshold, "stats": stats,
-                   "items": manifest, "duplicates": list(dups.keys())}, f, ensure_ascii=False, indent=1)
+        json.dump({"window": [a.start, a.end], "threshold": a.threshold,
+                   "daily_rules": a.daily_rules, "uploadFrom": a.upload_from, "uploadTo": a.upload_to,
+                   "naming": "f-<sourceFileId>-<videoName>.mp4" if not a.allow_legacy_name else "legacy-allowed",
+                   "stats": stats, "items": manifest, "duplicates": list(dups.keys())},
+                  f, ensure_ascii=False, indent=1)
     print("清单: %s" % mp)
     if fails:
         sys.exit(1)

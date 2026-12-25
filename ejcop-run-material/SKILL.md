@@ -1,6 +1,6 @@
 ---
 name: ejcop-run-material
-description: 从易投（adinte.ejcop.com）按日期窗口采集「跑量素材」——拉素材指标报表、合并消耗 ≥ 阈值筛出爆量视频、按单日消耗峰值归入对应日期子目录、用 coverUrl 里的 fileId 在素材库精确定位并下载、最后只在窗口内按文件名去重。当用户提到跑量素材、消耗过百素材、下载爆量素材、近三天素材整理时使用。
+description: 从易投（adinte.ejcop.com）采集素材——支持两种口径：①跑量素材（合并消耗 ≥ 阈值）②易投三天素材（按单日门槛 + 本月上传时间，--daily-rules + --upload-month）。按单日消耗峰值归入对应日期子目录，用素材指标「下载」接口拿 f-<源素材ID>-原名.mp4 下载（与人工点击一致），只在窗口内按文件名去重。当用户提到跑量素材、消耗过百素材、下载爆量素材、近三天素材、开始下载三天的素材时使用。
 agent_created: true
 ---
 
@@ -21,7 +21,39 @@ agent_created: true
 4. **命名**：`f-<源素材ID>-<原视频名>.mp4`（素材指标页行内「下载」按钮给浏览器的保存名，例 `f-111211-old-126659-drama-1208-5.mp4`）。2026-12-24 用户定版；旧的 `U<上传人ID>-...` / 素材库原名口径作废。报表名尾巴的 `_08100840` 之类广告编号不保留。
 5. **精准定位**：报表 `coverUrl` 形如 `/previews/<租户>/<fileId>/<hash>/x.jpg`，第 3 段是素材库 `fileId`。必须按 fileId 匹配，光按文件名会拿错同名文件。
 6. 已存在且大小一致的文件跳过，不覆盖、不重下。
-7. **不加「上传时间」筛选**（2026-12-24 用户定：上传时间限制不需要了）。列表接口只带 `startDate/endDate`（指标日）查即可；实测 12.24 带/不带 `uploadStartDate/uploadEndDate` 结果逐条一致（全量 939 条、≥50 的 7 条完全相同）。
+7. **「上传时间」筛选按场景区分**（别搞混）：
+   - 跑量素材/小独家（`--threshold` 合并口径）：**不加**上传时间筛选（2026-12-24 用户定）。
+   - **易投三天素材（转泰/印尼/西语用，261221~261225 批次）**：**必须加本月上传时间** `uploadStartDate=当月1号 & uploadEndDate=当天`（用户明确「网页上传时间要选择本月的时间，指标时间才是素材指标日期」），用 `--daily-rules ... --upload-month` 自动带上。
+8. **下载与命名铁律（2026-12-25 用户定，代码已强制）**：
+   - **一律从网页下载，禁止从往期批次目录（261221/261222/261223/261224…）复制本地文件秒拷**。脚本本来就不跨批次复制；同一批重跑 SKIP 也仅限「本批清单已标 done 且大小一致」。
+   - 文件名必须 `f-<源素材ID>-<原名>.mp4`（`^f-\d+-`）。**默认封死一切非 `f-` 回退**：浏览器上下文启动失败、`access()` 失败或返回 `U...` 名、传 `--no-browser`，一律报错/记 fail，绝不静默产出 `U<上传人ID>-...` 错名文件。确需旧名才显式加 `--allow-legacy-name`。
+
+## 易投三天素材下载（本工作区 261221~261225 口径，2026-12-25 固化）
+
+用户说「开始下载三天的素材」「下载近三天视频素材」到 `WorkBuddy视频复刻/<YYMMDD>/易投` 时，**直接跑这一条命令**，不要再去 `work/yt_dl` 手搓 `fetch_2612xx.py / download_2612xx.py`：
+
+```bash
+PY="C:/Users/HP/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+SK="C:/Users/HP/.workbuddy/skills/ejcop-run-material/scripts"
+
+# 规则：前两天指标日消耗≥100、当天≥50；上传时间本月；按峰值日平铺到 12.23/12.24/12.25
+"$PY" "$SK/run_material.py" \
+  --daily-rules "2026-12-23:100,2026-12-24:100,2026-12-25:50" \
+  --upload-month \
+  --token "C:/Users/HP/WorkBuddy/spaces/2026_12_10_11-49-23/work/yt_dl/token.txt" \
+  --out "C:/苏月圆/0海外/WorkBuddy视频复刻/261225/易投" \
+  --manifest "C:/苏月圆/0海外/WorkBuddy视频复刻/261225/易投/manifest_261225.json" \
+  --profile "C:/Users/HP/WorkBuddy/spaces/2026_12_10_11-49-23/work/yt_dl/chrome_profile"
+```
+
+要点：
+- `--daily-rules` 模式会自动把窗口 `--start/--end` 推导为规则首末日，无需再传。先加 `--dry-run` 看命中清单不落盘。
+- 去重按 `videoId`；归档到窗口内**命中日**消耗最高的一天，**并列取更早日期**。每天只出现在一个目录。
+- `--profile` 建议显式传 `work/yt_dl/chrome_profile`（用户日常登录用的那个，已勾记住密码）；skill 默认 profile `C:/Users/HP/.browser_profiles/adinte` 也已验证可用。
+- **为什么 `--daily-rules` 按天查能查到数**：`fetch_day` 带上了 `spendMin` 和 `uploadStartDate/uploadEndDate`。实测 2026-12-25：12.23 命中 17 条、12.24 16 条（与浏览器 fetch 结果完全一致）；12.25 早上 3 条、10 点半 5 条（当天消耗实时增长，属正常）。不带这些参数按天查容易空，那种情况才用 `--whole-window`。
+- **profile 锁坑（12-25 实测）**：浏览器一直停在 login 且没有 `International-Admin-Token`，但 profile 里账号密码 cookie 都在 → 多半是有旧 Chrome 实例还挂着同一个 profile，cookie 没加载。**先关掉占用该 profile 的旧浏览器实例再跑**，本脚本启动失败时也会给出这句提示。
+
+## 前置：登录态
 
 ## 前置：登录态
 
@@ -57,7 +89,10 @@ python scripts/run_material.py \
 | `--dedupe-apply` | 窗口内同名重复时，把非峰值日的旧副本挪到 `<out>/_重复`（默认只报告不动） |
 | `--manifest` | 清单输出路径，默认 `<out>/manifest.json` |
 | `--profile` | 下载用浏览器持久化 profile，默认 `C:/Users/HP/.browser_profiles/adinte` |
-| `--no-browser` | 不用浏览器上下文，回退旧的文件级下载接口（文件名会变回 `U<上传人ID>-...`） |
+| `--no-browser` | 不用浏览器上下文（默认直接拒绝执行，因会产出 `U` 名；须配 `--allow-legacy-name`） |
+| `--daily-rules` | 按单日门槛采集，如 `2026-12-23:100,2026-12-24:100,2026-12-25:50`（见上文专节） |
+| `--upload-month` / `--upload-from` / `--upload-to` | 上传时间筛选（`--upload-month` = 窗口起始月 1 号~结束日） |
+| `--allow-legacy-name` | 显式允许非 `f-` 文件名回退（默认禁止） |
 
 脚本输出：命中条数、新增下载数、跳过数、迁移数、失败数，以及每个日期目录的文件数。
 
@@ -70,8 +105,10 @@ python scripts/run_material.py \
 - **坑 2**：`download-access` 和下载链接必须**同一个浏览器会话**——用 HTTP 接口拿的链接、换到浏览器上下文去下也是 403。所以 `BrowserFetcher.access(videoId)` 在上下文里调接口，`BrowserFetcher.get(url)` 在同一个上下文里下。
 - profile 默认 `C:/Users/HP/.browser_profiles/adinte`（`--profile` 可改）。未登录时脚本自动点登录页的「登录」按钮（profile 里存了 `ad_username/ad_password` 记住的账号，页面已回填，**不代填密码**）；仍不行再跑 `refresh_token.py` 或让用户手动登录一次。
 - `refresh_token.py` 同步加了自动点登录（2026-12-24）：token 是会话 cookie，关浏览器就掉，state 里的旧 token 还会 401。
-- 回退：`--no-browser` 走旧的文件级接口（`/assets/drive/files/<fileId>/download-access`），只在浏览器不可用时用。
+- 回退：`--no-browser` 走旧的文件级接口（`/assets/drive/files/<fileId>/download-access`）。**注意**：该接口返回的 `fileName` 是 `f-...` 还是 `U...` 取决于后端，但旧链路不可靠——2026-12-25 起默认禁止回退，只有显式 `--allow-legacy-name` 才放行。`download()` 保存前强制校验 `^f-\d+-`，不满足直接记 fail。
 - 实测（261224 批次 23 条）：全部下成 `f-...` 名，字节数与历史批次同名视频一致；人工点击下载与接口结果 MD5 一致（`old-126659-drama-1208-5`）。
+- 实测（261225 迭代验证）：同一素材 `mx-印尼素材1222后 (5)`，`BrowserFetcher` 与人工点击下载均得 `f-175505-mx-印尼素材1222后 (5).mp4`、691644 字节；文件级 `tagEntryUserFileId` 接口下载的内容 MD5 也相同。**内容一直没错，错的只是 `U` 前缀命名**。
+- 注意下载 URL 拼接：`download-access` 返回的 `url` 是 `/assets/drive/download/<id>`（**不带 `/prod-api`**），必须拼成 `BASE(/prod-api) + url`。拼错成 `/assets/...`（漏 `/prod-api`）会拿回一个 ~20KB 的前端 HTML 而不是视频——脚本里的 `ftyp` 头校验就是防这个。
 
 ## 每日一条龙（daily_auto.py，2026-12-16 新增）
 
