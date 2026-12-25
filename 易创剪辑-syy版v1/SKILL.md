@@ -1,6 +1,6 @@
 ---
 name: 易创剪辑-syy版v1
-description: 易创(ec.adsl.cn)高光片段批量剪辑——2026-12-14 全流程实测跑通版。覆盖定位素材→认领/复制团队任务→片头0.3+片尾裁剪→剪辑→入库→素材库名改空格→推国内→推国外(改素材库名再推，禁止 post_adint_rename)→核对。适用「高光片段/废话剪辑/批量剪剧/入库推送/国内国外/剪辑这部剧」等需求。核心铁律：post_adint_rename 会把网盘视频改坏，国外版必须靠"素材库改名→推送→改回"实现，绝不推送后改名；put_material 改素材库名不坏视频（实测 HTTP200 可读）。命名 原片-<剧名(中英文)>-SYY-<日期>-国内|国外-N（剪辑人固定 SYY，不加语种前缀）。2026-12-21 更新：outputCount 80、最短10秒/最长150秒、片尾裁 T−0.5（结尾停留≤0.5秒）、「重投」=新建任务当新剧、前端「批量裁剪」按钮须再点开始剪辑/重新剪辑才落库、任务定死不换（选定新建或认领后固定跑到底）；推送路径 /海外漫剧/新剧/<日期>/国内|国外/<剧名文件夹>/，找不到就回溯到新剧层级搜。
+description: 易创(ec.adsl.cn)高光片段批量剪辑——2026-12-14 全流程实测跑通版。覆盖定位素材→认领/复制团队任务→片头0.3+片尾裁剪→剪辑→入库→素材库名改空格→推国内→推国外(改素材库名再推，禁止 post_adint_rename)→核对。适用「高光片段/废话剪辑/批量剪剧/入库推送/国内国外/剪辑这部剧」等需求。核心铁律：post_adint_rename 会把网盘视频改坏，国外版必须靠"素材库改名→推送→改回"实现，绝不推送后改名；put_material 改素材库名不坏视频（实测 HTTP200 可读）。命名 原片-<剧名(中英文)>-SYY-<日期>-国内|国外-N（剪辑人固定 SYY，不加语种前缀）。2026-12-25 更新：outputCount 30（原 80）、最短10秒/最长150秒、片尾裁 T−0.5（结尾停留≤0.5秒）、「重投」=新建任务当新剧、前端「批量裁剪」按钮须再点开始剪辑/重新剪辑才落库、任务定死不换（选定新建或认领后固定跑到底）；推送路径 /海外漫剧/新剧/<日期>/国内|国外/<剧名文件夹>/，找不到就回溯到新剧层级搜。
 agent_created: true
 version: 1.1
 ---
@@ -87,10 +87,10 @@ def clean_name(s):
 ## 六、剪辑 + 入库（紧接五的第二步「开始剪辑」：裁剪写完标记后同一轮提交）
 
 ```
-post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:10, durationMax:150, startRepeatLimit:2, outputCount:80, playSpeed:1.15, durationFilterManual:true, startRepeatFilterManual:true, outputCountFilterManual:true, ...}
+post_tool_highlight_fragment_task_id_clip {task_id, taskName, materialIds, clipModeId, templateId, texts, endVideoAssetId, durationMin:10, durationMax:150, startRepeatLimit:2, outputCount:30, playSpeed:1.15, durationFilterManual:true, startRepeatFilterManual:true, outputCountFilterManual:true, ...}
 ```
 **时长范围：最短 10 秒、最长 150 秒**（2026-12-17 用户改：最短 0→10；2026-12-15 曾从 10~120 改成 0~150）。
-**2026-12-16 用户改**：`outputCount:80`（视频输出数量=80 封顶，复制别人的任务也受它限制；之前 outputCount=0 不限量 + 三个 FilterManual 传 False 导致人工标记任务出过 102 条）、`playSpeed:1.15`（原 1.2；outputCount 30→50→80 2026-12-16 用户两次改）、三个筛选开关 `durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全部 **true**（默认开；= 筛选也作用于人工锚点。这三个字段接口默认就是 True，不要再传 False）。
+**2026-12-25 用户改**：`outputCount:30`（视频输出数量 30 封顶；历史 0→30→50→80，2026-12-16 两次改到 80，**2026-12-25 用户改回 30，以后一律 30**）、`playSpeed:1.15`（原 1.2）、三个筛选开关 `durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全部 **true**（默认开；= 筛选也作用于人工锚点。这三个字段接口默认就是 True，不要再传 False）。注意：之前 outputCount=0 不限量 + 三个 FilterManual 传 False 导致人工标记任务出过 102 条，别回退。
 **「重投」≠ 重新剪辑（2026-12-17 用户定义）**：用户说「重投」= **从头新建一个新任务，当成新剧用**：`post_tool_highlight_fragment` 建新任务 → 等 analyze 出 markers → 裁剪写 markers → `post_tool_highlight_fragment_task_id_clip`。**不是**对老任务再调 clip 出 V2。老任务 V1/V2 保留不动。
 **重新剪辑（同一任务再调 clip，生成 V2）**：对已出片的任务再调一次 `post_tool_highlight_fragment_task_id_clip`（**不传 overwriteVersion** → 新增一版），新输出的 `version` 字段=2；旧的 v1 输出还在，取 V2 的。轮询 `get_task_task_id` 到 `status=success` 且 outputs>0。卡 5% 是假象，看 outputs 涨没涨，别重试。
 
@@ -101,7 +101,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 平台自动加 `-1、-2…`，且把空格转下划线。返回 `saved[]` / `updated[]` 里有 materialId。
 
 **素材库名改空格**（安全，必做）：逐条 `put_material {materialId, version, name:<空格版>}`。version 用 `get_material_material_id` 回显值。
-**2026-12-22 提速：优先用批量改名 `post_material_batch_rename {items:[{materialId,name}]}`**——一部剧 80 条一次调用即可（实测一条消息"已重命名 N 个素材"，立即生效）。只有单条修正或批量失败回退时才用 put_material。name 传完整名称主体（含 `-SYY-<日期>-国内-N`，不带扩展名）。
+**2026-12-22 提速：优先用批量改名 `post_material_batch_rename {items:[{materialId,name}]}`**——一部剧全部素材一次调用即可（现行 30 条）（实测一条消息"已重命名 N 个素材"，立即生效）。只有单条修正或批量失败回退时才用 put_material。name 传完整名称主体（含 `-SYY-<日期>-国内-N`，不带扩展名）。
 
 ## 七、推送国内/国外（核心，别踩坑）
 
@@ -124,8 +124,8 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 > **限流会静默丢批（2026-12-23 实测，23a 批丢 69 批）**：`post_adint_push` 返回 `Error executing tool post_adint_push: 请求过于频繁，请稍后再试` 时**不等于没提交**，但也会真的没提交 —— 只要代码里"提交失败就跳过"，那一批 20 条就永久丢了，而台账仍记 success。5 线程 × 批间 12 秒必踩。
 > 硬规则：
 > 1. **提交必须重试**（退避 25s/40s/55s…最多 8 次），拿到 taskId 才算提交成功；
-> 2. **每批等 success 再提交下一批**（串行）；实测串行 20 条约 40 秒，一部 80 条 3 分钟，20 部 3200 条约 1 小时，比返工便宜；
-> 3. **核对只认网盘文件**：读出目标目录文件名 → 匹配 `-SYY-<date>-国内|国外-N` 取序号集合 → 和 1..80 diff → 缺的序号映射 `saved[i-1]` 重推。不要信台账、不要信推送返回值。
+> 2. **每批等 success 再提交下一批**（串行）；实测串行 20 条约 40 秒，一部 30 条约 1.5 分钟，20 部 1200 条约 20 分钟，比返工便宜；
+> 3. **核对只认网盘文件**：读出目标目录文件名 → 匹配 `-SYY-<date>-国内|国外-N` 取序号集合 → 和 1..N（现行 30）diff → 缺的序号映射 `saved[i-1]` 重推。不要信台账、不要信推送返回值。
 > 4. 补推脚本样板：`ec_probe/repush23a.py`（按缺口补、失败重试、同侧改名先后顺序不变）。
 
 **推送调度（2026-12-17 用户定：可交叉并发，但必须记账）**
@@ -250,7 +250,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 旧口径（错） | 跑通结论（对） |
 |---|---|
 | 下划线源于命名写错，平台不会转 | `outputs_save` 会把空格转下划线，源头挡不住，入库后必须 `put_material` 改回 |
-| 改名逐条太慢（80 条 80 次调用） | 用 `post_material_batch_rename {items:[{materialId,name}]}`，一部剧一次调用；实测立即生效（2026-12-22） |
+| 改名逐条太慢（30 条 30 次调用） | 用 `post_material_batch_rename {items:[{materialId,name}]}`，一部剧一次调用；实测立即生效（2026-12-22） |
 | `put_material` 会改坏视频，禁止 | 实测安全，视频 URL 独立、HTTP 200 可读 |
 | 禁止 `post_adint_rename`（当时归因错） | 确实禁止，但真因是它把网盘视频改坏；国外版改用"素材库改名→推送→改回" |
 | 入库后无法补救 | 素材库名可以 `put_material` 改回，网盘名靠推送前定好 |
@@ -271,7 +271,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | clip 报"集群渲染服务不可用"failed | 平台侧临时故障，任务和标记都在，**重新提交一次 clip** 通常成功（狼族错嫁实测重提交后 2 分钟出片） |
 | 团队任务被他人 running 占着 | 不能抢、复制会提示"任务正在执行中"；直接新建任务（mids 用自己查的前15集） |
 | `用户token已失效，请重新登录` | JWT 7 天过期（`session_ttl_minutes:10080`）。让用户重新登录把新 Bearer 发来：写 `ec_probe/token.txt`（只放 JWT，不带 Bearer）+ `~/.workbuddy/mcp.json` 里 e-create 的 `headers.Authorization = "Bearer <jwt>"`（两处都要改），改完 `get_material_drama_options` 试通。 |
-| 复制别人的任务后输出过百（102 条） | 复制任务带"人工"标记（sourceTag 人工）+ 之前 `outputCount:0` + 三个 `FilterManual:false`（不作用于人工锚点）→ 截不住。**必须 `outputCount:80` + `durationFilterManual/startRepeatFilterManual/outputCountFilterManual:true`**（这三个接口默认就是 true，别传 false）。 |
+| 复制别人的任务后输出过百（102 条） | 复制任务带"人工"标记（sourceTag 人工）+ 之前 `outputCount:0` + 三个 `FilterManual:false`（不作用于人工锚点）→ 截不住。**必须 `outputCount:30` + `durationFilterManual/startRepeatFilterManual/outputCountFilterManual:true`**（这三个接口默认就是 true，别传 false）。 |
 | 已出片太多要重来 | 「重新剪辑」= 对同一 task 再调一次 clip、**不传 overwriteVersion** → 新增一版，输出的 `version=2`（V2）。取 `version==2` 的 outputId 去 `outputs_save`，V1 的不要。 |
 | 复制旧批次脚本改新日期 | 三处容易漏改：`ROOT`（/海外漫剧/新剧/<date>/）、`DATE`（namePrefix 里的日期段）、核对过滤串 `SYY-<date>`。漏了 ROOT → 0/5 缺目录；漏了过滤 → 核对 0 通过。 |
 | 任务 awaiting_review 但 `markers=[]`（只有 ai_filler clips，summary.markerCount 184 是假数） | 标记损坏。硬提交 clip 会 failed：`任务标记（markers）已损坏，请重新分析`；analyze 报「不是待分析状态」、retry 也还是同一错。**旧任务别用了 → 新建任务（post_tool_highlight_fragment）走正常分析**（20h/15i 批实测，新任务 analyze 到 100% 后 markers 正常）。 |
@@ -293,7 +293,7 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 5. **裁剪 + 剪辑（同一轮，别拆开）**：
    - 后端：`trim_markers(hf, head=0.3, tail=T-0.5, max_ep=15)` → `put_tool_highlight_fragment_task_id_markers` → 立刻 `post_tool_highlight_fragment_task_id_clip`
    - 前端：任务页「批量裁剪」→ 填 0.3 / T−0.5 → 确认裁剪 → 点「开始剪辑」（已出片任务用「重新剪辑→新增一版」）
-6. **固定参数**：`outputCount 80`、`durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、`durationFilterManual/startRepeatFilterManual/outputCountFilterManual` 全 true；`clipModeId 2113150205380800512`；模板按语种（见八）。
+6. **固定参数**：`outputCount 30`、`durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、`durationFilterManual/startRepeatFilterManual/outputCountFilterManual` 全 true；`clipModeId 2113150205380800512`；模板按语种（见八）。
 7. **只轮询不重提**：提交一次后看 `outputs` 涨，别重复提交（会把任务打回 awaiting_review）。
 8. **入库**：`outputs_save`（namePrefix=原片-…-SYY-<推送日期>-国内）→ 逐条 `put_material` 把下划线改回空格。
 9. **推送**：国内先推 → 等 push 任务 success → 素材库改名「国外」→ 推国外 → 改名改回国内；全程禁 `post_adint_rename`。

@@ -65,7 +65,7 @@ running(analyze) → awaiting_review → running(clip) → success
 ```
 clipModeId: "2113150205380800512"
 durationMin: 10, durationMax: 150
-startRepeatLimit: 2, outputCount: 80, playSpeed: 1.15
+startRepeatLimit: 2, outputCount: 30, playSpeed: 1.15
 durationFilterManual: true, startRepeatFilterManual: true, outputCountFilterManual: true
 ```
 

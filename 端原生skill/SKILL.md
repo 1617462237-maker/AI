@@ -1,6 +1,6 @@
 ---
 name: 端原生skill
-description: 端原生（单版本、无国内/国外之分）高光片段批量剪辑——从「易创剪辑-syy版v1」派生。覆盖：定位素材→团队任务(新建/认领)→片头0.3+片尾T−0.5裁剪→剪辑(80条/60~150秒/1.15倍)→入库→自动建剧目录→单目录推送→核对。触发词「端原生/端原生原片/端原生skill/整批剪端原生」。核心：**只出一版**，命名一律 `AI剪-<外文剧名>-SYY-<日期>-<序号>`，**不用中文剧名、不出现国内/国外**；目录 `/海外漫剧/端原生原片/<供应商>/<日期>AI/<外文剧名>/`，每剧一个目录、不建子目录；禁 post_adint_rename，put_material 改素材库名安全。
+description: 端原生（单版本、无国内/国外之分）高光片段批量剪辑——从「易创剪辑-syy版v1」派生。覆盖：定位素材→团队任务(新建/认领)→片头0.3+片尾T−0.5裁剪→剪辑(30条/60~150秒/1.15倍)→入库→自动建剧目录→单目录推送→核对。触发词「端原生/端原生原片/端原生skill/整批剪端原生」。核心：**只出一版**，命名一律 `AI剪-<外文剧名>-SYY-<日期>-<序号>`，**不用中文剧名、不出现国内/国外**；目录 `/海外漫剧/端原生原片/<供应商>/<日期>AI/<外文剧名>/`，每剧一个目录、不建子目录；禁 post_adint_rename，put_material 改素材库名安全。
 agent_created: true
 version: 1.0
 ---
@@ -75,7 +75,7 @@ def clean_name(s):
 顺序：**分析 100% 且 markers 出来** → 测片尾 → 浏览器开任务页点「批量裁剪」→ 再点「开始剪辑」。
 
 0. **建任务时把剪辑参数一次带齐**（前端点「开始剪辑」用的是任务自身存的参数，默认值 120/360/0 是错的）：
-   `durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 80`、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
+   `durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 30`、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
 1. **测片尾**：`python scripts/static_tail.py <第一集.mp4> 20` → 尾部静帧 T；裁剪值 = **T − 0.5**（T ≤ 0.5 不裁）。
    例：T=1.0 → 0.5；T=1.4 → 0.9；T=0.6 → 0.1。
 2. **浏览器操作**（browser-agent 常驻服务，`browser_agent.py serve --port 8753 --browser chromium`）：
@@ -85,7 +85,7 @@ def clean_name(s):
    - 立刻点「开始剪辑」（未剪辑任务）或「重新剪辑 → 新增一版」（已出片任务）——前端这一步才会把 markers+clips PUT 落库并提交 clip；**只点确认裁剪不落库**
 3. **落库验证**（必做）：`get_task_task_id` 看 `clips` 是否有 `source="manual"` 的区间（片头 0→0.3、片尾 dur−tail→dur）。条数 = 集数 ×（tail>0 ? 2 : 1）——**tail=0（片尾静帧≤0.5不裁）时只有片头，15 集=15 条，不是 30 条**，别误判成失败；仍是 0 = 没落库，回去重点「开始剪辑」。
 4. 之后只轮询：`status=success && outputs.length>0`；**绝不重复提交**（重复提交会把任务打回 awaiting_review）。
-5. 提交 clip 的其他固定值（体现在任务参数上）：`clipModeId 2113150205380800512`、`templateId/texts` 按语种、`outputCount 80`、`durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、三个 `FilterManual` 全 true。
+5. 提交 clip 的其他固定值（体现在任务参数上）：`clipModeId 2113150205380800512`、`templateId/texts` 按语种、`outputCount 30`、`durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、三个 `FilterManual` 全 true。
 6. 「重投」= 新建任务当新剧重跑；「重新剪辑」= 同一任务再出一版（V2），只取 `version==2` 的输出入库。
 
 ## 六、入库（素材库）
@@ -98,7 +98,7 @@ post_tool_highlight_fragment_task_id_outputs_save {
 ```
 
 - 平台自动加 `-1、-2…`，并把空格转下划线；返回 `saved[]` / `updated[]` 带 `materialId`。
-- **必须一次性把全部 outputIds 提交完（80 个一次），不许分批**（2026-12-22 实测）：`outputs_save` 的编号**每次调用都从 -1 重新开始**，分两批 40 会得到两套 1~40，网盘出现 `-1 (2)` 这种重复名、缺 -41~-80。
+- **必须一次性把全部 outputIds 提交完（现行 30 个一次，不许分批）**（2026-12-22 实测）：`outputs_save` 的编号**每次调用都从 -1 重新开始**，分两批提交会得到两套从 1 开始的编号（当时 80 条时是两套 1~40），网盘出现 `-1 (2)` 这种重复名、缺后半段。
 - 已分批出错：对同一任务再调一次 `outputs_save`、把**全部** outputIds 按顺序一次传进去（已保存的会走 `updated[]` 改名，不新建），编号即恢复 1..N；之后再把下划线改空格。
 - **逐条 `put_material {materialId, version, name:<空格版>}`** 把下划线改回空格。`version` 用 `get_material_material_id` 回显值。这一步必做，否则网盘名带下划线。
 - 入库后必须核对：编号 1..N 连续、无重复、无 `(2)`、无下划线。
@@ -185,7 +185,7 @@ post_adint_push {
 | 素材搜不到 / total 0 | vendor 必须用剧名清单值；keyword 去掉全角符号；pageSize ≤100；确实没上架就记 skipped |
 | 目录不存在直接推 | push 会被拒或落错；先按七建目录 |
 | 推送后视频打不开 | 检查有没有误调 `post_adint_rename`；禁用 |
-| 复制任务输出过百 | 三个 `FilterManual:true` + `outputCount:80` |
+| 复制任务输出过百 | 三个 `FilterManual:true` + `outputCount:30` |
 | clips 只有 15 条（15 集） | 片尾静帧≤0.5 不裁，只有片头 manual 区间，属正常 |
 | 大批量分析很慢 | 平台 analyze 并发有限（实测约 7 个并行，其余 `pending`），会分波：逐部等、别重建 |
 | push success 但目录查不到文件 | 写入有延迟，隔 1~2 分钟再查 `get_adint_entries`，别重复推 |
@@ -208,7 +208,7 @@ post_adint_push {
 2. 定位素材（飞书「易创素材库目录」剧名段 → REST 拉集；不足 15 集全取），`static_tail.py` 测片尾 T（裁剪值 = T−0.5，T≤0.5 不裁）。
 3. **建立文件**：`python scripts/build_dirs.py --names names.json --date <YYMMDD>`（日期现场算），只建缺的剧目录、不含子目录；按「N/N 成功、缺失 0、多余 0」报。
    - 易投未登录 / 懒得登 → 跳过这步，推送时用 `subDir` 自动建目录（见八）。
-4. 建任务（认领无主 / 新建，**建任务时把剪辑参数一次带齐**：60~150 秒 / 80 条 / 1.15 倍 / 三个 FilterManual true），定死。
+4. 建任务（认领无主 / 新建，**建任务时把剪辑参数一次带齐**：60~150 秒 / 30 条 / 1.15 倍 / 三个 FilterManual true），定死。
 5. **裁剪阶段**：`python scripts/pipeline.py --tasks tasks_x.json --phase crop --budget 600`
    → 前端「批量裁剪」0.3 / T−0.5 → 「开始剪辑」→ 校验 `clips` = 集数×(tail>0?2:1)。
 6. 等平台把**分析队列跑空**（`--phase status` 可看；分析没清空就收尾会一直 `pending / 0%`）。
