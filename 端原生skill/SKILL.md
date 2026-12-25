@@ -190,21 +190,30 @@ post_adint_push {
 | 大批量分析很慢 | 平台 analyze 并发有限（实测约 7 个并行，其余 `pending`），会分波：逐部等、别重建 |
 | push success 但目录查不到文件 | 写入有延迟，隔 1~2 分钟再查 `get_adint_entries`，别重复推 |
 | 飞书记录更新失败（stdout 空） | 剧名含 `&` 时不能走 `cmd /c lark-cli.cmd`（cmd 会截断）；改用 `node <...>/@larksuite/cli/scripts/run.js base ... --json '<payload>'` 内联 JSON |
+| 驱动后台跑到一半进程消失 | 先 `python scripts/pipeline.py --phase status` 全量扫描，再只补缺的那一步；**别整批重跑**（重跑会重推、重编号）。状态一律落在任务表里 |
+| 目录查询返回的是字符串不是 JSON | `get_adint_entries` 在**目录不存在**时返回 `"Error executing tool ..."`，必须当空列表处理（`ec_api.list_dir` 已兜住），否则驱动直接抛 `'str' object has no attribute 'get'` |
+| 成片里出现 ` (2)` 重复副本 | 根因是 `outputs_save` 会返回**无编号的裸名素材**，多轮入库后推送撞名。**不要信接口返回的名字**，用 `ec_api.force_names` 按 planIndex 强制命名 `<taskName>-N`；推送前按编号比对、只补缺号 |
+| 跨零点后批次目录/命名被改 | 批次日期**开工时定死**写进任务表（`batchDate`），严禁在运行时 `time.strftime("%y%m%d")` 取当天；只有「飞书新扫出来的批次」才用新日期 |
+| 分析把渲染饿死（都 `pending / 0%`） | 平台 analyze 并发约 7，几十部同时分析时渲染排不上。**裁剪阶段和收尾阶段分开跑**：先集中裁剪，分析清空后再逐部收尾 |
+| 推送接口超时 | 推送**禁止自动重试**（重试会推重）；单次调用 + 按编号补推缺的那几条 |
+| 前端页面停在登录页 | 注入浏览器的 cookie 用了旧 token → 用最新 `ec_probe/token.txt` 重建 cookie 再注入 |
 
-## 十二、单批标准顺序
+## 十二、单批标准顺序（脚本化，2026-12-25 迭代）
+
+> 一句话：**定位 → 建任务 → 裁剪阶段 → （等分析清空）→ 收尾阶段 → 核对**。
+> 状态全部写在任务表 JSON 里，任一步都能重跑而不重复推送。
 
 1. **飞书预检**：按「原剧名/中文剧名」匹配，**「易创素材库目录」非空才可剪**；空则跳过并报出。
-2. 定位素材（飞书「易创素材库目录」剧名段 → REST 拉集；不足 15 集全取）。
-3. **建立文件**：`scripts/build_dirs.py --names names.json`，根 = `/海外漫剧/端原生原片/<供应商>/<当天YYMMDD>AI/`（当天现场算），只建缺的剧目录、不含子目录；按「N/N 成功、缺失 0、多余 0」报。
-4. 选任务（认领无主 / 复制 / 新建，**建任务时把剪辑参数带齐**），定死。
-5. 测片尾 `static_tail.py` 得 T（裁剪值 = T−0.5，T≤0.5 不裁）。
-6. 等 analyze 100% + markers（**分析走后端/接口**）。
-7. **裁剪 + 剪辑走前端**：浏览器开任务页 → 「批量裁剪」填 0.3 / T−0.5 → 确认 → 「开始剪辑」；验证 `clips` 条数 = 集数×(tail>0?2:1)，`source=manual`。
-8. 只轮询到 `success`，取 outputs（80 条）。
-9. **一次** `outputs_save` 传全部 outputIds（`AI剪-<外文剧名>-SYY-<当天YYMMDD>`）→ 逐条 `put_material` 改空格 → 核对编号 1..N。
-10. **回填飞书**三列：易投素材库目录（全路径）/ 剪辑人员=月圆 / 是否完成剪辑=是，回读核对。
-11. 推前核对（编号连续、无 ` (2)`、目录无旧文件），通过才 `post_adint_push` 到 `<根>/<外文剧名>/`，20/批，轮询 success。
-12. 核对条数/编号/无子目录；按十汇报。
+2. 定位素材（飞书「易创素材库目录」剧名段 → REST 拉集；不足 15 集全取），`static_tail.py` 测片尾 T（裁剪值 = T−0.5，T≤0.5 不裁）。
+3. **建立文件**：`python scripts/build_dirs.py --names names.json --date <YYMMDD>`（日期现场算），只建缺的剧目录、不含子目录；按「N/N 成功、缺失 0、多余 0」报。
+   - 易投未登录 / 懒得登 → 跳过这步，推送时用 `subDir` 自动建目录（见八）。
+4. 建任务（认领无主 / 新建，**建任务时把剪辑参数一次带齐**：60~150 秒 / 80 条 / 1.15 倍 / 三个 FilterManual true），定死。
+5. **裁剪阶段**：`python scripts/pipeline.py --tasks tasks_x.json --phase crop --budget 600`
+   → 前端「批量裁剪」0.3 / T−0.5 → 「开始剪辑」→ 校验 `clips` = 集数×(tail>0?2:1)。
+6. 等平台把**分析队列跑空**（`--phase status` 可看；分析没清空就收尾会一直 `pending / 0%`）。
+7. **收尾阶段**：`python scripts/pipeline.py --tasks tasks_x.json --phase finish --budget 900 --root "/海外漫剧/端原生原片/<供应商>/<日期>AI/"`
+   → outputs_save（一次全传）→ 强制命名 1..N → 飞书三列 → 按号补推 → 核对。
+8. 核对：每剧目录文件数 = 输出数、编号 1..N 连续、无 ` (2)`、无下划线；飞书三列回读一致；按十汇报。
 
 ## 十三、模板（按语种，端原生单版本）
 
@@ -219,9 +228,25 @@ post_adint_push {
 - 语种别信 `detectedLanguage`（印尼语常被标 en）：下载 `highlightFragment.subtitleUrl` 看 `cues[].text` 原文判断。
 - 模板/槽位拿不准时**先问用户**。
 
-## 十四、参考
+## 十四、可执行脚本（本 skill 自带，别再临时写）
+
+| 脚本 | 作用 |
+|---|---|
+| `scripts/pipeline.py` | **主流水**：`--phase crop / finish / status`，带预算与断点续跑，状态落在任务表 |
+| `scripts/ec_api.py` | 易创接口封装：`task_detail / outputs_of / save_outputs / force_names / list_dir / nums_in / push / push_missing` |
+| `scripts/browser_crop.py` | 前端「批量裁剪」自动化（片头/片尾填值 + 点「开始剪辑」） |
+| `scripts/feishu_fill.py` | 飞书三列回填与回读（node 直调，避开 `&` 被 cmd 截断） |
+| `scripts/build_dirs.py` | 建剧目录（dry-run → 建 → 核对缺失/多余/子目录） |
+| `scripts/static_tail.py` | 测片尾静帧 T |
+| `scripts/push_ledger.py` | 推送台账（单版本，无国内/国外字段） |
+
+- 任务表（tasks_x.json）每条：`i, title, taskName, taskId, dirName, tail, tail_static, mids, lang, crop, out_mids, out_names, finish`。
+- 建任务命名：`AI剪-<外文剧名>-SYY-<批次日期>`；`batchDate` 写在任务表里，跨零点不变。
+
+## 十五、参考
 
 - 接口与字段：`references/api_reference.md`
+- 脚本说明与用法：见「十四、可执行脚本」
 - 尾静帧检测：`scripts/static_tail.py <视频> [秒数=20]`
 - 推送台账：`scripts/push_ledger.py`
 - 上下游 skill：建目录用 `ejcop-asset-upload/scripts/ejcop.py`；老的双版本流程留在 `易创剪辑-syy版v1`（不要混用）
