@@ -13,7 +13,7 @@
     pm = PushManager("push_ledger.jsonl")
     pm.run([("剧A", "/海外漫剧/端原生原片/网眼/261222AI/剧A/", mids_a),
             ("剧B", "/海外漫剧/端原生原片/网眼/261222AI/剧B/", mids_b)], workers=4)
-    pm.verify_folder("/海外漫剧/端原生原片/网眼/261222AI/剧A/", expect=80, date="261222")
+    pm.verify_folder("/海外漫剧/端原生原片/网眼/261222AI/剧A/", expect=30, date="261222")
 """
 import json
 import os
