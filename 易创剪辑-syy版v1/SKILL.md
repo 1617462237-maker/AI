@@ -279,6 +279,9 @@ post_tool_highlight_fragment_task_id_outputs_save {task_id, outputIds, namePrefi
 | 剧目清单/素材库/团队任务都搜不到某剧 | 未上架。`get_material_drama_options` 无该名、`get_material_list keyword` total 0、团队任务 0 → 记为 skipped，别硬剪；等用户说上架了再重跑匹配。注意 vendor 要用清单的 vendor 才查得到素材。 |
 | 认领任务返回「已释放」 | `put_task_team_task_id_owner` 必须带 `ownerId`（=当前用户 userId），不带会被当成释放 |
 | 素材搜索返回 total=0（明明已上架） | keyword 里有全角符号（如「！」「，」）会搜不到：去掉特殊符号，用英文短名或前 4~6 个汉字搜；`pageSize` 上限 100（传 200 返回空） |
+| **团队任务搜 0 条 → 误判"要新建"**（2026-12-25 实测） | `get_task_team_list {title}` 的 title **同样吃不了全角符号**：用户剧名带「，」时用 `cn[:8]` 去搜一定是 0 条。必须先把标点去掉再取前 5 字（如「代嫁那天，我嫁给了…」→ 搜「代嫁那天」），25a 批 4 部本来就有无主 awaiting_review 任务，差点白等 45 分钟分析。 |
+| 提交 clip 后本地轮询脚本秒退（active=0） | 2026-12-25 实测：`run25a.py` 15 部全提交成功后第一轮 `active` 就是 0 → 直接 break，任务其实在跑。**提交与轮询拆成两个脚本**（`run*.py` 只认领+clip，`wait*.py` 单独轮询），wait 脚本按 state 里的 taskId 查，出片后写回 `status/outputs/outputIds`。 |
+| 想确认 outputCount 是否生效 | `get_task_task_id` 里读 `highlightFragment.clipParams.outputCount`（不是顶层 params）。2026-12-25 实测 30 已生效。 |
 | clip 提交后状态不动、clipParams 仍是旧值 | 先查原始报错：**任务名超过 100 字符会被拒**（长英文剧名+中文名很容易超）。`taskName` 截到 ≤100（按空格截断），`put_tool_highlight_fragment_task_id_title` 同步改短，再提交。别误判成团队任务坑 |
 
 
