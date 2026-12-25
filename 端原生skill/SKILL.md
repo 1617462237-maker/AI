@@ -1,6 +1,6 @@
 ---
 name: 端原生skill
-description: 端原生（单版本、无国内/国外之分）高光片段批量剪辑——从「易创剪辑-syy版v1」派生。覆盖：定位素材→团队任务(新建/认领)→片头0.3+片尾T−0.5裁剪→剪辑(80条/10~150秒/1.15倍)→入库→自动建剧目录→单目录推送→核对。触发词「端原生/端原生原片/端原生skill/整批剪端原生」。核心：**只出一版**，命名一律 `AI剪-<外文剧名>-SYY-<日期>-<序号>`，**不用中文剧名、不出现国内/国外**；目录 `/海外漫剧/端原生原片/<供应商>/<日期>AI/<外文剧名>/`，每剧一个目录、不建子目录；禁 post_adint_rename，put_material 改素材库名安全。
+description: 端原生（单版本、无国内/国外之分）高光片段批量剪辑——从「易创剪辑-syy版v1」派生。覆盖：定位素材→团队任务(新建/认领)→片头0.3+片尾T−0.5裁剪→剪辑(80条/60~150秒/1.15倍)→入库→自动建剧目录→单目录推送→核对。触发词「端原生/端原生原片/端原生skill/整批剪端原生」。核心：**只出一版**，命名一律 `AI剪-<外文剧名>-SYY-<日期>-<序号>`，**不用中文剧名、不出现国内/国外**；目录 `/海外漫剧/端原生原片/<供应商>/<日期>AI/<外文剧名>/`，每剧一个目录、不建子目录；禁 post_adint_rename，put_material 改素材库名安全。
 agent_created: true
 version: 1.0
 ---
@@ -75,7 +75,7 @@ def clean_name(s):
 顺序：**分析 100% 且 markers 出来** → 测片尾 → 浏览器开任务页点「批量裁剪」→ 再点「开始剪辑」。
 
 0. **建任务时把剪辑参数一次带齐**（前端点「开始剪辑」用的是任务自身存的参数，默认值 120/360/0 是错的）：
-   `durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 80`、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
+   `durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 80`、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
 1. **测片尾**：`python scripts/static_tail.py <第一集.mp4> 20` → 尾部静帧 T；裁剪值 = **T − 0.5**（T ≤ 0.5 不裁）。
    例：T=1.0 → 0.5；T=1.4 → 0.9；T=0.6 → 0.1。
 2. **浏览器操作**（browser-agent 常驻服务，`browser_agent.py serve --port 8753 --browser chromium`）：
@@ -85,7 +85,7 @@ def clean_name(s):
    - 立刻点「开始剪辑」（未剪辑任务）或「重新剪辑 → 新增一版」（已出片任务）——前端这一步才会把 markers+clips PUT 落库并提交 clip；**只点确认裁剪不落库**
 3. **落库验证**（必做）：`get_task_task_id` 看 `clips` 是否有 `source="manual"` 的区间（片头 0→0.3、片尾 dur−tail→dur）。条数 = 集数 ×（tail>0 ? 2 : 1）——**tail=0（片尾静帧≤0.5不裁）时只有片头，15 集=15 条，不是 30 条**，别误判成失败；仍是 0 = 没落库，回去重点「开始剪辑」。
 4. 之后只轮询：`status=success && outputs.length>0`；**绝不重复提交**（重复提交会把任务打回 awaiting_review）。
-5. 提交 clip 的其他固定值（体现在任务参数上）：`clipModeId 2113150205380800512`、`templateId/texts` 按语种、`outputCount 80`、`durationMin 10`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、三个 `FilterManual` 全 true。
+5. 提交 clip 的其他固定值（体现在任务参数上）：`clipModeId 2113150205380800512`、`templateId/texts` 按语种、`outputCount 80`、`durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、三个 `FilterManual` 全 true。
 6. 「重投」= 新建任务当新剧重跑；「重新剪辑」= 同一任务再出一版（V2），只取 `version==2` 的输出入库。
 
 ## 六、入库（素材库）
