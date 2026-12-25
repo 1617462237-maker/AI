@@ -158,7 +158,7 @@ def push(mids, target_dir, sub_dir=None):
     return mcp_once("post_adint_push", args)
 
 
-def push_missing(mids, names, target_dir, sub_dir=None, log=None, wait=12, rounds=10):
+def push_missing(mids, names, target_dir, sub_dir=None, log=None, wait=15, rounds=20):
     """只推缺的号：先看**剧目录**里已有编号，缺什么推什么；一批没落地才补推一次（只补缺的那几条）。
     注意：检查的必须是剧目录（target_dir + sub_dir），不是上级根目录，否则会把已有剧当成全缺、重复推。"""
     check_dir = target_dir.rstrip("/") + "/" + sub_dir + "/" if sub_dir else target_dir

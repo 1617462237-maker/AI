@@ -68,49 +68,93 @@ def update_task(path, tasks, task, **fields):
         os.replace(tmp, path)
 
 
-def phase_crop(tasks, path, log, budget):
-    browser_crop.ensure_browser(ec_api.token(), log=log)
+def _one_crop(t, port, path, tasks, log):
+    """单部裁剪：认领 → 前端批量裁剪 → 校验 clips → 落状态（幂等，重跑会先看 clips 已够就跳过）"""
+    tid = int(t["taskId"])
+    d, hf = ec_api.task_detail(tid)
+    eps = len(hf.get("episodes") or [])
+    need = eps if not t.get("tail") else 2 * eps
+    if len(hf.get("clips") or []) >= need > 0:
+        update_task(path, tasks, t, crop={"ok": True, "clips": len(hf.get("clips") or []), "by": "already"})
+        return True
+    r = browser_crop.crop(tid, head=0.3, tail=t.get("tail") or 0, episodes=eps, log=log, port=port)
+    if not r.get("ok"):
+        update_task(path, tasks, t, crop={"ok": False, "error": r.get("error"), "port": port})
+        log("裁剪失败 %s：%s" % (t["title"][:24], r.get("error")))
+        return False
+    c2 = 0
+    for _ in range(8):
+        _, hf2 = ec_api.task_detail(tid)
+        c2 = len(hf2.get("clips") or [])
+        if c2 >= need:
+            break
+        time.sleep(5)
+    update_task(path, tasks, t, crop={"ok": c2 >= need, "clips": c2, "expect": need, "port": port})
+    log("裁剪 %s clips=%d/%d tail=%s port=%d" % (t["title"][:26], c2, need, t.get("tail"), port))
+    return c2 >= need
+
+
+def phase_crop(tasks, path, log, budget, workers=1):
+    """裁剪阶段：可并行（每 worker 独占一个浏览器端口），但**同一部剧只能裁一次**：
+    进 pool 前在锁内打 claim 戳，claim 未过期(<10 分钟)的任务其他 worker 直接跳过；
+    clips 已经够的任务不再点前端。"""
+    workers = max(1, min(workers, 6))
+    ports = [browser_crop.PORT + i for i in range(workers)]
+    for p in ports:
+        browser_crop.ensure_browser(ec_api.token(), log=None, port=p)
     t0 = time.time()
-    n = 0
+    ready = []
     for t in tasks:
         if (t.get("crop") or {}).get("ok") or (t.get("finish") or {}).get("nums_ok"):
             continue
         if time.time() - t0 > budget:
-            log("裁剪预算到，剩 %d 部" % len([x for x in tasks if not (x.get("crop") or {}).get("ok")]))
             break
+        claim = t.get("crop_claim") or {}
+        if claim and time.time() - float(claim.get("ts") or 0) < 600 and claim.get("pid") != os.getpid():
+            continue
         d, hf = ec_api.task_detail(t["taskId"])
         if d.get("status") != "awaiting_review" or not (hf.get("markers") or []):
             continue
         eps = len(hf.get("episodes") or [])
         need = eps if not t.get("tail") else 2 * eps
         if len(hf.get("clips") or []) >= need > 0:
-            t["crop"] = {"ok": True, "clips": len(hf.get("clips") or [])}
-            save_tasks(path, tasks)
+            update_task(path, tasks, t, crop={"ok": True, "clips": len(hf.get("clips") or [])})
             continue
-        r = browser_crop.crop(t["taskId"], head=0.3, tail=t.get("tail") or 0, episodes=eps, log=log)
-        if not r.get("ok"):
-            t["crop"] = {"ok": False, "error": r.get("error")}
-            log("裁剪失败 %s：%s" % (t["title"][:26], r.get("error")))
-            save_tasks(path, tasks)
-            continue
-        c2 = 0
-        for _ in range(8):
-            _, hf2 = ec_api.task_detail(t["taskId"])
-            c2 = len(hf2.get("clips") or [])
-            if c2 >= need:
-                break
-            time.sleep(5)
-        t["crop"] = {"ok": c2 >= need, "clips": c2, "expect": need}
-        save_tasks(path, tasks)
-        log("裁剪 %s clips=%d/%d tail=%s" % (t["title"][:26], c2, need, t.get("tail")))
-        n += 1
-    return n
+        update_task(path, tasks, t, crop_claim={"ts": time.time(), "pid": os.getpid()})
+        ready.append(t)
+    if not ready:
+        log("本次没有可裁剪的（分析未完成或已裁）")
+        return 0
+    log("并行裁剪 %d 部，workers=%d ports=%s" % (len(ready), workers, ports))
+    ok = 0
+    if workers == 1:
+        for t in ready:
+            try:
+                ok += 1 if _one_crop(t, ports[0], path, tasks, log) else 0
+            except Exception as e:  # noqa: BLE001
+                log("裁剪异常 %s：%s" % (t["title"][:24], str(e)[:140]))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {}
+            for i, t in enumerate(ready):
+                futs[ex.submit(_one_crop, t, ports[i % workers], path, tasks, log)] = t
+            for f in futs:
+                try:
+                    ok += 1 if f.result() else 0
+                except Exception as e:  # noqa: BLE001
+                    log("裁剪异常 %s：%s" % (futs[f]["title"][:24], str(e)[:140]))
+    return ok
 
 
 def _one_finish(t, root, sub_dir, records, path, tasks, log):
     """单部收尾：入库 → 强制命名 → 飞书 → 按号补推 → 核对（幂等，可重复跑）"""
     ec_api.save_outputs(t["taskId"], [o["outputId"] for o in t["_outs"]], t["taskName"])
-    mids, names, fixed = ec_api.force_names(t["taskName"], t["_outs"], log=log)
+    _d, _hf = ec_api.task_detail(t["taskId"])     # 入库后 materialId 才会写回输出
+    outs = ec_api.outputs_of(_hf)
+    if not outs:
+        log("入库后仍无 materialId：%s" % t["title"][:26])
+        return False
+    mids, names, fixed = ec_api.force_names(t["taskName"], outs, log=log)
     update_task(path, tasks, t, out_mids=mids, out_names=names, renamed=fixed)
     log("入库 %s %d 条，改名 %d" % (t["title"][:24], len(mids), fixed))
     rid = feishu_fill.find_record(t["title"], records)
@@ -149,7 +193,7 @@ def phase_finish(tasks, path, log, budget, root, sub_dir=False, workers=1):
         if (t.get("finish") or {}).get("nums_ok") or not (t.get("crop") or {}).get("ok"):
             continue
         d, hf = ec_api.task_detail(t["taskId"])
-        outs = ec_api.outputs_of(hf)
+        outs = [o for o in (hf.get("outputs") or []) if o.get("outputId")]
         if not outs:
             continue
         if time.time() - t0 > budget:
@@ -196,13 +240,14 @@ if __name__ == "__main__":
     ap.add_argument("--root", default="")
     ap.add_argument("--sub-dir", action="store_true", help="推送时用 subDir 自动建目录（易投未登录时用）")
     ap.add_argument("--workers", type=int, default=1, help="收尾并行度（易创任务彼此独立，建议 4~6）")
+    ap.add_argument("--crop-workers", type=int, default=1, help="裁剪并行度（每 worker 独占一个浏览器端口，建议 2~3）")
     ap.add_argument("--log", default="")
     a = ap.parse_args()
     log = log_factory(a.log or (os.path.dirname(os.path.abspath(a.tasks)) + "/pipeline.log"))
     tasks = load_tasks(a.tasks)
     log("==== pipeline phase=%s 任务 %d 个 ====" % (a.phase, len(tasks)))
     if a.phase == "crop":
-        phase_crop(tasks, a.tasks, log, a.budget)
+        phase_crop(tasks, a.tasks, log, a.budget, a.crop_workers)
     elif a.phase == "finish":
         phase_finish(tasks, a.tasks, log, a.budget, a.root, a.sub_dir, a.workers)
     else:

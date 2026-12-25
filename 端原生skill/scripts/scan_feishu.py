@@ -122,6 +122,16 @@ def scan(do_dump=True, log=print):
 
     save(PENDING, pending)
 
+    # 同一剧名出现多行 = 「表里第二次出现」→ 列为重剪候选（默认不自动剪，先报给用户）
+    from collections import Counter
+    cnt = Counter(rec["title"] for rec in cur.values())
+    recut = []
+    for rid, rec in cur.items():
+        if cnt[rec["title"]] > 1:
+            recut.append({"title": rec["title"], "record_id": rid,
+                          "yc": rec["yc"], "yt": rec["yt"], "rows": cnt[rec["title"]]})
+    save(os.path.join(W, "pending_recut.json"), recut)
+
     # 对账：飞书当前「可剪 + 在剪」但未交付
     undelivered = []
     for rid, rec in cur.items():
@@ -136,6 +146,10 @@ def scan(do_dump=True, log=print):
                  len(pending), len(undelivered),
                  sum(1 for _, s in undelivered if s == "待剪"), sum(1 for _, s in undelivered if s == "在剪")),
              "  缺素材 %d 部（每轮复扫）" % len(miss)]
+    if recut:
+        lines.append("  重复出现（重剪候选，需人工确认）%d 条：" % len(recut))
+        for r in recut[:10]:
+            lines.append("    ? %s（%d 行）" % (r["title"][:56], r["rows"]))
     if fresh:
         lines.append("  本轮新增/变化：")
         for f in fresh[:40]:

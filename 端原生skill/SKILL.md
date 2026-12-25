@@ -76,7 +76,7 @@ def clean_name(s):
 顺序：**分析 100% 且 markers 出来** → 测片尾 → 浏览器开任务页点「批量裁剪」→ 再点「开始剪辑」。
 
 0. **建任务时把剪辑参数一次带齐**（前端点「开始剪辑」用的是任务自身存的参数，默认值 120/360/0 是错的）：
-   `durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 40`（**条数/时长以 `scripts/config.json` 为准，改数只改这个文件**）、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
+   `durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 40`（**条数/时长以 `scripts/config.json` 为准，改数只改这个文件**；**40 是上限，平台筛完不足 40 就按实际条数交付，不算失败**）、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
 1. **测片尾**：`python scripts/static_tail.py <第一集.mp4> 20` → 尾部静帧 T；裁剪值 = **T − 0.5**（T ≤ 0.5 不裁）。
    例：T=1.0 → 0.5；T=1.4 → 0.9；T=0.6 → 0.1。
 2. **浏览器操作**（browser-agent 常驻服务，`browser_agent.py serve --port 8753 --browser chromium`）：
@@ -240,6 +240,11 @@ python scripts/scan_feishu.py --reconcile-only   # 不重新 dump，只对账
 - 产物：`feishu_snapshot.json`（上轮快照）、`ledger.json`（每剧状态：`缺素材/可剪/在剪/已交付` + 任务id）、`pending.json`（本轮待剪）。
 - `pending` 非空就走主流水（十二）；台账里已有 taskId 的不重复建任务。
 
+**去重（2026-12-25 用户定）**
+- **剪过的剧不重剪**：台账 `已交付` 的直接跳过，同一部剧只建一次任务。
+- 例外两种：① 用户重新发来该剧；② 飞书里同一剧名**第二次出现**（出现多行）。`scan_feishu.py` 会把这类写进 `pending_recut.json` 并在报告里列出来，**默认不自动剪，先报给用户确认**。
+- 已交付后飞书「易投素材库目录」被清空的，也不要自动重剪，先问。
+
 **收工必对账（把遗留变可见）**
 - 每批跑完跑一次 `scan_feishu.py`：打印「本轮待剪 N / 未交付存量 N（待剪/在剪）/ 缺素材 N」。
 - **未交付存量必须为 0 才收工**；非 0 就在汇报里点名，别让遗留过夜。
@@ -262,7 +267,9 @@ python scripts/scan_feishu.py --watch 7200 --interval 600
   3. 每部一行 `push_ledger.jsonl`（时间/剧名/taskId/目录/条数/是否合规），事后只认台账核查。
 - `outputs` 里 `materialId` 为 `None` 的是还没入库的空壳，**必须过滤**，否则并行线程直接抛 `int() argument must be ... NoneType`。
 
-**不要并行的**：前端「批量裁剪」。一个浏览器只有一个活动页，并发点击会串页 → 裁剪阶段保持串行（22 秒/部，本来不是瓶颈）。
+**裁剪也能并行（2026-12-25 用户要求）**：`--crop-workers 2~3`。做法是**每个 worker 独占一个浏览器实例（独立端口 8753/8754/8755，各自登录态）**，不是一个浏览器开多标签（会串页）。
+- **同一部剧只能裁一次**：进队列前在锁内打 `crop_claim` 戳；claim 未过期（10 分钟）其他 worker 直接跳过；`clips` 已经够的任务不再点前端。
+- 裁剪 22 秒/部，3 路并行 ≈ 8 秒/部；单浏览器/单端口时保持 1 路。
 
 **并行度**：4~6。平台接口是同一个账号，>6 容易触发限流/超时；出现 `_err`/超时就降到 2。
 
