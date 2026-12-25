@@ -52,6 +52,7 @@ def clean_name(s):
 2. MCP 的 `get_material_list` 按 dramaId 筛选失效，走 REST：
    `GET /prod-api/material/list?dramas=<urlencode(json数组)>&pageNum=1&pageSize=200`，读 `data.rows`。`vendor` 用剧名清单值（如「网眼」），传空查不到。
 3. 按 `episode` 排序，取前 15 集（不足 15 集就全取并在报告写明，如 15 集剧=全集）。`materialId` 是雪花字符串，禁 `Number()`。
+   - **搜不到时的降级顺序（2026-12-25 实测）**：中文剧名 → 素材路径剧名段 → 原剧名 → **长剧名冒号前那一段**（如 `Wheelchair Don： Blade Bride` 搜 `Wheelchair Don` 命中 15 集；直接搜中文名会返回 0）。全角冒号/半角冒号都要试。
 4. 语种：飞书「原语言」有值就用；空则按剧名/素材名判断，拿不准先问用户。
 
 ## 四、团队任务（只选一次，定死不换）
