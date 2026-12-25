@@ -65,7 +65,8 @@ def task_detail(task_id):
 
 
 def outputs_of(hf):
-    outs = [o for o in (hf.get("outputs") or []) if o.get("outputId")]
+    outs = [o for o in (hf.get("outputs") or [])
+            if o.get("outputId") and o.get("materialId")]  # 有的输出还没入素材库，materialId 为 None，必须过滤
     outs.sort(key=lambda o: int(o.get("planIndex") or 0))
     return outs
 
@@ -148,12 +149,9 @@ def push_missing(mids, names, target_dir, sub_dir=None, log=None, wait=12, round
     """只推缺的号：先看**剧目录**里已有编号，缺什么推什么；一批没落地才补推一次（只补缺的那几条）。
     注意：检查的必须是剧目录（target_dir + sub_dir），不是上级根目录，否则会把已有剧当成全缺、重复推。"""
     check_dir = target_dir.rstrip("/") + "/" + sub_dir + "/" if sub_dir else target_dir
-    try:
-        have, _, _ = nums_in(check_dir, strict=True)
-    except RuntimeError as e:
-        if log:
-            log("读目录失败，放弃推送：%s" % str(e)[:120])
-        return set(), 0, 0
+    # 新剧目录可能还不存在（接口返回字符串错误）→ 当空目录处理，推送时 subDir 会自动建目录。
+    # 只有「推完仍然读不到任何文件」才判为异常，停止后续批次，避免盲推。
+    have, _, _ = nums_in(check_dir, strict=False)
     todo = [(m, n) for m, n in zip(mids, names)
             if (lambda s: s is not None and s not in have)(_suffix(n))]
     if log:
@@ -168,6 +166,10 @@ def push_missing(mids, names, target_dir, sub_dir=None, log=None, wait=12, round
             have2, _, _ = nums_in(check_dir)
             if want <= have2:
                 break
+        if have2 == set() and not want <= have2:
+            if log:
+                log("  推送后目录仍读不到（%s），中止剩余批次" % check_dir[-40:])
+            break
         if not (want <= have2):
             rest = [(m, n) for m, n in sub if _suffix(n) not in have2]
             if rest:

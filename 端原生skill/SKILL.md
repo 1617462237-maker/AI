@@ -186,6 +186,8 @@ post_adint_push {
 | 素材搜不到 / total 0 | vendor 必须用剧名清单值；keyword 去掉全角符号；pageSize ≤100；确实没上架就记 skipped |
 | 目录不存在直接推 | push 会被拒或落错；先按七建目录 |
 | 推送后视频打不开 | 检查有没有误调 `post_adint_rename`；禁用 |
+| 并行收尾抛 `int() argument must be ... NoneType` | `outputs` 里有 `materialId=None` 的空壳，`ec_api.outputs_of` 必须过滤 |
+| 并行时报任务表 JSON 写坏 | 状态修改必须走 `update_task()`（锁内改+原子替换），禁止各线程直接 `json.dump` |
 | 复制任务输出过百 | 三个 `FilterManual:true` + `outputCount:30` |
 | clips 只有 15 条（15 集） | 片尾静帧≤0.5 不裁，只有片头 manual 区间，属正常 |
 | 大批量分析很慢 | 平台 analyze 并发有限（实测约 7 个并行，其余 `pending`），会分波：逐部等、别重建 |
@@ -249,6 +251,21 @@ python scripts/scan_feishu.py --watch 7200 --interval 600
 - 有新增可剪会打印 `FOUND=N` 提前退出 → 接着跑主流水；连续 3 轮无新增才退。
 - 会话断了也不怕：下次用户发任何消息，**第一条动作先 `scan_feishu.py` 补扫一轮**（防关会话期间被补录）。
 
+
+## 十二之三、并行（2026-12-25 用户定：易创任务彼此独立，可并行，但必须记账）
+
+**能并行的**：收尾阶段（`--phase finish --workers 4`）。每部剧一个独立任务、独立素材、独立目标目录，互不干扰。
+- 实测：串行 ~3.5 分钟/部 → 4 路并行 ~1 分钟/部（37 部从 ~2 小时降到 ~25 分钟）。
+- 前提三条，缺一不可：
+  1. 任务表**原子写** + 状态修改走 `update_task()`（锁内改字段再落盘），否则并发写坏 JSON；
+  2. 每部**幂等**：入库 `outputs_save` 一次全传、命名 `force_names` 强制 1..N、推送 `push_missing` 只补缺号；
+  3. 每部一行 `push_ledger.jsonl`（时间/剧名/taskId/目录/条数/是否合规），事后只认台账核查。
+- `outputs` 里 `materialId` 为 `None` 的是还没入库的空壳，**必须过滤**，否则并行线程直接抛 `int() argument must be ... NoneType`。
+
+**不要并行的**：前端「批量裁剪」。一个浏览器只有一个活动页，并发点击会串页 → 裁剪阶段保持串行（22 秒/部，本来不是瓶颈）。
+
+**并行度**：4~6。平台接口是同一个账号，>6 容易触发限流/超时；出现 `_err`/超时就降到 2。
+
 ## 十三、模板（按语种，端原生单版本）
 
 | 语种 | templateId | 剧名槽位 |
@@ -266,7 +283,7 @@ python scripts/scan_feishu.py --watch 7200 --interval 600
 
 | 脚本 | 作用 |
 |---|---|
-| `scripts/pipeline.py` | **主流水**：`--phase crop / finish / status`，带预算与断点续跑，状态落在任务表 |
+| `scripts/pipeline.py` | **主流水**：`--phase crop / finish / status`，带预算与断点续跑；收尾支持 `--workers 4` 并行，任务表原子写、每部幂等 |
 | `scripts/ec_api.py` | 易创接口封装：`task_detail / outputs_of / save_outputs / force_names / list_dir / nums_in / push / push_missing` |
 | `scripts/browser_crop.py` | 前端「批量裁剪」自动化（片头/片尾填值 + 点「开始剪辑」） |
 | `scripts/feishu_fill.py` | 飞书三列回填与回读（node 直调，避开 `&` 被 cmd 截断） |

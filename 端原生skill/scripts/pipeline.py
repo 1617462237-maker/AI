@@ -17,12 +17,16 @@
 - 命名一律 force_names 强制成 <taskName>-N，不信 outputs_save 的返回；
 - 批次日期在任务表里定死，跨零点也不换目录。
 """
-import argparse, json, os, sys, time
+import argparse, json, os, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import browser_crop  # noqa: E402
 import ec_api  # noqa: E402
 import feishu_fill  # noqa: E402
+
+
+records_cache = []
 
 
 def log_factory(path):
@@ -42,8 +46,26 @@ def load_tasks(path):
     return d if isinstance(d, list) else [d]
 
 
+_SAVE_LOCK = threading.Lock()
+
+
 def save_tasks(path, tasks):
-    json.dump(tasks, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    """原子写：先写 tmp 再替换，多线程并行时不会写坏任务表"""
+    with _SAVE_LOCK:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(tasks, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+
+
+def update_task(path, tasks, task, **fields):
+    """并行安全：改自己那条 + 落盘都在锁内完成（避免 json.dumps 撞上别的线程改 dict）"""
+    with _SAVE_LOCK:
+        task.update(fields)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(tasks, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
 
 
 def phase_crop(tasks, path, log, budget):
@@ -85,39 +107,75 @@ def phase_crop(tasks, path, log, budget):
     return n
 
 
-def phase_finish(tasks, path, log, budget, root, sub_dir=False):
-    root = ec_api.net_path(root)          # 修正 Git Bash 传参造成的路径串
-    records = feishu_fill.dump_records()
+def _one_finish(t, root, sub_dir, records, path, tasks, log):
+    """单部收尾：入库 → 强制命名 → 飞书 → 按号补推 → 核对（幂等，可重复跑）"""
+    ec_api.save_outputs(t["taskId"], [o["outputId"] for o in t["_outs"]], t["taskName"])
+    mids, names, fixed = ec_api.force_names(t["taskName"], t["_outs"], log=log)
+    update_task(path, tasks, t, out_mids=mids, out_names=names, renamed=fixed)
+    log("入库 %s %d 条，改名 %d" % (t["title"][:24], len(mids), fixed))
+    rid = feishu_fill.find_record(t["title"], records)
+    if rid:
+        fr = feishu_fill.fill(rid, root.rstrip("/") + "/" + t["dirName"])
+        update_task(path, tasks, t, feishu_ok=bool(fr.get("ok")), record_id=rid)
+    else:
+        log("飞书找不到记录：%s" % t["title"][:26])
+    nums, cnt, extra = ec_api.push_missing(mids, names, root, t["dirName"] if sub_dir else None, log=log)
+    ok = nums >= set(range(1, len(mids) + 1)) and extra == 0
+    update_task(path, tasks, t, finish={"title": t["title"], "saved": len(mids), "folder": cnt,
+                                       "uniq": len(nums), "extra": extra, "nums_ok": ok})
+    # 推送台账（每部一行，便于事后核查，不依赖内存）
+    try:
+        with open(os.path.join(os.path.dirname(path), "push_ledger.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.strftime("%F %T"), "title": t["title"], "taskId": t["taskId"],
+                                "dir": t["dirName"], "saved": len(mids), "uniq": len(nums),
+                                "extra": extra, "nums_ok": ok}, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    log("完成 %s %s" % (t["title"][:22], json.dumps(t.get("finish"), ensure_ascii=False)))
+    t.pop("_outs", None)
+    return ok
+
+
+def phase_finish(tasks, path, log, budget, root, sub_dir=False, workers=1):
+    """收尾阶段：**可并行**。易创每部剧是独立任务、独立目录，互不影响；
+    并行的前提是任务表原子写 + 每部幂等（按号补推），所以重跑不会重复推。"""
+    root = ec_api.net_path(root)
+    if not records_cache:
+        records_cache.extend(feishu_fill.dump_records())
+    records = list(records_cache)
     t0 = time.time()
+    cand = []
     for t in tasks:
         if (t.get("finish") or {}).get("nums_ok") or not (t.get("crop") or {}).get("ok"):
             continue
-        if time.time() - t0 > budget:
-            log("收尾预算到，剩 %d 部" % len([x for x in tasks if not (x.get("finish") or {}).get("nums_ok")]))
-            break
         d, hf = ec_api.task_detail(t["taskId"])
         outs = ec_api.outputs_of(hf)
         if not outs:
             continue
-        log("收尾 %s 出片 %d" % (t["title"][:26], len(outs)))
-        ec_api.save_outputs(t["taskId"], [o["outputId"] for o in outs], t["taskName"])
-        mids, names, fixed = ec_api.force_names(t["taskName"], outs, log=log)
-        t["out_mids"], t["out_names"], t["renamed"] = mids, names, fixed
-        save_tasks(path, tasks)
-        rid = feishu_fill.find_record(t["title"], records)
-        if rid:
-            fr = feishu_fill.fill(rid, root.rstrip("/") + "/" + t["dirName"])
-            t["feishu_ok"] = bool(fr.get("ok"))
-            log("飞书 %s %s" % (t["title"][:22], "ok" if fr.get("ok") else "失败"))
-        else:
-            log("飞书找不到记录：%s" % t["title"][:26])
-        save_tasks(path, tasks)
-        nums, cnt, extra = ec_api.push_missing(mids, names, root, t["dirName"] if sub_dir else None, log=log)
-        ok = nums >= set(range(1, len(mids) + 1)) and extra == 0
-        t["finish"] = {"title": t["title"], "saved": len(mids), "folder": cnt, "uniq": len(nums),
-                       "extra": extra, "nums_ok": ok}
-        save_tasks(path, tasks)
-        log("完成 %s %s" % (t["title"][:22], json.dumps(t["finish"], ensure_ascii=False)))
+        if time.time() - t0 > budget:
+            break
+        t["_outs"] = outs
+        cand.append(t)
+    if not cand:
+        log("本次没有可收尾的（出片未到）")
+        return 0
+    log("并行收尾 %d 部，workers=%d" % (len(cand), workers))
+    ok = 0
+    if workers <= 1:
+        for t in cand:
+            try:
+                ok += 1 if _one_finish(t, root, sub_dir, records, path, tasks, log) else 0
+            except Exception as e:  # noqa: BLE001
+                log("异常 %s：%s" % (t["title"][:24], str(e)[:140]))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(_one_finish, t, root, sub_dir, records, path, tasks, log): t for t in cand}
+            for f in futs:
+                try:
+                    ok += 1 if f.result() else 0
+                except Exception as e:  # noqa: BLE001
+                    log("异常 %s：%s" % (futs[f]["title"][:24], str(e)[:140]))
+    return ok
 
 
 def phase_status(tasks, log):
@@ -137,6 +195,7 @@ if __name__ == "__main__":
     ap.add_argument("--budget", type=float, default=600)
     ap.add_argument("--root", default="")
     ap.add_argument("--sub-dir", action="store_true", help="推送时用 subDir 自动建目录（易投未登录时用）")
+    ap.add_argument("--workers", type=int, default=1, help="收尾并行度（易创任务彼此独立，建议 4~6）")
     ap.add_argument("--log", default="")
     a = ap.parse_args()
     log = log_factory(a.log or (os.path.dirname(os.path.abspath(a.tasks)) + "/pipeline.log"))
@@ -145,7 +204,7 @@ if __name__ == "__main__":
     if a.phase == "crop":
         phase_crop(tasks, a.tasks, log, a.budget)
     elif a.phase == "finish":
-        phase_finish(tasks, a.tasks, log, a.budget, a.root, a.sub_dir)
+        phase_finish(tasks, a.tasks, log, a.budget, a.root, a.sub_dir, a.workers)
     else:
         phase_status(tasks, log)
     ok = sum(1 for t in tasks if (t.get("finish") or {}).get("nums_ok"))
