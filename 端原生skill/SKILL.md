@@ -54,6 +54,12 @@ def clean_name(s):
 3. 按 `episode` 排序，取前 15 集（不足 15 集就全取并在报告写明，如 15 集剧=全集）。`materialId` 是雪花字符串，禁 `Number()`。
    - **搜不到时的降级顺序（2026-12-25 实测）**：中文剧名 → 素材路径剧名段 → 原剧名 → **长剧名冒号前那一段**（如 `Wheelchair Don： Blade Bride` 搜 `Wheelchair Don` 命中 15 集；直接搜中文名会返回 0）。全角冒号/半角冒号都要试。
 4. 语种：飞书「原语言」有值就用；空则按剧名/素材名判断，拿不准先问用户。
+5. **查朝向（2026-12-28 新增，建任务前必做）**：`python scripts/check_aspect.py --tasks tasks_xxx.json --sample 3`
+   - 平台模板全是竖屏（portrait）。原片若是**横屏**（width > height，如 720x404），前端点「开始剪辑」会弹
+     **「模板与原片朝向不一致」**并**阻断提交**（点「确定」只关弹窗，状态永远停在 `awaiting_review`）。
+   - 横屏剧**单独处理**：默认标记 `hold` 跳过（不建任务、不裁剪、不收尾），在报告里点名，等用户给横屏模板
+     或明确「用竖屏硬上」；**不要自己换模板**。
+   - `check_aspect.py --mark-hold` 可直接把任务表里的横屏剧标 `hold=true`。
 
 ## 四、团队任务（只选一次，定死不换）
 
@@ -86,8 +92,16 @@ def clean_name(s):
    - 立刻点「开始剪辑」（未剪辑任务）或「重新剪辑 → 新增一版」（已出片任务）——前端这一步才会把 markers+clips PUT 落库并提交 clip；**只点确认裁剪不落库**
 3. **落库验证**（必做）：`get_task_task_id` 看 `clips` 是否有 `source="manual"` 的区间（片头 0→0.3、片尾 dur−tail→dur）。条数 = 集数 ×（tail>0 ? 2 : 1）——**tail=0（片尾静帧≤0.5不裁）时只有片头，15 集=15 条，不是 30 条**，别误判成失败；仍是 0 = 没落库，回去重点「开始剪辑」。
 4. 之后只轮询：`status=success && outputs.length>0`；**绝不重复提交**（重复提交会把任务打回 awaiting_review）。
+   - **更狠的坑（2026-12-28 实测）**：反复点「开始剪辑」会真的**多次提交**，平台就出多份同名输出，
+     入库/推送后目录里出现 `-39 (2)`、`-40 (2)` 这类副本，且 `nums_ok=false`（extra>0）。
+   - 提交**只点一次**；点完若还停在 `awaiting_review`，先看平台是不是弹了「朝向不一致」这类确认框，
+     处理弹窗后**再点一次**即可，不要连点。
 5. 提交 clip 的其他固定值（体现在任务参数上）：`clipModeId 2113150205380800512`、`templateId/texts` 按语种、`outputCount 40`、`durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`playSpeed 1.15`、三个 `FilterManual` 全 true。
 6. 「重投」= 新建任务当新剧重跑；「重新剪辑」= 同一任务再出一版（V2），只取 `version==2` 的输出入库。
+7. **条数不足的交付口径（2026-12-28 用户定：时长定死，有多少素材出多少）**：
+   - `durationMin 60 / durationMax 150 / outputCount 40 / startRepeatLimit 2 / playSpeed 1.15` **一律不动**。
+   - 平台筛出 17 条就交 17 条，**不许**为了凑 40 条去下调时长下限、放宽重复度或改筛选开关。
+   - 不补剪、不重跑；报告里写明「N 条（素材可筛条数上限，非故障）」，飞书照常填「是否完成剪辑=是」。
 
 ## 六、入库（素材库）
 
@@ -204,6 +218,12 @@ post_adint_push {
 | 飞书记录更新失败（stdout 空） | 剧名含 `&` 时不能走 `cmd /c lark-cli.cmd`（cmd 会截断）；改用 `node <...>/@larksuite/cli/scripts/run.js base ... --json '<payload>'` 内联 JSON |
 | 驱动后台跑到一半进程消失 | 先 `python scripts/pipeline.py --phase status` 全量扫描，再只补缺的那一步；**别整批重跑**（重跑会重推、重编号）。状态一律落在任务表里 |
 | 目录查询返回的是字符串不是 JSON | `get_adint_entries` 在**目录不存在**时返回 `"Error executing tool ..."`，必须当空列表处理（`ec_api.list_dir` 已兜住），否则驱动直接抛 `'str' object has no attribute 'get'` |
+| 点「开始剪辑」弹「模板与原片朝向不一致」，状态永远 `awaiting_review` | 原片是**横屏**（720x404 之类），竖屏模板被平台拦。**不是 bug**，点确定只关弹窗不会提交。跑 `scripts/check_aspect.py` 查朝向，横屏剧标 `hold` 单独处理，等用户给横屏模板 |
+| 目录里出现 `-39 (2)`、`-40 (2)` 副本 | 反复点「开始剪辑」造成**多次提交**，平台出多份同名输出。核对 `finish.extra>0` 时**先报告再问用户**，不自动删 |
+| 已裁剪（clips 落库）但任务仍 `awaiting_review`、outputs 空 | 「批量裁剪」落库了但 clip 没提交。回任务页点一次「开始剪辑」；若弹朝向提示先按上一条处理。**别重复裁剪** |
+| 条数比 40 少 | 正常：60 秒下限 + 素材长度筛出来的。**时长参数定死不许调**，有多少出多少（见五章第 7 条） |
+| 后台守候进程中途消失 | 驱动被杀/会话切换。重跑 `pipeline.py --phase status` 扫全量，再按缺的那一步补跑；**别整批重跑**（会重推重编号）。收尾幂等：按编号补推 |
+| 片尾值算错（各剧 tail 都一样/像别的剧的） | 测片尾的缓存文件**必须带 materialId**（`src/m<materialId>.mp4`）。用 `p01.mp4` 这种序号名会串剧——序号在不同批次里指向不同素材 |
 | 成片里出现 ` (2)` 重复副本 | 根因是 `outputs_save` 会返回**无编号的裸名素材**，多轮入库后推送撞名。**不要信接口返回的名字**，用 `ec_api.force_names` 按 planIndex 强制命名 `<taskName>-N`；推送前按编号比对、只补缺号 |
 | 跨零点后批次目录/命名被改 | 批次日期**开工时定死**写进任务表（`batchDate`），严禁在运行时 `time.strftime("%y%m%d")` 取当天；只有「飞书新扫出来的批次」才用新日期 |
 | 分析把渲染饿死（都 `pending / 0%`） | 平台 analyze 并发约 7，几十部同时分析时渲染排不上。**裁剪阶段和收尾阶段分开跑**：先集中裁剪，分析清空后再逐部收尾 |
@@ -217,16 +237,27 @@ post_adint_push {
 > 状态全部写在任务表 JSON 里，任一步都能重跑而不重复推送。
 
 1. **飞书预检**：按「原剧名/中文剧名」匹配，**「易创素材库目录」非空才可剪**；空则跳过并报出。
+2. **批前准备（一条命令）**：`python scripts/prep_batch.py --pending pending.json --out tasks_x.json --create`
+   → 定位素材（中文剧名 → 路径剧名段 → 原剧名 → 冒号前一段，取前 15 集）→ 朝向体检（横屏标 `hold` 跳过）→
+   测片尾 T（裁剪值 T−0.5）→ 按语种建任务（参数一次带齐，定死）。**不再临时写 batch_x.py**。
+   - 手工分段做也行：定位 → `check_aspect.py --tasks tasks_x.json` → `static_tail.py` → 建任务。
 2. 定位素材（飞书「易创素材库目录」剧名段 → REST 拉集；不足 15 集全取），`static_tail.py` 测片尾 T（裁剪值 = T−0.5，T≤0.5 不裁）。
+   - **朝向体检（必做）**：`python scripts/check_aspect.py --tasks tasks_x.json --sample 3`；横屏剧（width>height）
+     **不建任务**，标 `hold` 并在报告里点名，等用户给横屏模板。
 3. **建立文件**：`python scripts/build_dirs.py --names names.json --date <YYMMDD>`（日期现场算），只建缺的剧目录、不含子目录；按「N/N 成功、缺失 0、多余 0」报。
    - 易投未登录 / 懒得登 → 跳过这步，推送时用 `subDir` 自动建目录（见八）。
 4. 建任务（认领无主 / 新建，**建任务时把剪辑参数一次带齐**：60~150 秒 / 40 条 / 1.15 倍 / 三个 FilterManual true），定死。
 5. **裁剪阶段**：`python scripts/pipeline.py --tasks tasks_x.json --phase crop --budget 600`
    → 前端「批量裁剪」0.3 / T−0.5 → 「开始剪辑」→ 校验 `clips` = 集数×(tail>0?2:1)。
+   - 「开始剪辑」**只点一次**；点完仍 `awaiting_review` 就查是不是弹了朝向提示，别连点（连点出副本）。
 6. 等平台把**分析队列跑空**（`--phase status` 可看；分析没清空就收尾会一直 `pending / 0%`）。
 7. **收尾阶段**：`python scripts/pipeline.py --tasks tasks_x.json --phase finish --budget 900 --root "/海外漫剧/端原生原片/<供应商>/<日期>AI/"`
    → outputs_save（一次全传）→ 强制命名 1..N → 飞书三列 → 按号补推 → 核对。
 8. 核对：每剧目录文件数 = 输出数、编号 1..N 连续、无 ` (2)`、无下划线；飞书三列回读一致；按十汇报。
+   - **条数不足不是故障**：按实际条数交付，报告写明「N 条（可筛上限）」，**不许调时长去凑 40**。
+   - 出现 ` (2)` 副本（extra>0）→ 先报告、列清副本文件名，**等用户决定删留**，不自动删。
+9. **搁置（用户说「搁置/先不动」）**：任务表该条打 `hold=true` + `hold_reason`，守候脚本的完成计数**排除 hold**
+   （否则会空转到超时）；已建任务不再裁剪/收尾/推送；已推上去的照实报告，等用户决定撤目录还是留着。
 
 ## 十二之二、飞书扫描 + 台账 + 对账（2026-12-25 迭代，必修）
 
@@ -293,8 +324,10 @@ python scripts/scan_feishu.py --watch 7200 --interval 600
 | 葡语 | `2137355116118847488`（葡语-syy，2026-12-28 用户建） | index 0（字幕 1，剧名槽；CTA 已内置 `Clique, assista episódios grátis`） |
 
 - 平台模板直接用，不改不新建。`texts` 清掉以 `_` 开头的内部字段。
+- **模板朝向必须与原片一致**：现有模板全是竖屏；原片横屏时平台前端会拦「开始剪辑」，先查朝向（见三章第 5 条）。
 - 语种别信 `detectedLanguage`（印尼语常被标 en）：下载 `highlightFragment.subtitleUrl` 看 `cues[].text` 原文判断。
 - 模板/槽位拿不准时**先问用户**。
+- 新语种模板（2026-12-28 葡语-syy）：平台模板列表用 `get_system_clipTemplate_list` 拉，`texts` 里 `《剧名》` 那个就是剧名槽；建好后在 `ec_probe/plib.py` 的 `TPL` 里加 `"<语种>": (templateId, 槽位index)`，并在 `templates_v2.json` 里补该模板。
 
 ## 十四、可执行脚本（本 skill 自带，别再临时写）
 
@@ -307,6 +340,8 @@ python scripts/scan_feishu.py --watch 7200 --interval 600
 | `scripts/scan_feishu.py` | **飞书增量扫描 + 台账 + 对账**（`--watch` 守候扫描；两种新增信号；禁用剧目新增时间当判据） |
 | `scripts/build_dirs.py` | 建剧目录（dry-run → 建 → 核对缺失/多余/子目录） |
 | `scripts/static_tail.py` | 测片尾静帧 T |
+| `scripts/check_aspect.py` | **朝向体检**：建任务前查素材宽高，横屏剧标 `hold` 跳过（平台会拦「模板与原片朝向不一致」） |
+| `scripts/prep_batch.py` | **批前准备（固化版）**：pending.json → 定位素材 → 朝向体检 → 测片尾 → 建任务。以后别再复制 `batch_x.py`：`python scripts/prep_batch.py --pending pending.json --out tasks_x.json --create` |
 | `scripts/push_ledger.py` | 推送台账（单版本，无国内/国外字段） |
 
 - 任务表（tasks_x.json）每条：`i, title, taskName, taskId, dirName, tail, tail_static, mids, lang, crop, out_mids, out_names, finish`。

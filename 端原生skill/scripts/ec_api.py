@@ -70,6 +70,26 @@ def token():
         return ""
 
 
+API_BASE = "https://ec.adsl.cn/prod-api"
+
+
+def rest(path, params=None, timeout=120):
+    """REST 查询（MCP 的 get_material_list 按 dramaId 失效，素材列表走 REST）。
+    path 形如 /material/list；params 形如 {"name": "...", "pageNum": 1, "pageSize": 100}。"""
+    import urllib.parse
+    import urllib.request
+    url = API_BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token()})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+        return json.loads(raw)
+    except Exception as e:  # noqa: BLE001
+        return {"_err": str(e)[:160]}
+
+
 def task_detail(task_id):
     d = mcp("get_task_task_id", {"task_id": int(task_id)})
     if not isinstance(d, dict):
