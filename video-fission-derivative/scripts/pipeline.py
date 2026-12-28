@@ -37,6 +37,9 @@ def main() -> int:
     ap.add_argument("--regions", default="国内,国外",
                     help="地区后缀(默认 国内,国外): 每个变体裂一次复制成多份, 末尾加 -国内/-国外; 传空字符串关闭")
     ap.add_argument("--variant-tag", default="视频裂变衍生-SYY", help="命名中的衍生标识段")
+    ap.add_argument("--name-style", choices=["standard", "fprefix"], default="standard",
+                    help="命名风格: standard=v2.18 默认 / fprefix=v2.19 "
+                         "{f-前缀}-{类型}-{剧名}-{日期}裂变-syy-序号（推荐配合 --regions \"\" --no-organize）")
     ap.add_argument("--seed", type=int, default=None, help="随机种子")
     ap.add_argument("--effects", default=None,
                     help="启用的手法, 逗号分隔(默认全部8种, 含调色/噪点/音频重构); "
@@ -73,7 +76,7 @@ def main() -> int:
            "--date-tag", args.date_tag, "--variant-tag", args.variant_tag,
            "--max-effects", str(args.max_effects), "--strength", args.strength,
            "--jobs", str(args.jobs), "--crf", str(args.crf),
-           "--regions", args.regions]
+           "--regions", args.regions, "--name-style", args.name_style]
     if args.seed is not None:
         cmd += ["--seed", str(args.seed)]
     if args.effects:

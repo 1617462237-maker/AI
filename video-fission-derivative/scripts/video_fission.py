@@ -42,8 +42,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from naming import (build_stem, extract_prefix, is_effect_tag, is_new_style,
-                    normalize_name, parse_stem, split_variant, strip_prefix)
+from naming import (build_fprefix_stem, build_stem, extract_keep_prefix,
+                    extract_prefix, is_effect_tag, is_new_style, normalize_name,
+                    parse_stem, split_variant, strip_prefix)
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm", ".m4v", ".ts"}
 ALL_EFFECTS = ["sharpen", "zoom", "speed", "frame_drop", "trim", "color",
@@ -574,10 +575,12 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
                 offset: int = 0, skip_existing: bool = False,
                 tag_effects: bool = True, effect_sep: str = "+",
                 combos: list[tuple[str, ...]] | None = None,
-                regions: list[str] | None = None) -> list[dict[str, Any]]:
+                regions: list[str] | None = None,
+                name_style: str = "standard") -> list[dict[str, Any]]:
     """combos: 本片每个变体预先分配好的手法组合(来自整批分配表), 保证批内不雷同。
 
-    2026-12-14 v2.11+ 命名: 类型-手法-剧名-日期-缩写-序号[-国内/国外].mp4
+    standard (v2.18): 类型-手法-剧名-日期-缩写-序号[-国内/国外].mp4
+    fprefix  (v2.19): {f-前缀}-{类型}-{剧名}-{日期}裂变-syy-序号[-国内/国外].mp4
     regions: 每个变体裂一次, 再复制成 国内/国外 两份带不同后缀的文件(内容相同)。
     """
     info = probe(src)
@@ -592,8 +595,13 @@ def fission_one(src: Path, dst_dir: Path, count: int, rng: random.Random,
         plan = make_plan(rng, effects, max_effects, strength, info, forced)
         idx = offset + i
         tag = effect_sep.join(EFFECT_TAG[e] for e in plan["effects"]) if tag_effects else ""
-        targets = [dst_dir / f"{build_stem(drama, date_tag, variant_tag, tag, idx, region=r, prefix=src_prefix)}{suffix}"
-                   for r in region_list]
+        if name_style == "fprefix":
+            keep = drama or extract_keep_prefix(src.name)
+            targets = [dst_dir / f"{build_fprefix_stem(keep, date_tag, idx, region=r)}{suffix}"
+                       for r in region_list]
+        else:
+            targets = [dst_dir / f"{build_stem(drama, date_tag, variant_tag, tag, idx, region=r, prefix=src_prefix)}{suffix}"
+                       for r in region_list]
         # 断点续跑: 同编号(同地区)已有成品则跳过, 不重复生成
         if skip_existing and not dry_run:
             found = [find_existing(dst_dir, drama, idx, suffix, region=r) for r in region_list]
@@ -748,7 +756,8 @@ def load_drama_map(path: Path | None) -> dict[str, str]:
 
 def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
                  date_tag: str, variant_tag: str, count: int,
-                 drama_map: dict[str, str] | None = None) -> dict[str, tuple[str, int]]:
+                 drama_map: dict[str, str] | None = None,
+                 name_style: str = "standard") -> dict[str, tuple[str, int]]:
     """为每个源文件生成 (输出基名, 起始编号偏移)。
 
     返回 {源文件绝对路径: (基名, offset)}。offset 让同一剧名的多条素材
@@ -758,6 +767,15 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
     names: dict[str, tuple[str, int]] = {}
     drama_offsets: dict[str, int] = {}
     dmap = drama_map or {}
+
+    if name_style == "fprefix":
+        # 每条源各自保留 f-编号+类型+剧名，编号从 01 独立开始（drama_map 可覆盖保留段）
+        for src in inputs:
+            keep = dmap.get(src.name) or dmap.get(src.stem) or extract_keep_prefix(src.name)
+            if not keep:
+                keep = normalize_name(drama_name or src.stem)
+            names[str(src)] = (normalize_name(keep), 0)
+        return names
 
     if name_mode == "drama":
         for src in inputs:
@@ -808,6 +826,9 @@ def main() -> int:
                     help="断点续跑: 目标文件已存在且有效则跳过, 不重新生成")
     ap.add_argument("--name-mode", choices=["stem", "drama", "custom"], default="stem",
                     help="命名模式: stem=源文件名(默认) / drama=每条素材按自身剧名 / custom=统一用 --drama-name")
+    ap.add_argument("--name-style", choices=["standard", "fprefix"], default="standard",
+                    help="命名风格: standard=v2.18 默认段序 / fprefix=v2.19 "
+                         "{f-前缀}-{类型}-{剧名}-{日期}裂变-syy-序号（保留源名前段，不写手法段）")
     ap.add_argument("--drama-name", default=None, help="自定义剧名(用于 custom, 或覆盖 drama 模式的提取结果)")
     ap.add_argument("--drama-map", default=None,
                     help="按文件指定剧名的 JSON 映射文件, 形如 {\"源文件名\": \"剧名\"}; "
@@ -858,7 +879,8 @@ def main() -> int:
     # 命名按顺序预先分配, 保证同剧名素材编号连续且不重复(与并行无关)
     drama_map = load_drama_map(Path(args.drama_map) if args.drama_map else None)
     name_map = assign_names(inputs, args.name_mode, args.drama_name,
-                            args.date_tag, args.variant_tag, args.count, drama_map)
+                            args.date_tag, args.variant_tag, args.count, drama_map,
+                            name_style=args.name_style)
 
     # 整批手法分配表: 先枚举所有组合再打乱轮发, 保证同一批里不出现"全是同一套手法"。
     # 用户 2026-12-11: 不能全部用同样的手法, 必须多种组合并存, 每条至少 2 种。
@@ -878,9 +900,13 @@ def main() -> int:
         print(f"[手法] {total_variants} 条分到 {total_variants} 种不同组合"
               f"（组合池共 {len(schedule)} 种，每条 2~{min(args.max_effects, len(effects))} 种手法）")
 
-    if args.name_mode != "stem":
-        print(f"[命名] 格式: 类型-手法-剧名-日期-缩写-序号，例: "
-              f"{build_stem('剧名', args.date_tag or '', args.variant_tag, '锐化' + args.effect_sep + '缩放', 1)}.mp4")
+    if args.name_mode != "stem" or args.name_style == "fprefix":
+        if args.name_style == "fprefix":
+            print(f"[命名] fprefix 风格: {{f-前缀}}-{{类型}}-{{剧名}}-{{日期}}裂变-syy-序号，例: "
+                  f"{build_fprefix_stem('f-195361-原片-剧名', args.date_tag or '261228', 1)}.mp4")
+        else:
+            print(f"[命名] 格式: 类型-手法-剧名-日期-缩写-序号，例: "
+                  f"{build_stem('剧名', args.date_tag or '', args.variant_tag, '锐化' + args.effect_sep + '缩放', 1)}.mp4")
         for src in inputs:
             drama, offset = name_map[str(src)]
             print(f"[命名] {src.name} -> {drama}  {offset + 1:02d}..{offset + args.count:02d}")
@@ -894,7 +920,8 @@ def main() -> int:
                            tag_effects=not args.no_effect_tag,
                            effect_sep=args.effect_sep,
                            combos=combo_map[str(src)],
-                           regions=region_list)
+                           regions=region_list,
+                           name_style=args.name_style)
 
     if args.jobs <= 1 or len(inputs) == 1:
         for src in inputs:

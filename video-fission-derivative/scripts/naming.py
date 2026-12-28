@@ -53,9 +53,19 @@ def normalize_filename(filename: str) -> str:
 #   - 手法段是实际抽中的组合，可为空(--no-effect-tag)
 #   - 日期段 --date-tag，可为空
 # 旧格式（2026-12-14 前，仅保留解析能力）: 剧名-日期-类型-缩写-手法-序号.mp4
+# 2026-12-28 用户定版新风格（--name-style fprefix）:
+#   {f-前缀}-{类型}-{剧名}-{日期}裂变-syy-序号[-国内/国外].mp4
+#   例: f-195361-原片-我的花瓶救了埃及法老-My Old Vase Summoned an Ancient Pharaoh-261228裂变-syy-01.mp4
+#   - 保留段从源文件名自动提取（f-编号 + 类型 + 剧名，剥掉尾部日期/上传人/地区/编号等元数据）
 EFFECT_SHORT = ("锐化", "缩放", "加速", "抽帧", "掐头去尾", "调色", "噪点", "音频重构", "钩子")
 _VARIANT_HEADS = ("视频裂变衍生", "爆款衍生")
 _DATE_RE = re.compile(r"^\d{6}$")
+# 尾部元数据段：从源文件名末尾向前剥，直到遇到第一个非元数据段
+_META_SEG_RE = re.compile(
+    r"^(?:\(\d+\)|\[\d+\]|\d{6,8}|\d{2}\.\d{2}[A-Za-z]?|EP\d+|"
+    r"[A-Z]{2,4}\d*|国内|国外|泰语|印尼语|原配音|配音|原片配音|\d+(?:\.\d+)?倍速|\d+)$"
+)
+_FPREFIX_DATE_RE = re.compile(r"-(?P<date>\d{6})裂变-(?P<syy>[A-Za-z]+)$")
 
 
 def extract_prefix(filename: str) -> str:
@@ -68,6 +78,35 @@ def extract_prefix(filename: str) -> str:
 def strip_prefix(stem: str) -> str:
     """从 stem 头部剥掉 f-<数字>- 前缀。"""
     return PREFIX_RE.sub("", stem, count=1)
+
+
+def extract_keep_prefix(filename: str) -> str:
+    """提取 fprefix 风格要原样保留的源名前段：f-编号 + 类型 + 剧名。
+
+    从末尾向前剥掉元数据段（6/8位日期、上传人缩写、国内/国外、EP、编号等），
+    保留第一段非元数据为止。没有 f-<数字> 前缀时返回空串。
+    """
+    stem = Path(filename).stem
+    stem = re.sub(r"_\d{8}$", "", stem)
+    if not PREFIX_RE.match(stem):
+        return ""
+    parts = [p.strip() for p in stem.split("-") if p.strip()]
+    cut = len(parts)
+    while cut > 3 and _META_SEG_RE.fullmatch(parts[cut - 1]):
+        cut -= 1
+    return normalize_name("-".join(parts[:cut]))
+
+
+def build_fprefix_stem(keep: str, date_tag: str, idx: int = 1,
+                       region: str = "", syy: str = "syy") -> str:
+    """按 2026-12-28 fprefix 风格拼文件名（不含扩展名）。
+
+    {keep}-{date_tag}裂变-{syy}-{idx:02d}[-region]
+    """
+    parts = [keep, f"{date_tag}裂变-{syy}", f"{idx:02d}"]
+    if region:
+        parts.append(region)
+    return "-".join(parts)
 
 
 def split_variant(variant_tag: str) -> tuple[str, str]:
@@ -128,6 +167,17 @@ def parse_stem(stem: str) -> dict | None:
     if pm:
         prefix = pm.group(1)
         body = body[pm.end():]
+
+    # 2026-12-28 fprefix 风格: {f-前缀}-{类型}-{剧名}-{日期}裂变-syy-序号[-地区]
+    fpm = _FPREFIX_DATE_RE.search(body)
+    if fpm:
+        keep = body[:fpm.start()].rstrip("-")
+        if keep:
+            full_keep = (prefix + "-" + keep) if prefix else keep
+            return {"style": "fprefix", "keep": full_keep, "drama": full_keep,
+                    "date": fpm.group("date"), "syy": fpm.group("syy"),
+                    "effect": "", "head": "", "tail": "", "idx": idx,
+                    "region": region, "prefix": prefix}
 
     if is_new_style(stem):
         # 找日期段：优先 “-6位数字-” 形式，没有则看结尾前一段

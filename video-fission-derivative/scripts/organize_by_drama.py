@@ -68,7 +68,7 @@ def apply_moves(manifest_path: Path, root: Path) -> int:
 def parse_drama(name: str, pattern: str) -> str | None:
     """v2.11 新格式走 parse_stem（剧名在手法后、日期前）；旧格式仍用正则兜底。"""
     parsed = parse_stem(Path(name).stem)
-    if parsed and parsed.get("style") == "new":
+    if parsed and parsed.get("style") in ("new", "fprefix"):
         return normalize_name(parsed["drama"])
     m = re.match(pattern, name, re.IGNORECASE)
     return normalize_name(m.group(1).strip()) if m else None

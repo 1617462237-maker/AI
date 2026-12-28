@@ -80,8 +80,13 @@ def parse_file(fn: str):
 def build_new_name(p, target: str, num: int, width: int) -> str:
     """按文件原格式重组新名: 新格式 类型-手法-剧名-日期-缩写-序号; 旧格式照旧。"""
     idx = str(num).zfill(width)
+    if p.get("style") == "fprefix":
+        parts = [target, f"{p['date']}裂变-{p.get('syy') or 'syy'}", idx]
+        if p.get("region"):
+            parts.append(p["region"])
+        return "-".join(parts) + p["ext"]
     if p.get("style") == "new":
-        parts = [p["head"]]
+        parts = ([p["prefix"]] if p.get("prefix") else []) + [p["head"]]
         if p.get("effect"):
             parts.append(p["effect"])
         parts.append(target)
