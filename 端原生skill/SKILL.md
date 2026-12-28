@@ -76,7 +76,7 @@ def clean_name(s):
 顺序：**分析 100% 且 markers 出来** → 测片尾 → 浏览器开任务页点「批量裁剪」→ 再点「开始剪辑」。
 
 0. **建任务时把剪辑参数一次带齐**（前端点「开始剪辑」用的是任务自身存的参数，默认值 120/360/0 是错的）：
-   `durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 40`（**条数/时长以 `scripts/config.json` 为准，改数只改这个文件**；**40 是上限，平台筛完不足 40 就按实际条数交付，不算失败**）、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
+   `durationMin 60`、`durationMax 150`、`startRepeatLimit 2`、`outputCount 40`（**条数/时长以 `scripts/config.json` 为准，改数只改这个文件**；**40 是上限，平台筛完不足 40 就按实际条数交付，不算失败**；**时长 60~150 秒固定，不许为凑条数下调下限**——有多少素材就出多少，2026-12-28 用户定）、`playSpeed 1.15`、`durationFilterManual / startRepeatFilterManual / outputCountFilterManual` 全 true、`templateId` + `texts`（按语种）、`clipModeId 2113150205380800512`。
 1. **测片尾**：`python scripts/static_tail.py <第一集.mp4> 20` → 尾部静帧 T；裁剪值 = **T − 0.5**（T ≤ 0.5 不裁）。
    例：T=1.0 → 0.5；T=1.4 → 0.9；T=0.6 → 0.1。
 2. **浏览器操作**（browser-agent 常驻服务，`browser_agent.py serve --port 8753 --browser chromium`）：
