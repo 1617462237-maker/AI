@@ -157,10 +157,13 @@ def _one_finish(t, root, sub_dir, records, path, tasks, log):
     mids, names, fixed = ec_api.force_names(t["taskName"], outs, log=log)
     update_task(path, tasks, t, out_mids=mids, out_names=names, renamed=fixed)
     log("入库 %s %d 条，改名 %d" % (t["title"][:24], len(mids), fixed))
-    rid = feishu_fill.find_record(t["title"], records, recut=bool(t.get("recut")))
+    recut = bool(t.get("recut"))
+    rid = feishu_fill.find_record(t["title"], records, recut=recut)
     if rid:
-        fr = feishu_fill.fill(rid, root.rstrip("/") + "/" + t["dirName"])
-        update_task(path, tasks, t, feishu_ok=bool(fr.get("ok")), record_id=rid)
+        # 重剪特殊任务必须补「语言」（2026-12-28 用户定）：优先复制同剧原始行的语言，取不到按语种映射
+        lang_cn = feishu_fill.language_of(t["title"], records, t.get("lang")) if recut else None
+        fr = feishu_fill.fill(rid, root.rstrip("/") + "/" + t["dirName"], language=lang_cn)
+        update_task(path, tasks, t, feishu_ok=bool(fr.get("ok")), record_id=rid, lang_cn=lang_cn)
     else:
         log("飞书找不到%s记录：%s" % ("「重新剪辑」" if t.get("recut") else "", t["title"][:26]))
     nums, cnt, extra = ec_api.push_missing(mids, names, root, t["dirName"] if sub_dir else None, log=log)
