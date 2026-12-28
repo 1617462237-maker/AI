@@ -290,6 +290,7 @@ python scripts/scan_feishu.py --watch 7200 --interval 600
 | 西语 | `2130118922315313152`（西语-syy-国外，端原生统一用这套） | index 0（只填正文不带《》） |
 | 印尼语 | `2130933288644661248` | index 2 |
 | 泰语 | `2133123566189170688`（泰语-syy） | index 0（剧名字幕槽） |
+| 葡语 | `2137355116118847488`（葡语-syy，2026-12-28 用户建） | index 0（字幕 1，剧名槽；CTA 已内置 `Clique, assista episódios grátis`） |
 
 - 平台模板直接用，不改不新建。`texts` 清掉以 `_` 开头的内部字段。
 - 语种别信 `detectedLanguage`（印尼语常被标 en）：下载 `highlightFragment.subtitleUrl` 看 `cues[].text` 原文判断。
