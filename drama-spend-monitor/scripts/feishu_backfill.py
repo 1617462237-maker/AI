@@ -7,7 +7,9 @@
 - 表：base AEyqbPw70aJgyEsTpk4cKRjYnqI / table tblBgTEzArMeAFQY（wiki 里的「每日端原生剧目」）
 - 每条新增一行：剧目新增时间 = 起量日；原剧名 = 完整剧名；备注 = "重新剪辑，$<起量当天消耗>"；
   语言 = 表内同剧名旧记录优先，查不到按剧名粗判；
-  实际发布时间 = 表内同剧名最新一条已有值，查不到留空（不猜）
+  实际发布时间 = 表内同剧名最新一条已有值，查不到留空（不猜）；
+  中文剧名 = 表内同剧名最新一条已有值，查不到留空（不自己翻译）
+- 顺带补全：备注已填但缺上述三列的历史行，用同剧名其他记录填空，绝不覆盖已有值
 - 其余列不填
 - 判重：全表搜完整剧名，只要有一行同剧名且备注非空 -> 跳过（其他人已标过重复）
 - 同剧名已有同日期行 -> 跳过
@@ -119,9 +121,24 @@ def load_rising(target_date):
     return out
 
 
+def match_drama(a, b):
+    """剧名匹配：归一化相等，或短名(>=12字符)是长名前缀（表里存在简称写法）。"""
+    a, b = norm(a), norm(b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 12 and long.startswith(short)
+
+
+def _sorted_desc(rows):
+    return sorted(rows, key=lambda r: (r.get("剧目新增时间") or ""), reverse=True)
+
+
 def pick_lang(drama, same_rows):
     """语言取值顺序：表内同剧名旧记录已有的 -> 剧名粗判。返回不带问号的正式选项名。"""
-    for r in same_rows:
+    for r in _sorted_desc(same_rows):
         lv = r.get("语言")
         if isinstance(lv, list) and lv:
             return str(lv[0]).strip()
@@ -135,10 +152,60 @@ def pick_publish_time(same_rows):
     cand = [r for r in same_rows if r.get("实际发布时间")]
     if not cand:
         return None
-    v = cand[0]["实际发布时间"]
+    v = _sorted_desc(cand)[0]["实际发布时间"]
     if isinstance(v, str):
         return v.strip() or None
     return v
+
+
+def clean_cn_name(v):
+    """清掉 "A,A" 这类自我重复（表里有人填重过）。"""
+    v = (v or "").strip()
+    if not v:
+        return ""
+    for sep in (",", "，", "、", ";", "；"):
+        parts = [x.strip() for x in v.split(sep) if x.strip()]
+        if len(parts) > 1 and len(set(parts)) == 1:
+            return parts[0]
+    return v
+
+
+def pick_cn_name(same_rows):
+    """中文剧名：沿用表内同剧名最新一条有值的记录；查不到留空。"""
+    cand = [r for r in same_rows if (r.get("中文剧名") or "").strip()]
+    if not cand:
+        return None
+    return clean_cn_name(_sorted_desc(cand)[0]["中文剧名"]) or None
+
+
+def scan_missing(table_rows):
+    """备注已写(重新剪辑等)但缺「语言」或「实际发布时间」的行，用同剧名其他记录补。"""
+    out = []
+    for r in table_rows:
+        if not (r.get("备注") or "").strip():
+            continue
+        others = [x for x in table_rows if x["record_id"] != r["record_id"]
+                  and match_drama(x.get("原剧名"), r.get("原剧名"))]
+        need = {}
+        if not r.get("实际发布时间"):
+            v = pick_publish_time(others)
+            if v:
+                need["实际发布时间"] = v
+        if not r.get("语言"):
+            lv = pick_lang(r.get("原剧名"), others)
+            if lv:
+                need["语言"] = [lv]
+        if not (r.get("中文剧名") or "").strip():
+            cn = pick_cn_name(others)
+            if cn:
+                need["中文剧名"] = cn
+        if need:
+            out.append({"record_id": r["record_id"],
+                        "原剧名": r.get("原剧名"),
+                        "备注": r.get("备注"),
+                        **need,
+                        "_date": (r.get("剧目新增时间") or "")[:10]})
+    return out
 
 
 def build_plan(rising, table_rows):
@@ -154,6 +221,8 @@ def build_plan(rising, table_rows):
     for c in rising:
         key = norm(c["drama"])
         same = idx.get(key, [])
+        if not same:  # 表里可能是简称，模糊兜底
+            same = [r for r in table_rows if match_drama(r.get("原剧名"), c["drama"])]
         noted = [r for r in same if (r.get("备注") or "").strip()]
         if noted:
             skipped.append((c, "重复：表内已有备注「%s」（%s）" %
@@ -169,6 +238,7 @@ def build_plan(rising, table_rows):
             "备注": "重新剪辑，$%.2f" % c["first_spend"],
             "语言": pick_lang(c["drama"], same),
             "实际发布时间": pick_publish_time(same),
+            "中文剧名": pick_cn_name(same),
             "_date": c["first_day"],
             "_spend": c["first_spend"],
         })
@@ -195,17 +265,31 @@ def main():
     table_rows = load_records()
     print("\n表内记录数:", len(table_rows))
     to_create, skipped = build_plan(rising, table_rows)
+    to_fill = scan_missing(table_rows)
 
     print("\n【待新增】%d 条：" % len(to_create))
     for c in to_create:
-        print("  日期=%s | 语言=%s | 发布=%s | 原剧名=%s | 备注=%s" %
+        print("  日期=%s | 语言=%s | 发布=%s | 中文=%s | 原剧名=%s | 备注=%s" %
               (c["_date"], c.get("语言") or "-", c.get("实际发布时间") or "-",
-               c["原剧名"], c["备注"]))
+               c.get("中文剧名") or "-", c["原剧名"], c["备注"]))
     print("\n【跳过】%d 条：" % len(skipped))
     for c, why in skipped:
         print("  %s  -> %s" % (c["drama"], why))
+    print("\n【待补全】备注已写但缺列的历史行 %d 条：" % len(to_fill))
+    for f in to_fill:
+        bits = []
+        if f.get("语言"):
+            bits.append("语言=%s" % f["语言"][0])
+        if f.get("实际发布时间"):
+            bits.append("发布=%s" % f["实际发布时间"])
+        if f.get("中文剧名"):
+            bits.append("中文=%s" % f["中文剧名"])
+        print("  %s | %s | 备注=%s | 补 %s" %
+              (f["_date"], f["原剧名"], f["备注"], "  ".join(bits)))
+    if not to_fill:
+        print("  （无）")
 
-    if not args.apply or not to_create:
+    if not args.apply or (not to_create and not to_fill):
         print("\n（预览模式，未写入；加 --apply 才真写）")
         return
 
@@ -220,17 +304,38 @@ def main():
             rec["语言"] = [c["语言"]]
         if c.get("实际发布时间"):
             rec["实际发布时间"] = c["实际发布时间"]
+        if c.get("中文剧名"):
+            rec["中文剧名"] = c["中文剧名"]
         records.append(rec)
-    payload = {"create_records": records}
-    pfile = os.path.join(TMP_DIR, "create_payload.json")
-    with open(pfile, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=1)
+    res = {"ok": True, "skipped": "无新增"}
+    if records:
+        payload = {"create_records": records}
+        pfile = os.path.join(TMP_DIR, "create_payload.json")
+        with open(pfile, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+        res = lark("base", "+record-batch-create", "--base-token", BASE,
+                   "--table-id", TABLE, "--json", "@./tmp/create_payload.json")
+        print("\n新增写入结果:", json.dumps(res, ensure_ascii=False)[:1500])
+        if not res.get("ok"):
+            raise SystemExit("新增写入失败")
 
-    res = lark("base", "+record-batch-create", "--base-token", BASE,
-               "--table-id", TABLE, "--json", "@./tmp/create_payload.json")
-    print("\n写入结果:", json.dumps(res, ensure_ascii=False)[:1500])
-    if not res.get("ok"):
-        raise SystemExit("写入失败")
+    if to_fill:
+        upd = {"update_records": {}}
+        for f in to_fill:
+            rec = {}
+            for k in ("语言", "实际发布时间", "中文剧名"):
+                if k in f:
+                    rec[k] = f[k]
+            if rec:
+                upd["update_records"][f["record_id"]] = rec
+        pfile2 = os.path.join(TMP_DIR, "fill_payload.json")
+        with open(pfile2, "w", encoding="utf-8") as f:
+            json.dump(upd, f, ensure_ascii=False, indent=1)
+        res2 = lark("base", "+record-batch-update", "--base-token", BASE,
+                    "--table-id", TABLE, "--json", "@./tmp/fill_payload.json")
+        print("\n补全写入结果:", json.dumps(res2, ensure_ascii=False)[:1500])
+        if not res2.get("ok"):
+            raise SystemExit("补全写入失败")
 
     # 回读验证
     after = load_records()
@@ -247,7 +352,23 @@ def main():
                   (c["_date"], c["原剧名"], c["备注"], hits[0]["record_id"]))
         else:
             print("  FAIL %s | %s" % (c["_date"], c["原剧名"]))
-    print("  验证通过 %d/%d" % (ok, len(to_create)))
+    print("  新增验证 %d/%d" % (ok, len(to_create)))
+
+    ok2 = 0
+    for f in to_fill:
+        hit = next((r for r in after if r["record_id"] == f["record_id"]), None)
+        good = bool(hit)
+        if good and "语言" in f:
+            good = (hit.get("语言") or [""])[0] == f["语言"][0]
+        if good and "实际发布时间" in f:
+            good = (hit.get("实际发布时间") or "")[:19] == f["实际发布时间"][:19]
+        if good and "中文剧名" in f:
+            good = (hit.get("中文剧名") or "").strip() == f["中文剧名"].strip()
+        if good:
+            ok2 += 1
+        else:
+            print("  FILL FAIL", f["record_id"], f["原剧名"])
+    print("  补全验证 %d/%d" % (ok2, len(to_fill)))
 
 
 if __name__ == "__main__":
