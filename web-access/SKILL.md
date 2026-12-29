@@ -40,6 +40,20 @@ node "${CLAUDE_SKILL_DIR}/scripts/check-deps.mjs"
 温馨提示：部分站点对浏览器自动化操作检测严格，存在账号封禁风险。已内置防护措施但无法完全避免，Agent 继续操作即视为接受。
 ```
 
+### 本机环境（Windows，2026-12-29 实测）
+
+本机 Chrome 159 / Edge 159 的 `chrome://inspect#remote-debugging` 页面上**没有**「Allow remote debugging for this browser instance」选项，toggle 路线不可用。改用独立调试实例：
+
+```bash
+"/c/Program Files/Google/Chrome/Application/chrome.exe" --remote-debugging-port=9222 \
+  --user-data-dir="C:\Users\HP\.workbuddy\cdp-profile" --no-first-run --no-default-browser-check about:blank
+```
+
+- 该实例与用户日常 Chrome 相互独立，**默认不带日常登录态**；需要登录态的站点，在该窗口登录一次即持久保存在 `cdp-profile` 里。
+- `config.env` 的 `WEB_ACCESS_BROWSER` 必须**留空** —— 设成 chrome/edge 会因 toggle 不存在而直接硬错（mismatch）。
+- 端口 9222 由 `findFallbackPort()` 自动兜底识别，`/health` 里浏览器显示为 `unknown / 通过手动调试端口连接`，属正常。
+- 兜底路径的 WebSocket 地址必须问 `/json/version` 取 `webSocketDebuggerUrl`（含 `<uuid>`）；直接拼 `/devtools/browser` 会被拒，报 `non-101`。此修复已合入 `scripts/cdp-proxy.mjs`。
+
 ## 浏览哲学
 
 **像人一样思考，兼顾高效与适应性的完成任务。**
