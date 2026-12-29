@@ -37,11 +37,14 @@ version: 1.0
 def clean_name(s):
     import re
     s = s.replace("'", "").replace("\u2019", "")
-    s = re.sub(r"[^\u4e00-\u9fffA-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff0-9 ]+", " ", s)
-    s = re.sub(r"([A-Za-z0-9\u00c0-\u00ff])([\u4e00-\u9fff])", r"\1 \2", s)
-    s = re.sub(r"([\u4e00-\u9fff])([A-Za-z0-9\u00c0-\u00ff])", r"\1 \2", s)
+    s = re.sub(r"[^\u4e00-\u9fff\u0e00-\u0e7fA-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff0-9 ]+", " ", s)
+    s = re.sub(r"([A-Za-z0-9\u00c0-\u00ff])([\u4e00-\u9fff\u0e00-\u0e7f])", r"\1 \2", s)
+    s = re.sub(r"([\u4e00-\u9fff\u0e00-\u0e7f])([A-Za-z0-9\u00c0-\u00ff])", r"\1 \2", s)
     return re.sub(r" +", " ", s).strip()
 ```
+
+- **泰文必须保留**（2026-12-29 修）：正则原样只留中文+拉丁，泰剧名会被吃光 →
+  `AI剪--SYY-261229`。已加 `\u0e00-\u0e7f`。改任何语言的保留范围前先拿泰剧名测一遍。
 
 ## 三、定位素材（**可剪判定以飞书「易创素材库目录」为准**，2026-12-24 用户定）
 
@@ -231,6 +234,8 @@ post_adint_push {
 | 条数比 40 少 | 正常：60 秒下限 + 素材长度筛出来的。**时长参数定死不许调**，有多少出多少（见五章第 7 条） |
 | 条数只有 6、20 条这种异常少，但任务 `success` + outputs 明明 40 条 | **提前收尾**：任务还在 `running` 时 outputs 是陆续追加的，早收尾只入库了当时那几条。修法：`finish` 清空后重跑收尾（`outputs_save` 全传 40 个会把缺的补建，`push_missing` 按号补推）。`pipeline.phase_finish` 已加 `status=="success"` 硬门槛（2026-12-29） |
 | 收工核对还在手搓一次性命令 | 用 `scripts/verify_batch.py --tasks ... --root ... --date ...`，不合格退 1；批循环用 `scripts/run_batch.py`，别再复制 `watch_x.py` |
+| 泰语剧任务名变成 `AI剪--SYY-261229`、素材名没剧名 | `clean_name` 不认泰文（`\u0e00-\u0e7f`），已修。已入库的：改任务名（`put_..._title`）→ `save_outputs` 用新前缀全传改名 → 重新推 |
+| 素材入库 40 条、`push_missing` 也跑了，但目录里 0 个文件（`folder=0`） | **目录名建不出来**：剧名含 `...`（连续点）或 `!` 之类字符，`subDir` 建目录失败。修法：`dirName` 清成安全名（连续点→空格、去 `!`），`save_outputs` 新前缀改名后重推。**别反复推原目录名** |
 | 后台守候进程中途消失 | 驱动被杀/会话切换。重跑 `pipeline.py --phase status` 扫全量，再按缺的那一步补跑；**别整批重跑**（会重推重编号）。收尾幂等：按编号补推 |
 | 片尾值算错（各剧 tail 都一样/像别的剧的） | 测片尾的缓存文件**必须带 materialId**（`src/m<materialId>.mp4`）。用 `p01.mp4` 这种序号名会串剧——序号在不同批次里指向不同素材 |
 | 重剪行飞书填不上/筛不到 | 重剪行是**截短剧名**，`find_record` 要精确+包含取并集再按备注过滤（2026-12-28 已修）。另外重剪任务必须补「语言」列，值复制同剧原始行 |

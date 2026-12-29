@@ -53,11 +53,12 @@ def log(m):
 
 
 def clean_name(s):
-    """去符号留空格：只保留中文/拉丁字母(含重音)/数字/空格，撇号删掉，中英边界补空格"""
+    """去符号留空格：保留中文/泰文/拉丁字母(含重音)/数字/空格，撇号删掉，中英边界补空格。
+    2026-12-29 修：原正则不认泰文（\\u0e00-\\u0e7f）→ 泰语剧的任务名被吃成 `AI剪--SYY-<日期>`。"""
     s = s.replace("'", "").replace("\u2019", "")
-    s = re.sub(r"[^\u4e00-\u9fffA-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff0-9 ]+", " ", s)
-    s = re.sub(r"([A-Za-z0-9\u00c0-\u00ff])([\u4e00-\u9fff])", r"\1 \2", s)
-    s = re.sub(r"([\u4e00-\u9fff])([A-Za-z0-9\u00c0-\u00ff])", r"\1 \2", s)
+    s = re.sub(r"[^\u4e00-\u9fff\u0e00-\u0e7fA-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff0-9 ]+", " ", s)
+    s = re.sub(r"([A-Za-z0-9\u00c0-\u00ff])([\u4e00-\u9fff\u0e00-\u0e7f])", r"\1 \2", s)
+    s = re.sub(r"([\u4e00-\u9fff\u0e00-\u0e7f])([A-Za-z0-9\u00c0-\u00ff])", r"\1 \2", s)
     return re.sub(r" +", " ", s).strip()
 
 
