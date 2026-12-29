@@ -6,7 +6,8 @@
 口径（2026-12-29 用户定）：
 - 表：base AEyqbPw70aJgyEsTpk4cKRjYnqI / table tblBgTEzArMeAFQY（wiki 里的「每日端原生剧目」）
 - 每条新增一行：剧目新增时间 = 起量日；原剧名 = 完整剧名；备注 = "重新剪辑，$<起量当天消耗>"；
-  语言 = 表内同剧名旧记录优先，查不到按剧名粗判
+  语言 = 表内同剧名旧记录优先，查不到按剧名粗判；
+  实际发布时间 = 表内同剧名最新一条已有值，查不到留空（不猜）
 - 其余列不填
 - 判重：全表搜完整剧名，只要有一行同剧名且备注非空 -> 跳过（其他人已标过重复）
 - 同剧名已有同日期行 -> 跳过
@@ -129,11 +130,25 @@ def pick_lang(drama, same_rows):
     return (sm.guess_lang(drama) or "").rstrip("?").strip()
 
 
+def pick_publish_time(same_rows):
+    """实际发布时间：沿用表内同剧名最新一条有值的记录；查不到留空，不猜。"""
+    cand = [r for r in same_rows if r.get("实际发布时间")]
+    if not cand:
+        return None
+    v = cand[0]["实际发布时间"]
+    if isinstance(v, str):
+        return v.strip() or None
+    return v
+
+
 def build_plan(rising, table_rows):
     """逐条判：新增 / 跳过。返回 (to_create, skipped)"""
     idx = {}
     for r in table_rows:
         idx.setdefault(norm(r.get("原剧名")), []).append(r)
+    # 同剧名记录按登记日倒序，取最近一条的值
+    for k in idx:
+        idx[k].sort(key=lambda r: (r.get("剧目新增时间") or ""), reverse=True)
 
     to_create, skipped = [], []
     for c in rising:
@@ -153,6 +168,7 @@ def build_plan(rising, table_rows):
             "原剧名": c["drama"],
             "备注": "重新剪辑，$%.2f" % c["first_spend"],
             "语言": pick_lang(c["drama"], same),
+            "实际发布时间": pick_publish_time(same),
             "_date": c["first_day"],
             "_spend": c["first_spend"],
         })
@@ -182,8 +198,9 @@ def main():
 
     print("\n【待新增】%d 条：" % len(to_create))
     for c in to_create:
-        print("  日期=%s | 语言=%s | 原剧名=%s | 备注=%s" %
-              (c["_date"], c.get("语言") or "-", c["原剧名"], c["备注"]))
+        print("  日期=%s | 语言=%s | 发布=%s | 原剧名=%s | 备注=%s" %
+              (c["_date"], c.get("语言") or "-", c.get("实际发布时间") or "-",
+               c["原剧名"], c["备注"]))
     print("\n【跳过】%d 条：" % len(skipped))
     for c, why in skipped:
         print("  %s  -> %s" % (c["drama"], why))
@@ -201,6 +218,8 @@ def main():
         }
         if c.get("语言"):
             rec["语言"] = [c["语言"]]
+        if c.get("实际发布时间"):
+            rec["实际发布时间"] = c["实际发布时间"]
         records.append(rec)
     payload = {"create_records": records}
     pfile = os.path.join(TMP_DIR, "create_payload.json")
