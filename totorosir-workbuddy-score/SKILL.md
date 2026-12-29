@@ -2,11 +2,11 @@
 name: totorosir-workbuddy-score
 display_name: WorkBuddy积分助手
 display_name_en: WorkBuddy Credit Assistant
-description: "WorkBuddy积分助手（WorkBuddy积分查询、获取、播报 Skill，跨平台支持 Windows / macOS / Linux）积分余额、连续登录天数、当月活跃地图、本周进度、本期活动与连续奖励分档；只读展示成长计划任务/进度/当前 Buddy；只读展示派猫猫旅行状态（地点、倒计时、可领积分）；支持一键自动签到（幂等）与派猫猫旅行全自动闭环（先领后派，需显式 --travel-auto）。支持三通道授权（本机登录态 / 网页会话 / 长效令牌），跨平台 Windows/macOS/Linux。触发词：查积分、我的积分多少、积分余额、今天记录没、今天签到了吗、连续登录几天了、全勤能得多少分、还差几天到下一档、下一档奖励、活动入口、去哪领积分、记录催办、帮我签到、自动签到、每日签到、每日播报、桌面播报、积分情况、派猫猫旅行、派 Buddy 去旅行、猫猫旅行、旅行积分、领旅行奖励、Buddy 在旅行吗、推送积分、消息推送、发通知、推送到钉钉。"
-description_zh: "WorkBuddy积分助手：读取本机登录态，接口直查 Buddy 加油站数据生成每日积分播报；只读展示成长计划与派猫猫旅行状态，支持一键幂等自动签到与旅行全自动闭环（先领后派，需显式 --travel-auto），并可把播报推送至自有渠道（12 渠道，复用消息推送技能配置，--no-push 可关）。提供三通道授权：A 本机登录态（零配置，典型 Windows）、B 一次性网页会话授权（macOS/Linux 等无法本地解密时）、C 长效令牌自续期（客户端可不开）。跨平台 Windows/macOS/Linux；以只读为主，写操作仅限签到与旅行领取/派出，不打印 token，不修改登录态。兼容 WorkBuddy 5.6.2+ 客户端：登录态 accessToken 为 AES-256-GCM 信封，自动识别并解密。"
-description_en: "WorkBuddy Credit Assistant queries Buddy Station via API for a daily credit report (balance, streak, calendar, weekly progress, event, streak rewards), shows the read-only growth plan and Buddy travel status, supports one-click idempotent auto check-in and a fully automated travel loop (claim first, then depart; needs explicit --travel-auto), and pushes the report to 12 channels mirroring totorosir-push-message (disable with --no-push). Three channels are chosen automatically: a usable local login state (typically Windows) needs zero config; if it cannot be decrypted (typically macOS), a one-time ~30s web-session authorization applies; or save a long-lived refresh token once for self-renewal that works even with the client closed. Cross-platform Windows/macOS/Linux. Read-only by default; write calls limited to check-in and travel claim/depart; never prints the token. Compatible with WorkBuddy 5.6.2+: the accessToken became an AES-256-GCM envelope, auto-detected and decrypted."
+description: "WorkBuddy积分助手（WorkBuddy积分查询、获取、播报 Skill，跨平台支持 Windows / macOS / Linux）积分余额、连续登录天数、累计记录天数、当月活跃地图、本周进度、本期活动与连续奖励分档；只读展示成长计划任务/进度/当前 Buddy；只读展示派猫猫旅行状态（地点、倒计时、可领积分）与旅行积分独立池账目（累计旅行次数、已领未领、旅行累计积分）；支持一键自动签到（幂等）与派猫猫旅行全自动闭环（先领后派，需显式 --travel-auto）。支持三通道授权（本机登录态 / 网页会话 / 长效令牌），跨平台 Windows/macOS/Linux。触发词：查积分、我的积分多少、积分余额、今天记录没、今天签到了吗、连续登录几天了、累计记录几天、缺记几天、全勤能得多少分、还差几天到下一档、下一档奖励、活动入口、去哪领积分、记录催办、帮我签到、自动签到、每日签到、每日播报、桌面播报、积分情况、派猫猫旅行、派 Buddy 去旅行、猫猫旅行、旅行积分、领旅行奖励、旅行累计积分、Buddy 在旅行吗、推送积分、消息推送、发通知、推送到钉钉。"
+description_zh: "WorkBuddy积分助手：读取本机登录态，接口直查 Buddy 加油站数据生成每日积分播报；只读展示成长计划与派猫猫旅行状态，并统计旅行积分独立池账目（累计旅行次数与旅行累计积分，不计入总积分余额）；支持一键幂等自动签到与旅行全自动闭环（先领后派，需显式 --travel-auto），并可把播报推送至自有渠道（12 渠道，复用消息推送技能配置，--no-push 可关）。提供三通道授权：A 本机登录态（零配置，典型 Windows）、B 一次性网页会话授权（macOS/Linux 等无法本地解密时）、C 长效令牌自续期（客户端可不开）。跨平台 Windows/macOS/Linux；以只读为主，写操作仅限签到与旅行领取/派出，不打印 token，不修改登录态。兼容 WorkBuddy 5.6.2+ 客户端：登录态 accessToken 为 AES-256-GCM 信封，自动识别并解密。"
+description_en: "WorkBuddy Credit Assistant queries Buddy Station via API for a daily credit report (balance, streak, cumulative days, calendar, weekly progress, event, streak rewards), shows the read-only growth plan and Buddy travel status, tracks the separate travel-credit pool (total trips, travel credits earned — not part of the main balance), supports one-click idempotent auto check-in and a fully automated travel loop (claim first, then depart; needs explicit --travel-auto), and pushes the report to 12 channels mirroring totorosir-push-message (disable with --no-push). Three channels are chosen automatically: a usable local login state (typically Windows) needs zero config; if it cannot be decrypted (typically macOS), a one-time ~30s web-session authorization applies; or save a long-lived refresh token once for self-renewal that works even with the client closed. Cross-platform Windows/macOS/Linux. Read-only by default; write calls limited to check-in and travel claim/depart; never prints the token. Compatible with WorkBuddy 5.6.2+: the accessToken became an AES-256-GCM envelope, auto-detected and decrypted."
 category: automation
-version: 3.1.7
+version: 3.2.0
 author: totorosir
 agent_created: true
 visibility: public
@@ -84,6 +84,7 @@ allowed-tools: Bash
 | 签到并取 JSON | `python "<skill-dir>/scripts/buddy_station.py" checkin --json` |
 | 关闭系统通知 | 追加 `--no-toast` |
 | 关闭远程推送 | 追加 `--no-push`（桌面通知仍弹） |
+| 关闭旅行历史统计（少 1~N 次请求） | 追加 `--no-travel-history` |
 | 指定推送配置 | 追加 `--push-config <路径>`（默认复用消息推送技能 config.json） |
 
 **授权通道（自 3.1.7 起，仅当通道 A 不可用或想切换时用到）**
@@ -106,11 +107,12 @@ allowed-tools: Bash
 **参数说明**
 - 位置参数 `checkin` 或选项 `--checkin`：进入自动签到分支（先查后签，幂等）。
 - `--travel-auto`：执行派猫猫旅行全自动闭环（先领后派）。**这是唯一会触发旅行写操作的开关**；不加则旅行部分纯只读展示。
-- `--location N`：指定派遣地点，`1`=咖啡馆、`2`=商场店铺、`3`=健身房、`4`=古镇客栈；缺省时随机。四个地点的时长与积分区间完全相同（随机 1-4 小时、5-10 积分），收益无差异。
+- `--location N`：指定派遣地点，`N` 为地点 id（来自 `travel/config` 的 `locations[].id`）。**实测 5 个地点**：`1`=咖啡馆、`2`=商场店铺、`3`=健身房、`4`=古镇客栈、`11`=职场的朋友演播厅；缺省时随机。五地点的时长与积分区间完全相同（随机 1-4 小时、5-10 积分），收益无差异。
 - `--html`：生成桌面 HTML 报告（默认不生成）。
 - `--json`：输出机器可读 JSON（不触发通知、不写 HTML），便于自动化读取。
 - `--no-toast`：关闭系统通知。
 - `--no-push`：关闭远程消息推送（桌面系统通知不受影响）。
+- `--no-travel-history`：不拉旅行历史（默认开启，用于统计旅行积分独立池），可减少请求数。
 - `--push-config <路径>`：指定推送配置文件路径；缺省复用消息推送技能 config.json（或环境变量 `WORKBUDDY_SCORE_PUSH_CONFIG`）。
 - `--channel <auto|local|web|rt>`：强制指定授权通道；缺省 `auto` 自动择优（A 本机登录态 → B 网页会话 → C 长效令牌）。仅在多通道冲突或调试时用。
 - `--probe`：仅探测三通道可用性与推荐通道，打印 JSON 后退出（不取数、不签到）。
@@ -129,6 +131,33 @@ allowed-tools: Bash
 4. 若 `traveling` → 不派遣，仅展示到达倒计时。
 - **不会丢积分**：到达后状态一直保持 `arrived` 等待领取，下次运行自动补领。
 - **不会超发**：派出前必查 `daily_limit_reached`，达上限绝不发写请求。
+
+### 积分账目口径（重要，2026-12-29 实测校准）
+
+**总积分余额 ≠ 旅行积分。** 这两本是独立的账，播报必须分开说，否则用户会误判「积分没到账」：
+
+| 账本 | 字段 | 口径 |
+|---|---|---|
+| 总积分余额 | `total_credits` | **仅**签到积分 = `cumulative_days` × `daily_credit`（实测 8400 = 84 × 100，分毫不差） |
+| 旅行积分（独立池） | `GET /activity/growth/buddy/travel/records` 全量汇总 `reward_credit` | 派猫猫旅行获得的积分，**不计入** `total_credits` |
+
+- 因此：领取旅行奖励后总积分余额**不会**即时变化，这是正常行为而非后端记账延迟。
+- 脚本默认拉取旅行历史（分页 `?page=N&page_size=50`）并展示「旅行积分账」区块：累计旅行次数、已领/未领次数、旅行累计获得积分。
+- 用 `--no-travel-history` 可关闭（少 1~N 次请求）。
+
+**字段真值来源**（第 10 期后端已变更，2026-12-29 实测）：
+
+| 字段 | 状态 | 用法 |
+|---|---|---|
+| `cumulative_days` | **有效**（实测 84） | 累计记录天数的**唯一真值来源** |
+| `streak_days` | **有效**（实测 84） | 连续登录天数 |
+| `total_credits` | 有效 | 总积分余额（仅签到积分） |
+| `checkin_dates` | **后端已停用**（恒为空数组） | 不可用于累计天数；仅在有值时展示逐日明细 |
+| `week_progress` / `week_checkin_days` | **后端已停用**（恒全 false / 0） | 不可用于本周进度；此时播报如实标注「接口未提供逐日明细」 |
+| `streak_bonus_credit` / `streak_bonus_days` | **后端已停用**（恒 0） | 连续奖励累计积分不可得，播报标注「接口未提供」而非谎报 0 分 |
+| `next_streak_day` | 恒 0 | 无下一档节点信息时，用内置分档表 + `streak_days` 推导 |
+
+- **新增衍生指标**：`活动期已过 N 天，已记录 M 天，缺记 K 天` —— 补上逐日明细缺失时的缺口信息（K 即可用补登卡数量）。
 
 ---
 
@@ -166,23 +195,25 @@ allowed-tools: Bash
 
 | 能力 | 对应数据 / 接口 |
 |---|---|
-| 积分余额 | `total_credits`（状态查询接口） |
+| 积分余额 | `total_credits`（状态查询接口，**仅签到积分**） |
 | 今日是否记录 | `today_checked_in`（完成一次对话即记录 1 天） |
-| 连续登录天数 | `streak_days` |
-| 当月活跃地图 | 当月已记录日期列表、累计记录天数 |
-| 本周进度 | 本周 7 天记录情况 + 满勤缺口 |
-| 本期活动 | 名称 / 状态 / 周期 / 剩余天数 / 全勤预估 / 领取状态 / 活动入口 |
-| 连续奖励分档 | 7 / 14 / 28 天节点（积分 / 能量 / 补登卡 / 抽奖），含下一档缺口 |
+| 连续登录天数 | `streak_days`（实测有效） |
+| 累计记录天数 | `cumulative_days`（实测有效；`checkin_dates` 后端已停用） |
+| 当月活跃地图 | `checkin_dates` 有值时展示逐日明细；后端停用时改用「活动期已过 N 天 / 已记录 M 天 / 缺记 K 天」 |
+| 本周进度 | `week_progress` 有值时展示；后端停用时如实标注「接口未提供逐日明细」 |
+| 本期活动 | 名称 / 状态 / 周期 / 剩余天数 / 已过天数 / 缺记天数 / 全勤预估 / 领取状态 / 活动入口 |
+| 连续奖励分档 | 7 / 14 / 28 天节点（积分 / 能量 / 补登卡 / 抽奖），含下一档缺口；已超最高节点时说明「无更高档位缺口」 |
 | 记录催办 | 今日未记录时主动提醒「完成一次对话即可记录登录 1 天」 |
 | 自动签到 | `POST /v2/billing/meter/daily-checkin`，幂等安全 |
 | 成长计划（只读 GET） | 成长任务 / 进度 / 当前 Buddy（`/v2/activity/growth/*`，无需 Turing Shield 设备指纹） |
-| 派猫猫旅行·只读 | 旅行状态 / 地点 / 到达倒计时 / 可领积分 / 可选地点 / 能量（`GET /activity/growth/buddy/travel/*`） |
+| 派猫猫旅行·只读 | 旅行状态 / 地点 / 到达倒计时 / 可领积分 / 可选地点 / 能量 / 开盲盒能量门槛（`GET /activity/growth/buddy/travel/*`） |
 | 派猫猫旅行·全自动 | 先领后派闭环（`--travel-auto` 显式触发），受每日上限保护 |
+| 旅行积分账（独立池） | 累计旅行次数 / 已领未领 / 旅行累计积分（`GET /activity/growth/buddy/travel/records` 全量分页汇总） |
 | 桌面展示 | 系统通知默认 + 可选桌面 HTML 报告 |
 | 消息推送 | 发往用户自有渠道（钉钉/飞书/企业微信/邮件等 12 渠道，复用消息推送技能配置）；`--no-push` 可关 |
 | 三通道授权 | 通道 A 本机登录态（零配置）、通道 B 一次性网页会话授权（macOS/Linux 无法本地解密时）、通道 C 长效令牌自续期（客户端可不开）；默认 `auto` 自动择优，凭据落盘 `~/.workbuddy/checkin-cred.json`（B）/ `checkin-rt.json`（C），POSIX 0600 |
 
-> 成长计划与派猫猫旅行均已通过只读 GET 接口展示；仅「积分明细（流水）/ 兑换抽奖条件」两项暂不支持（见第十节）。
+> 成长计划、派猫猫旅行、**旅行积分账**均已通过只读 GET 接口展示；仅「签到积分逐日流水 / 兑换抽奖条件」两项暂不支持（见第十节）。
 
 ---
 
@@ -192,12 +223,13 @@ allowed-tools: Bash
 
 - **登录态**：`CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`（明文 JSON），取 `auth.accessToken` 与 `auth.domain`（`www.codebuddy.cn`）；认证头 `Authorization: Bearer <token>`。此即「通道 A · 本机登录态」，零配置、典型 Windows。
 - **其他授权通道（自 3.1.7）**：当通道 A 不可用（如 macOS / Linux 本地无法解密）或希望客户端长期不在线时，改用通道 B（一次性网页会话，`scripts/web_auth.py` + `templates/auth-snippet.js`，凭据 `~/.workbuddy/checkin-cred.json`）或通道 C（长效 `refresh_token` 自续期，`scripts/rt_auth.py`，凭据 `~/.workbuddy/checkin-rt.json`），均由 `buddy_station.py` 的 `_resolve_auth` 统一接入，默认 `auto` 自动择优。
-- **状态查询（只读）**：`POST /v2/billing/meter/checkin-activity-status`。
+- **状态查询（只读）**：`POST /v2/billing/meter/checkin-activity-status`；**有效字段** `total_credits` / `cumulative_days` / `streak_days` / `today_checked_in` / `daily_credit` / `today_credit` / `activity_*`；**已停用字段** `checkin_dates` / `week_progress` / `week_checkin_days` / `streak_bonus_*` / `next_streak_day`（恒空或恒 0，播报须标注「接口未提供」）。
 - **成长计划（只读 GET，无需 Turing Shield 设备指纹）**：`GET /v2/activity/growth/tasks`、`GET /v2/activity/growth/profile`、`GET /v2/activity/growth/buddy/info`；任一失败静默降级，不影响主结果。
 - **派猫猫旅行（`/activity/growth/...`，注意无 `/v2` 前缀）**：
-  - 只读：`GET /activity/growth/buddy/travel/status`、`GET /activity/growth/buddy/travel/config`、`GET /activity/growth/energy`、`GET /activity/growth/buddy/quota`
+  - 只读：`GET /activity/growth/buddy/travel/status`、`GET /activity/growth/buddy/travel/config`、`GET /activity/growth/energy`、`GET /activity/growth/buddy/quota`、`GET /activity/growth/buddy/travel/records`
   - 写：`POST /activity/growth/buddy/travel/depart`（body `{"location_id": N}`）、`POST /activity/growth/buddy/travel/claim`（body `{}`）
   - 全部仅需 Bearer Token，**无需 Turing Shield 设备指纹**（已实测请求头中无 `x-device-token` / `x-sign`）。
+  - `travel/records` 支持分页 `?page=N&page_size=50`（实测 49 条 / 3 页，`total` / `total_page` 字段可用），用于统计旅行积分独立池。
 - **自动签到（写，已验证）**：`POST /v2/billing/meter/daily-checkin`；当日已签返回 `code 10001 / "今天已签到"`，`data` 为 null——幂等，不重复发奖。
 
 ---
@@ -216,9 +248,14 @@ allowed-tools: Bash
 ## 十、限制与安全约束
 
 **两项暂不支持（已确认无可用只读接口，绝不编造）**
-- 积分明细（流水）：针对性探测与暴力探测均无可用接口，无只读来源。
-- 兑换 / 抽奖条件：同上，无可用只读接口。
-- 成长计划任务 / 进度 / 当前 Buddy、派猫猫旅行均已通过只读 GET 接口展示，**不再属于缺口**。
+- 兑换 / 抽奖条件：针对性探测与暴力探测均无可用接口，无只读来源。
+- 签到积分的**逐日流水**：后端第 10 期起 `checkin_dates` 恒返回空数组，逐日明细无法获取；累计天数改用 `cumulative_days`（实测有效）。
+- 成长计划任务 / 进度 / 当前 Buddy、派猫猫旅行、**旅行积分账**均已通过只读 GET 接口展示，**不再属于缺口**。
+
+**旅行积分是独立池（2026-12-29 实测定论）**
+- `total_credits`（总积分余额）= **仅签到积分** = `cumulative_days` × `daily_credit`（实测 8400 = 84 × 100）。
+- 派猫猫旅行奖励走 `GET /activity/growth/buddy/travel/records` 的 `reward_credit`，**不计入** `total_credits`（实测 49 次旅行另累计 385 分）。
+- 因此领取旅行奖励后总积分余额不会即时变化——这是**正常口径**，不是后端记账延迟。播报必须分开呈现两本账，禁止含糊其辞。
 
 **安全约束（硬规则）**
 - 只读登录态文件，绝不修改 / 删除 / 外传 `accessToken` / `refreshToken`；任何输出不含真实 token。
@@ -249,6 +286,10 @@ allowed-tools: Bash
 | 桌面 HTML 没生成 | 默认不生成，需带 `--html`；仍无则检查桌面目录可写 |
 | 旅行区块不显示 | 旅行只读接口失败会静默降级；加 `--json` 看 `travel.available` |
 | 「今日派遣：已达上限」 | 正常，服务端限制每天派遣次数，次日自动恢复 |
+| 旅行积分已领取但总积分余额没涨 | **正常口径**，不是丢分：总积分余额仅统计签到积分，旅行奖励走独立池（见第四节「积分账目口径」）。看播报的「旅行积分账」区块 |
+| 播报显示「累计 0 天」「本周 0/7」 | 后端第 10 期已停用 `checkin_dates` / `week_progress`；3.2.0 起改用 `cumulative_days`（真实累计天数）并如实标注「接口未提供逐日明细」 |
+| 播报显示「连续奖励累计积分接口未提供」 | 后端 `streak_bonus_credit` 恒 0，同样是停用字段；连续天数本身（`streak_days`）仍有效 |
+| 想省一次旅行历史请求 | 加 `--no-travel-history`，代价是不显示「旅行积分账」区块 |
 | 旅行中想提前召回 | 官方无召回接口，只能等到达后自动领取 |
 | 推送未送达 / 报错 | 各渠道独立隔离；检查对应渠道配置（webhook / token 是否失效），用 `python scripts/push_notify.py check` 看就绪渠道；失败仅该渠道标红，不影响其他渠道与主结果 |
 | 想关掉远程推送 | 加 `--no-push`（桌面通知仍弹）；彻底不发任何外部请求 |
@@ -263,7 +304,8 @@ allowed-tools: Bash
 
 ## 十二、版本说明
 
-- 当前版本号：**3.1.7**。版本号遵循语义化版本规则 MAJOR.MINOR.PATCH；后续迭代请递增对应位（新增能力升 MINOR、缺陷修复升 PATCH、不兼容变更升 MAJOR），并同步修改本文件顶部 `version` 字段。
+- 当前版本号：**3.2.0**。版本号遵循语义化版本规则 MAJOR.MINOR.PATCH；后续迭代请递增对应位（新增能力升 MINOR、缺陷修复升 PATCH、不兼容变更升 MAJOR），并同步修改本文件顶部 `version` 字段。
+- **3.2.0（2026-12-29 字段真值校准 + 旅行积分独立池）**：修复三个被实测暴露的长期错误。① **累计天数取错字段**——后端第 10 期起 `checkin_dates` 恒返回空数组、`week_progress` 恒全 false、`week_checkin_days` 恒 0，脚本却仍拿它们当累计天数与本周进度，导致连续 31 天播报「累计 0 天 / 本周 0/7」；本版改以 `cumulative_days`（实测 84，与 `total_credits` = 84 × 100 吻合）为累计天数唯一真值，`week_progress` 无有效值时如实标注「接口未提供逐日明细」而非谎报 0/7，`streak_bonus_*` 恒 0 时标注「接口未提供」而非谎报「连续奖励累计 0 分」。② **旅行积分账目口径澄清**——实测全量 49 条 `travel/records` 累计 `reward_credit` = 385 分，而 `total_credits` 8400 = `cumulative_days` 84 × `daily_credit` 100 分毫不差，证明旅行奖励是**独立积分池**、不计入总积分余额；此前每日播报把「领取后余额不涨」误判为后端记账延迟。本版新增旅行历史全量分页拉取（`?page=N&page_size=50`）与「旅行积分账」播报区块（累计次数 / 已领未领 / 旅行累计积分），并在文字播报与 HTML 报告中明确两本账的关系；新增 `--no-travel-history` 可关闭以省请求。③ **新地点与参数修正**——后端已上线第 5 个地点 `id=11`「职场的朋友演播厅」（原文档只写 4 个），`--location` 说明同步更新为「地点 id」语义；新增衍生指标「活动期已过 N 天 / 已记录 M 天 / 缺记 K 天」（K 即可用补登卡数），用于补上逐日明细缺失时的缺口信息。版本号由 3.1.7 升至 3.2.0（新增能力 + 缺陷修复 = MINOR）。
 - **3.1.7（2026-09-22 镜像签到助手 3.1.7：三通道授权 B/C）**：参考签到助手 3.1.7，补齐「通道 B 一次性网页会话授权」与「通道 C 长效令牌自续期」两条授权链路，使积分助手在 macOS/Linux（本地登录态无法解密时）与「客户端长期不在线」场景下也能稳定取数、签到、跑旅行闭环。实现方式：镜像签到助手多脚本结构，新增 `scripts/web_auth.py`（通道 B，交互打开一次性授权页、生成 `WBAUTH1:` 授权码并落盘 `~/.workbuddy/checkin-cred.json`，POSIX 0600）、`scripts/rt_auth.py`（通道 C，落盘 `~/.workbuddy/checkin-rt.json`，每次运行用 `refresh_token` 换新 `accessToken` 并回写自转，客户端关闭仍可用）、`scripts/auto_checkin.py`（三通道探测与自动派发）、`scripts/push_message.py`（12 渠道推送，原样复用）、`templates/auth-snippet.js`（授权片段生成工具）；并把三条通道统一接入 `buddy_station.py` 的 `_resolve_auth(channel)`（通道 A 本机登录态 / B 网页会话 / C 长效令牌，默认 `auto` 自动择优）。新增 CLI：`--probe`（探测三通道可用性与推荐）、`--snippet` / `--setup-code` / `--setup-curl` / `--setup-har` / `--setup-file`（通道 B 授权）、`--export-rt` / `--setup-rt` / `--setup-rt-file` / `--forget-rt`（通道 C）、`--channel auto|local|web|rt`（强制指定通道）、`--forget`（清除通道 B 凭据）。文档同步补齐三通道说明、凭据文件位置与排错项。版本号由 3.1.4 升至 3.1.7（新增能力 = MINOR，与签到助手 3.1.7 对齐）。
 - **3.1.4（2026-09-24 跨平台密钥获取：macOS / Linux 签到支持）**：参考签到助手 3.3.1，为积分助手补齐非 Windows 平台的 `atRestSecretKey` 获取能力，使其在 macOS / Linux 上同样能完成签到与旅行闭环。新增：① 平台分发 `_list_workbuddy_pids`（Windows 走 Toolhelp32、macOS 走 libproc 按可执行路径匹配、Linux 走 ps）；② macOS 主途径「经客户端 Node 调试端口（CDP）让客户端自己交出密钥」（`--inspect` 独立实例 + WebSocket Runtime.evaluate，取得后落盘 `~/.workbuddy/scripts/atrest.key` 供自动化复用）；③ macOS Keychain 兜底、macOS 离线核心转储兜底（Hardened Runtime 下实测不可用，仅保留）；④ Linux `/proc/<pid>/mem` 在线扫描兜底；⑤ 按平台的 `_discover_at_rest_key` 编排（环境变量 → 密钥文件 → 客户端密钥文件扫描 → Keychain → 进程内存 / CDP）。Windows 既有路径（含已修正的 7 字段 `MEMORY_BASIC_INFORMATION` 进程内存扫描）完整保留。版本号由 3.1.2 升至 3.1.4（跨平台兼容，按用户明确要求升版）。
 - **3.1.2（2026-09-23 兼容增强：进程内存密钥发现 + ctypes 结构体修正）**：参考签到助手 3.1.2，为 5.6.2 的 `atRestSecretKey` 解密补充「第 4 级：扫描运行中 WorkBuddy.exe 进程内存」发现路径，使密钥只驻留内存、磁盘无落盘 DPAPI 文件时也能可靠定位并解密（此前仅依赖环境变量 / 密钥文件 / DPAPI blob 扫描，内存态密钥会解密失败）。同时修正移植代码中的 `MEMORY_BASIC_INFORMATION` ctypes 结构体对齐错误：原 9 字段误加两个填充字段，导致 `RegionSize` 偏移错位、`ReadProcessMemory` 触发段错误；改为官方 7 字段布局并补齐 `OpenProcess` 的 restype/argtypes。版本号由 3.1.1 升至 3.1.2（兼容增强 = PATCH）。

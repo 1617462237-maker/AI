@@ -2290,6 +2290,80 @@ def fetch_travel(token):
     }
 
 
+def fetch_travel_history(token, max_pages=10):
+    """拉取派猫猫旅行历史（只读 GET），用于统计旅行积分独立池。
+
+    2026-12-29 实测：TRAVEL_RECORDS_PATH 可用，分页参数 ?page=N&page_size=M，
+    返回 records[]（含 reward_credit / reward_type / claimed_at / travel_date / location）。
+    全量拉取后即可算出「旅行累计积分」，与 total_credits（仅签到积分）区分开。
+
+    任一页失败即返回 None（静默降级，不影响主结果）。
+    """
+    records = []
+    page = 1
+    total = None
+    while page <= max_pages:
+        url = "%s?page=%d&page_size=50" % (TRAVEL_RECORDS_PATH, page)
+        try:
+            st, body = api_call(TRAVEL_DOMAIN, token, url, method="GET")
+        except Exception:  # noqa: BLE001
+            return None
+        if st != 200 or not isinstance(body, dict) or body.get("code") != 0:
+            return None
+        data = body.get("data") or {}
+        batch = data.get("records") or []
+        if not batch:
+            break
+        records.extend(batch)
+        if total is None:
+            total = data.get("total")
+        total_page = data.get("total_page")
+        if isinstance(total_page, int) and page >= total_page:
+            break
+        page += 1
+    if not records:
+        return None
+    return {"records": records, "total": total if total is not None else len(records)}
+
+
+def summarize_travel_history(history):
+    """统计旅行历史：旅行次数 / 已领次数 / 旅行累计积分。
+
+    关键结论（2026-12-29 实测 49 条记录）：
+      旅行积分是**独立池**，不计入 total_credits（实测 total_credits 8400
+      = cumulative_days 84 × daily_credit 100，而旅行另累计 385 分）。
+    """
+    if not history:
+        return {"available": False}
+    records = history.get("records") or []
+    total_credit = 0
+    total_energy = 0
+    claimed = 0
+    unclaimed = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rc = rec.get("reward_credit")
+        if isinstance(rc, int):
+            total_credit += rc
+        re_ = rec.get("reward_energy")
+        if isinstance(re_, int):
+            total_energy += re_
+        if rec.get("claimed_at"):
+            claimed += 1
+        else:
+            unclaimed += 1
+    return {
+        "available": True,
+        "trips": len(records),
+        "claimed_trips": claimed,
+        "unclaimed_trips": unclaimed,
+        "total_reward_credit": total_credit,
+        "total_reward_energy": total_energy,
+        "api_total": history.get("total"),
+    }
+
+
 def parse_travel(raw):
     """规整派猫猫旅行数据；字段缺失填 None，绝不编造。"""
     if not isinstance(raw, dict):
@@ -2341,6 +2415,8 @@ def parse_travel(raw):
         "record_id": status.get("record_id") if status else None,
         "energy": (energy or {}).get("balance"),
         "energy_cost_per_open": (quota or {}).get("cost_per_open"),
+        "buddy_open_affordable": (quota or {}).get("affordable"),
+        "buddy_open_max_count": (quota or {}).get("max_open_count"),
         "locations": locations,
     }
 
@@ -2458,13 +2534,40 @@ def streak_tier_schedule(streak_days):
     return upcoming
 
 
-def build_report(data, growth=None, travel=None):
+def build_report(data, growth=None, travel=None, travel_history=None):
+    """把状态接口原始数据规整为播报报告。
+
+    字段真值来源（2026-12-29 实测校准）：
+      - `cumulative_days` 才是「累计记录天数」的真值；`checkin_dates` 在第 10 期后端
+        已停止返回（实测恒为空数组），不可作为累计天数来源。
+      - `week_progress` / `week_checkin_days` 同样恒为全 false / 0，本地无法还原
+        逐日明细，故仅在接口确实给出有效值时展示，否则标注「接口未提供」。
+      - `streak_days` 与 `cumulative_days` 均为真实值（实测同为 84）。
+    """
     today = date.today()
     checkin_dates = data.get("checkin_dates") or []
     this_month = [d for d in checkin_dates if d.startswith(today.strftime("%Y-%m"))]
+
+    # 累计天数：优先 cumulative_days（真值），其次 checkin_dates 长度（兜底）
+    cumulative_days = data.get("cumulative_days")
+    if isinstance(cumulative_days, int):
+        checkin_dates_total = cumulative_days
+        total_source = "cumulative_days"
+    elif checkin_dates:
+        checkin_dates_total = len(checkin_dates)
+        total_source = "checkin_dates"
+    else:
+        checkin_dates_total = None
+        total_source = None
+
+    # 本周进度：week_progress 恒全 false 时视为「接口未提供」，不再谎报 0/7
     week_progress = data.get("week_progress") or []
-    week_done = sum(1 for x in week_progress if x is True) if isinstance(week_progress, list) else None
     week_total = len(week_progress) if isinstance(week_progress, list) else None
+    week_done = None
+    if isinstance(week_progress, list) and any(x is True for x in week_progress):
+        week_done = sum(1 for x in week_progress if x is True)
+    elif isinstance(data.get("week_checkin_days"), int) and data.get("week_checkin_days") > 0:
+        week_done = data.get("week_checkin_days")
 
     start_dt = _parse_dt(data.get("start_time"))
     end_dt = _parse_dt(data.get("end_time"))
@@ -2481,6 +2584,14 @@ def build_report(data, growth=None, travel=None):
     daily_credit = data.get("daily_credit")
     full_attendance_estimate = (remaining_days * daily_credit) if (remaining_days is not None and daily_credit) else None
 
+    # 活动期已过天数（用于「已记录 N / 共 M 天」的缺口提示；后端不给逐日明细时的替代口径）
+    elapsed_days = None
+    if start_dt and today >= start_dt.date():
+        elapsed_days = (today - start_dt.date()).days + 1
+    record_gap = None
+    if elapsed_days is not None and isinstance(cumulative_days, int):
+        record_gap = max(0, elapsed_days - cumulative_days)
+
     streak_days = data.get("streak_days")
     next_streak_day = data.get("next_streak_day")
     streak_gap = None
@@ -2495,7 +2606,9 @@ def build_report(data, growth=None, travel=None):
         "total_credits": data.get("total_credits"),
         "streak_days": streak_days,
         "today_checked_in": data.get("today_checked_in"),
-        "checkin_dates_total": len(checkin_dates),
+        "cumulative_days": cumulative_days,
+        "checkin_dates_total": checkin_dates_total,
+        "checkin_dates_total_source": total_source,
         "checkin_dates_this_month": this_month,
         "week_checkin_days": data.get("week_checkin_days"),
         "week_progress_done": week_done,
@@ -2518,6 +2631,8 @@ def build_report(data, growth=None, travel=None):
             "start_time": data.get("start_time"),
             "end_time": data.get("end_time"),
             "remaining_days": remaining_days,
+            "elapsed_days": elapsed_days,
+            "record_gap": record_gap,
             "full_attendance_estimate": full_attendance_estimate,
         },
         "claim": {
@@ -2527,6 +2642,7 @@ def build_report(data, growth=None, travel=None):
         "remind_checkin": (not data.get("today_checked_in")),
         "growth": parse_growth(growth),
         "travel": parse_travel(travel),
+        "travel_history": summarize_travel_history(travel_history),
     }
     return report
 
@@ -2546,10 +2662,17 @@ def render_human(report, with_header=True):
         lines.append("今日记录：未记录（完成一次对话即可被记录登录 1 天，可得 %s 分）" % (
             daily if daily is not None else "—"))
 
-    lines.append("活跃地图（本月）：本月已记录 %d 天，累计 %d 天" % (
-        len(report["checkin_dates_this_month"]), report["checkin_dates_total"]))
+    # 累计天数：cumulative_days 为真值；本月明细仅在接口给出 checkin_dates 时才有
+    total_days = report.get("checkin_dates_total")
+    month_days = len(report["checkin_dates_this_month"])
+    if total_days is None:
+        lines.append("活跃地图（本月）：本月已记录 %d 天，累计天数接口未提供" % month_days)
+    else:
+        lines.append("活跃地图（本月）：本月已记录 %d 天，累计 %d 天" % (month_days, total_days))
     if report["checkin_dates_this_month"]:
         lines.append("  本月已记录日：" + "、".join(report["checkin_dates_this_month"]))
+    elif month_days == 0:
+        lines.append("  （后端本期未返回逐日日历明细，本月天数无法逐日展示；累计天数以 cumulative_days 为准）")
 
     week_done = report["week_progress_done"]
     if week_done is not None:
@@ -2557,37 +2680,50 @@ def render_human(report, with_header=True):
         rem = report.get("week_remaining")
         suffix = "（还差 %d 天满勤）" % rem if rem else "（本周已全勤）"
         lines.append("本周进度：已完成 %d / %s 天%s" % (week_done, total if total is not None else "?", suffix))
+    else:
+        lines.append("本周进度：接口未提供逐日明细（后端本期 week_progress 恒为空，无法计算满勤缺口）")
 
     is_streak = report.get("is_streak_day")
     nxt = report.get("next_streak_day")
     gap = report.get("streak_gap")
     bonus_credit = report.get("streak_bonus_credit")
     bonus_days = report.get("streak_bonus_days")
+    streak_days_val = report.get("streak_days")
     streak_tip = ""
+    if streak_days_val is not None:
+        streak_tip = "连续 %d 天" % streak_days_val
     if is_streak is True:
-        streak_tip = "（今日为连续登录日）"
+        streak_tip += "（今日为连续登录日）"
     if nxt is not None and nxt > 0:
         if gap:
             streak_tip += "；下一连续奖励节点 %d 天，还差 %d 天" % (nxt, gap)
         else:
             streak_tip += "；已达连续奖励节点 %d 天" % nxt
-    if bonus_credit is not None:
+    # 后端本期 streak_bonus_* 恒返回 0，此时如实标注「接口未提供」，不谎报 0 分
+    if bonus_credit is not None and not (bonus_credit == 0 and bonus_days == 0):
         streak_tip += "；连续奖励累计 %s 分（%s 天）" % (bonus_credit, bonus_days if bonus_days is not None else "?")
+    elif streak_days_val:
+        streak_tip += "；连续奖励累计积分接口未提供"
     if streak_tip:
         lines.append("连续登录：" + streak_tip.lstrip("；"))
 
     sched = report.get("streak_schedule") or []
+    def fmt(t):
+        base = "%d天+%d积分+%d能量+%d补登卡+%d抽奖（%s）" % (
+            t["streak_days"], t["credit"], t["energy"], t["makeup_card"], t["lottery"], t["type"])
+        if t.get("note"):
+            base += " · %s" % t["note"]
+        return base
+    full = " / ".join(fmt(t) for t in STREAK_TIERS)
     if sched:
-        def fmt(t):
-            base = "%d天+%d积分+%d能量+%d补登卡+%d抽奖（%s）" % (
-                t["streak_days"], t["credit"], t["energy"], t["makeup_card"], t["lottery"], t["type"])
-            if t.get("note"):
-                base += " · %s" % t["note"]
-            return base
-        full = " / ".join(fmt(t) for t in STREAK_TIERS)
         first = sched[0]
         lines.append("连续奖励分档（与官方页面一致）：%s" % full)
         lines.append("  下一档：%d 天（还差 %d 天）" % (first["streak_days"], first["remaining"]))
+    elif streak_days_val:
+        # 已超过分档表最高节点（如 streak_days=84 > 最高 28 天），如实说明而非留白
+        top = max(t["streak_days"] for t in STREAK_TIERS)
+        lines.append("连续奖励分档（与官方页面一致）：%s" % full)
+        lines.append("  已连续 %d 天，超过当前分档表最高节点 %d 天，无更高档位缺口" % (streak_days_val, top))
 
     act = report["activity"]
     lines.append("本期活动：%s（%s / 第%s期）[%s]" % (
@@ -2596,6 +2732,13 @@ def render_human(report, with_header=True):
     if act.get("remaining_days") is not None:
         lines.append("  活动剩余：%d 天；若全勤预计再得 %s 分" % (
             act["remaining_days"], act.get("full_attendance_estimate") if act.get("full_attendance_estimate") is not None else "—"))
+    elapsed = act.get("elapsed_days")
+    gap = act.get("record_gap")
+    if elapsed is not None and gap is not None:
+        lines.append("  活动期已过 %d 天，已记录 %s 天%s" % (
+            elapsed,
+            report.get("cumulative_days") if report.get("cumulative_days") is not None else "—",
+            "，缺记 %d 天" % gap if gap else "，无缺记"))
 
     claim = report["claim"]
     lines.append("领取状态：%s" % (claim.get("claim_button_text") or "—"))
@@ -2648,6 +2791,11 @@ def render_human(report, with_header=True):
             lines.append("  可领积分：%s 分" % tr["reward_credit"])
         if tr.get("energy") is not None:
             lines.append("  能量余额：%s" % tr["energy"])
+        if tr.get("energy_cost_per_open") is not None:
+            lines.append("  开启 Buddy 盲盒需 %s 能量，当前 %s 能量%s" % (
+                tr["energy_cost_per_open"],
+                tr.get("energy") if tr.get("energy") is not None else "—",
+                "（可开 %s 只）" % tr["buddy_open_max_count"] if tr.get("buddy_open_max_count") else ""))
         locs = tr.get("locations") or []
         if locs:
             lines.append("  可选地点：%s" % "、".join(str(L.get("name")) for L in locs))
@@ -2660,8 +2808,24 @@ def render_human(report, with_header=True):
             for item in alog:
                 lines.append("    · %s" % item)
 
+    # 旅行积分独立池（2026-12-29 实测：旅行奖励不计入 total_credits）
+    th = report.get("travel_history") or {}
+    if th.get("available"):
+        lines.append("")
+        lines.append("旅行积分账（独立池，不计入上方总积分余额）：")
+        lines.append("  累计旅行 %s 次，已领取 %s 次，未领取 %s 次" % (
+            th.get("trips"), th.get("claimed_trips"), th.get("unclaimed_trips")))
+        lines.append("  旅行累计获得 %s 积分%s" % (
+            th.get("total_reward_credit"),
+            "、%s 能量" % th.get("total_reward_energy") if th.get("total_reward_energy") else ""))
+        lines.append("  说明：总积分余额仅统计签到积分（= 累计记录天数 × 每日积分），旅行奖励单独记账，故领取后余额不会即时变化")
+
     lines.append("")
-    lines.append("暂不支持：积分明细（流水）、兑换 / 抽奖条件——成长计划任务 / 进度 / 当前 Buddy 与派猫猫旅行均已通过只读 GET 接口展示；积分明细与兑换抽奖仍无可用只读接口，本助手只做已验证字段的只读查询，不编造上述数据。")
+    th = report.get("travel_history") or {}
+    if th.get("available"):
+        lines.append("暂不支持：兑换 / 抽奖条件（无可用只读接口）；签到积分的逐日流水（后端本期未返回 checkin_dates 明细，但旅行积分账已通过 records 接口完整统计）。本助手只做已验证字段的只读查询，不编造上述数据。")
+    else:
+        lines.append("暂不支持：兑换 / 抽奖条件（无可用只读接口）；签到积分的逐日流水（后端本期未返回 checkin_dates 明细）。本助手只做已验证字段的只读查询，不编造上述数据。")
     return "\n".join(lines)
 
 
@@ -2733,9 +2897,15 @@ def render_html(report, checkin_result=None):
         suffix = "（还差 %d 天满勤）" % rem if rem else "（本周已全勤）"
         weekly = "<div class='card'>本周进度：已完成 %d / %s 天 %s</div>" % (
             r["week_progress_done"], r.get("week_progress_total") if r.get("week_progress_total") is not None else "?", suffix)
+    else:
+        weekly = "<div class='card'>本周进度：接口未提供逐日明细</div>"
 
-    month_block = ("<div class='card'>活跃地图（本月）：本月已记录 %d 天，累计 %d 天</div>" % (
-        len(r.get("checkin_dates_this_month") or []), r.get("checkin_dates_total") or 0))
+    month_days = len(r.get("checkin_dates_this_month") or [])
+    total_days = r.get("checkin_dates_total")
+    if total_days is None:
+        month_block = "<div class='card'>活跃地图（本月）：本月已记录 %d 天，累计天数接口未提供</div>" % month_days
+    else:
+        month_block = "<div class='card'>活跃地图（本月）：本月已记录 %d 天，累计 %d 天</div>" % (month_days, total_days)
 
     act_block = ("<div class='card'>本期活动：%s（%s / 第%s期）[%s]<br>"
                  "周期：%s ~ %s" % (
@@ -2745,6 +2915,13 @@ def render_html(report, checkin_result=None):
         est = act.get("full_attendance_estimate")
         act_block += "<br>活动剩余：%d 天；若全勤预计再得 %s 分" % (
             act["remaining_days"], est if est is not None else "—")
+    elapsed = act.get("elapsed_days")
+    gap = act.get("record_gap")
+    if elapsed is not None and gap is not None:
+        act_block += "<br>活动期已过 %d 天，已记录 %s 天%s" % (
+            elapsed,
+            _esc(r.get("cumulative_days") if r.get("cumulative_days") is not None else "—"),
+            ("，缺记 %d 天" % gap) if gap else "，无缺记")
     act_block += "</div>"
 
     claim_block = "<div class='card'>领取状态：%s" % _esc(claim.get("claim_button_text") or "—")
@@ -2796,6 +2973,10 @@ def render_html(report, checkin_result=None):
             tparts.append("可领积分：%s 分" % _esc(tr["reward_credit"]))
         if tr.get("energy") is not None:
             tparts.append("能量余额：%s" % _esc(tr["energy"]))
+        if tr.get("energy_cost_per_open") is not None:
+            tparts.append("开启 Buddy 盲盒需 %s 能量，当前 %s 能量" % (
+                _esc(tr["energy_cost_per_open"]),
+                _esc(tr.get("energy") if tr.get("energy") is not None else "—")))
         locs = tr.get("locations") or []
         if locs:
             tparts.append("可选地点：%s" % _esc("、".join(str(L.get("name")) for L in locs)))
@@ -2806,6 +2987,18 @@ def render_html(report, checkin_result=None):
             tparts.append("自动执行：<br>" + "<br>".join(_esc(x) for x in alog))
         if tparts:
             travel_block = "<div class='card'><b>派猫猫旅行</b><br>" + "<br>".join(tparts) + "</div>"
+
+    th = r.get("travel_history") or {}
+    history_block = ""
+    if th.get("available"):
+        history_block = ("<div class='card'><b>旅行积分账（独立池，不计入上方总积分余额）</b><br>"
+                         "累计旅行 %s 次，已领取 %s 次，未领取 %s 次<br>"
+                         "旅行累计获得 %s 积分%s<br>"
+                         "<span style='color:#9fb6d8'>说明：总积分余额仅统计签到积分（= 累计记录天数 × 每日积分），"
+                         "旅行奖励单独记账，故领取后余额不会即时变化。</span></div>" % (
+            _esc(th.get("trips")), _esc(th.get("claimed_trips")), _esc(th.get("unclaimed_trips")),
+            _esc(th.get("total_reward_credit")),
+            ("、%s 能量" % _esc(th.get("total_reward_energy"))) if th.get("total_reward_energy") else ""))
 
     remind = ""
     if r.get("remind_checkin"):
@@ -2861,6 +3054,7 @@ def render_html(report, checkin_result=None):
   %s
   %s
   %s
+  %s
   <div class="card"><b>连续奖励分档</b>（与官方页面一致 7/14/28 节点）</div>
   <table>
     <tr><th>节点</th><th>积分</th><th>能量</th><th>补登卡</th><th>抽奖</th><th>类型</th><th>状态</th></tr>
@@ -2868,13 +3062,13 @@ def render_html(report, checkin_result=None):
   </table>
   %s
   %s
-  <div class="foot">暂不支持：积分明细（流水）、兑换/抽奖条件——成长计划任务/进度/当前 Buddy 与派猫猫旅行均已通过只读 GET 接口展示；积分明细与兑换抽奖仍无可用只读接口。本助手仅做已验证字段的只读查询与本地展示，不编造数据。<br>版本 2.1.0 · 派猫猫旅行的「领取 / 派出」仅在显式加 --travel-auto 时执行，且派出前必查每日上限；除签到与旅行外不调用其他写接口。</div>
+  <div class="foot">暂不支持：兑换/抽奖条件（无可用只读接口）；签到积分的逐日流水（后端本期未返回 checkin_dates 明细，但旅行积分账已通过 records 接口完整统计）。本助手仅做已验证字段的只读查询与本地展示，不编造数据。<br>版本 3.2.0 · 派猫猫旅行的「领取 / 派出」仅在显式加 --travel-auto 时执行，且派出前必查每日上限；除签到与旅行外不调用其他写接口。</div>
 </div>
 </body>
 </html>
 """ % (
         _esc(ts), _esc(r.get("total_credits")), _esc(streak_days), today_cls, today_txt,
-        checkin_block, month_block, weekly, act_block, growth_block, travel_block,
+        checkin_block, month_block, weekly, act_block, growth_block, travel_block, history_block,
         tier_table, remind, claim_block,
     )
     return html
@@ -2949,6 +3143,12 @@ def build_toast_content(report, checkin_result=None):
         if tr.get("remaining_text"):
             t_detail += " · %s 后到达" % tr["remaining_text"]
         details.append(t_detail)
+
+    # 旅行积分独立池（累计）
+    th = report.get("travel_history") or {}
+    if th.get("available"):
+        details.append("旅行积分（独立池）累计 %s 分 · %s 次" % (
+            th.get("total_reward_credit"), th.get("trips")))
 
     return {
         "title": title,
@@ -3199,16 +3399,19 @@ def main():
     no_toast = "--no-toast" in args
     travel_auto_on = "--travel-auto" in args
     channel = _arg_value(args, "--channel") or "auto"
-    # --location N：指定派遣地点（1-4，对应咖啡馆/商场店铺/健身房/古镇客栈），缺省随机
+    # --location N：指定派遣地点（location id，来自 travel/config 的 locations[].id），
+    # 缺省随机。实测 5 个地点：1=咖啡馆 2=商场店铺 3=健身房 4=古镇客栈 11=职场的朋友演播厅。
     location_id = None
     for idx, arg in enumerate(args):
         if arg == "--location" and idx + 1 < len(args):
             try:
                 location_id = int(args[idx + 1])
             except ValueError:
-                sys.stderr.write("[travel] --location 需为整数（1-4），已忽略\n")
+                sys.stderr.write("[travel] --location 需为整数（地点 id），已忽略\n")
     no_push = "--no-push" in args
     push_config_path = _arg_value(args, "--push-config")
+    # 旅行历史（独立积分池统计）：默认开启，--no-travel-history 可关闭以减少请求
+    want_history = "--no-travel-history" not in args
 
     # ---- 只读探测 / 一次性配置（不改任何登录态）----
     if "--probe" in args:
@@ -3288,7 +3491,8 @@ def main():
             return 1
         growth = fetch_growth(domain, token)
         travel_raw, auto_log = collect_travel(token, travel_auto_on, location_id)
-        report = build_report(data, growth, travel_raw)
+        history = fetch_travel_history(token) if want_history else None
+        report = build_report(data, growth, travel_raw, history)
         if auto_log:
             report.setdefault("travel", {})
             report["travel"]["auto_log"] = auto_log
@@ -3319,7 +3523,8 @@ def main():
     data = body.get("data", {})
     growth = fetch_growth(domain, token)
     travel_raw, auto_log = collect_travel(token, travel_auto_on, location_id)
-    report = build_report(data, growth, travel_raw)
+    history = fetch_travel_history(token) if want_history else None
+    report = build_report(data, growth, travel_raw, history)
     if auto_log:
         report.setdefault("travel", {})
         report["travel"]["auto_log"] = auto_log

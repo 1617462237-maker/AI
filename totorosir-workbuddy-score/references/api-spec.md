@@ -41,11 +41,13 @@ Content-Type: application/json
 
 | 方法 | 路径 | 用途 | 关键返回字段 | 备注 |
 |---|---|---|---|---|
-| POST | `/v2/billing/meter/checkin-activity-status` | 状态查询（只读） | `total_credits`、`streak_days`、`today_checked_in`、`checkin_dates`、`week_progress` / `week_checkin_days`、`theme_name` / `season` / `activity_name` / `start_time` / `end_time`、`claim_button_text` / `action_button`、`daily_credit`、`today_credit`、`is_streak_day`、`next_streak_day`、`streak_bonus_days`、`streak_bonus_credit`、`active` | 主查询接口 |
+| POST | `/v2/billing/meter/checkin-activity-status` | 状态查询（只读） | **有效**：`total_credits`、`cumulative_days`、`streak_days`、`today_checked_in`、`daily_credit`、`today_credit`、`theme_name` / `season` / `activity_name` / `start_time` / `end_time`、`claim_button_text` / `action_button`、`active`；**已停用**：`checkin_dates`（恒空数组）、`week_progress`（恒全 false）、`week_checkin_days`（恒 0）、`streak_bonus_days` / `streak_bonus_credit`（恒 0）、`next_streak_day`（恒 0） | 主查询接口 |
 | GET | `/v2/activity/growth/tasks` | 成长任务列表（只读） | `data.tasks[]`：`title` / `reward_credit` / `status` | 无需 Turing Shield 设备指纹 |
 | GET | `/v2/activity/growth/profile` | 成长进度（只读） | `data`：`level` / `completed` / `total` | 无需 Turing Shield 设备指纹 |
 | GET | `/v2/activity/growth/buddy/info` | 当前 Buddy（只读） | `data.buddy`：`name` / `rarity` | 无需 Turing Shield 设备指纹 |
 | POST | `/v2/billing/meter/daily-checkin` | 自动签到（写） | `code 0` 成功 / `code 10001`「今天已签到」 | 幂等，已验证 |
+
+> **2026-12-29 实测校准**：上表「已停用」字段是第 10 期后端变更所致，不是脚本解析 bug。脚本已改为：累计天数取 `cumulative_days`；`week_progress` 无有效值时不展示本周进度（标注「接口未提供」）；`streak_bonus_*` 为 0 时标注「接口未提供」而非谎报 0 分。
 
 派猫猫旅行接口族见**第 6 节**（域名与路径规则不同，单独列出）。
 
@@ -57,17 +59,18 @@ Content-Type: application/json
 
 `fetch_status` → `build_report` 解析的字段：
 
-- `total_credits`：积分余额（总积分）。
-- `streak_days`：连续登录天数。
+- `total_credits`：积分余额（总积分）。**仅含签到积分**，= `cumulative_days` × `daily_credit`。
+- `cumulative_days`：累计记录天数（**真值来源**）。
+- `streak_days`：连续登录天数（实测有效，与 `cumulative_days` 同为 84）。
 - `today_checked_in`：今日是否记录（完成一次对话即记 1 天登录）。
-- `checkin_dates`：历史已记录日期列表（ISO 字符串）；脚本筛出本月部分作为活跃地图。
-- `week_progress`：本周 7 天布尔数组；`week_checkin_days` 为补充。
+- `checkin_dates`：历史已记录日期列表。**后端第 10 期起恒返回空数组**，仅在有值时用于展示逐日明细。
+- `week_progress` / `week_checkin_days`：本周进度。**后端第 10 期起恒为全 false / 0**，此时播报标注「接口未提供逐日明细」，不谎报 0/7。
 - `theme_name` / `season` / `activity_name` / `start_time` / `end_time` / `active`：本期活动信息。
 - `claim_button_text` / `action_button`：领取状态文案与活动入口（`action_button.show` / `text` / `action` URL）。
 - `daily_credit` / `today_credit`：每日可得 / 今日可得积分。
-- `is_streak_day` / `next_streak_day` / `streak_bonus_*`：连续奖励节点与累计奖励。
+- `is_streak_day` / `next_streak_day` / `streak_bonus_*`：连续奖励节点与累计奖励。**后端本期 `next_streak_day` 恒 0、`streak_bonus_*` 恒 0**，脚本据此标注「接口未提供」。
 
-**本地衍生洞察**（脚本计算，非接口直接返回）：活动状态（未开始 / 进行中 / 已结束）、剩余天数、全勤预估、连续里程碑缺口、本周满勤缺口、下一档连续奖励缺口、记录催办（`remind_checkin = not today_checked_in`）。
+**本地衍生洞察**（脚本计算，非接口直接返回）：活动状态（未开始 / 进行中 / 已结束）、剩余天数、**已过天数**、**缺记天数**（`elapsed_days - cumulative_days`，即可用补登卡数）、全勤预估、连续里程碑缺口、本周满勤缺口、下一档连续奖励缺口、记录催办（`remind_checkin = not today_checked_in`）。
 
 ---
 
@@ -99,7 +102,7 @@ Content-Type: application/json
 | GET | `/activity/growth/buddy/travel/config` | 地点配置（只读） | `locations[]{id,code,name,description,duration_hours_min,duration_hours_max,reward_credit_min,reward_credit_max,sort}` |
 | GET | `/activity/growth/energy` | 能量余额（只读） | `balance` / `total_consumed` / `total_earned` |
 | GET | `/activity/growth/buddy/quota` | Buddy 开启配额（只读） | `affordable` / `balance` / `cost_per_open` / `max_open_count` |
-| GET | `/activity/growth/buddy/travel/records` | 旅行历史（只读） | `records[]`、`total`、`total_page`（实测可用，当前未启用） |
+| GET | `/activity/growth/buddy/travel/records` | 旅行历史（只读） | `records[]`（`record_id` / `location{id,code,name}` / `depart_at` / `arrive_at` / `claimed_at` / `travel_date` / `reward_credit` / `reward_energy` / `letter`）、`total`、`total_page`；**支持分页 `?page=N&page_size=50`** | 2026-12-29 已启用，用于统计旅行积分独立池 |
 | POST | `/activity/growth/buddy/travel/depart` | **派出（写）** | `state` / `record_id` / `location` / `arrive_at` / `daily_limit_reached` |
 | POST | `/activity/growth/buddy/travel/claim` | **领取（写）** | `state`（领取后为 `idle`）/ `reward_credit` / `letter` |
 
@@ -117,7 +120,7 @@ Content-Type: application/json
 - **每日上限**：`daily_limit_reached` 为 `true` 时不可再派遣（实测约每天 1 次，次日自动恢复）。
 - **能量与旅行无关**：`energy.balance` 与 `quota.cost_per_open`（=10）用于「开启 Buddy 盲盒」，**旅行派遣不消耗能量**。
 
-### 6.4 地点配置（实测 4 个地点）
+### 6.4 地点配置（2026-12-29 实测 5 个地点）
 
 | id | code | 名称 | 时长 | 积分 |
 |---|---|---|---|---|
@@ -125,10 +128,22 @@ Content-Type: application/json
 | 2 | `mall` | 商场店铺 | 1-4 小时（随机） | 5-10（随机） |
 | 3 | `gym` | 健身房 | 1-4 小时（随机） | 5-10（随机） |
 | 4 | `ancient_town` | 古镇客栈 | 1-4 小时（随机） | 5-10（随机） |
+| 11 | `zhichang_pengyou_v2` | 职场的朋友演播厅 | 1-4 小时（随机） | 5-10（随机） |
 
-**四个地点的时长与积分区间完全相同，收益无差异**——随机选择即可，无需策略择优。脚本通过 `--location N` 支持指定，缺省随机。
+**五个地点的时长与积分区间完全相同，收益无差异**——随机选择即可，无需策略择优。脚本通过 `--location N` 支持指定（`N` 为上表 id），缺省随机。
 
-### 6.5 字段映射（`parse_travel`）
+### 6.5 旅行积分是独立池（2026-12-29 实测定论）
+
+全量拉取 `travel/records` 汇总 `reward_credit` 后实测：
+
+| 账本 | 数值 | 关系 |
+|---|---|---|
+| 总积分余额 `total_credits` | 8400 | = `cumulative_days` 84 × `daily_credit` 100，**分毫不差** |
+| 旅行累计积分（`records[].reward_credit` 汇总） | 385（49 次旅行） | **不计入** `total_credits` |
+
+**结论**：领取旅行奖励后总积分余额**不会**变化，这是两本独立账的正常口径，**不是后端记账延迟**。播报必须分开呈现，禁止含糊其辞。
+
+### 6.6 字段映射（`parse_travel`）
 
 | 原始字段 | 归一化字段 | 说明 |
 |---|---|---|
@@ -138,11 +153,13 @@ Content-Type: application/json
 | `reward_credit` | `reward_credit` | 可领积分（`arrived` 时有值） |
 | `daily_limit_reached` | `daily_limit_reached` | 今日派遣是否达上限 |
 | `energy.balance` | `energy` | 能量余额 |
+| `quota.cost_per_open` / `quota.affordable` / `quota.max_open_count` | `energy_cost_per_open` / `buddy_open_affordable` / `buddy_open_max_count` | 开启 Buddy 盲盒的能量门槛（与旅行派遣无关，派遣不消耗能量） |
 | `config.locations[]` | `locations[]` | 可选地点列表（id / code / name / 时长与积分上下限） |
+| `records[]`（travel/records 全量分页） | `travel_history.*` | 旅行次数 / 已领未领次数 / 旅行累计积分 / 累计能量 |
 
 `available = True` 当 status 或 locations 任一非空。字段缺失填 `None`，**绝不编造**。
 
-### 6.6 全自动闭环逻辑（`travel_auto`，先领后派）
+### 6.7 全自动闭环逻辑（`travel_auto`，先领后派）
 
 ```
 1. GET status  → 取 state 与 daily_limit_reached
@@ -158,7 +175,7 @@ Content-Type: application/json
 - 派出前必查 `daily_limit_reached`，达上限绝不发写请求。
 - 领取是纯收益操作，但同样只在 `--travel-auto` 下触发。
 
-### 6.7 报文示例（已脱敏，实测抓包）
+### 6.8 报文示例（已脱敏，实测抓包）
 
 派出：
 ```
@@ -189,7 +206,8 @@ POST /activity/growth/buddy/travel/claim
 | 14 天 | +100 | +4 | +1 | +1 | 累计发放 | 脚本推断·待校准 ⚠️ |
 | 28 天 | +150 | +5 | +1 | +1 | 主动兑换 | 官方页面 tooltip ✓ |
 
-- 接口仅返回「下一次连续奖励节点天数」`next_streak_day` 与「连续奖励累计积分」`streak_bonus_credit`；分档表为脚本内置映射，用于本地化呈现各档奖励与下一档缺口。
+- 接口原本返回「下一次连续奖励节点天数」`next_streak_day` 与「连续奖励累计积分」`streak_bonus_credit`；分档表为脚本内置映射，用于本地化呈现各档奖励与下一档缺口。
+- **2026-12-29 实测：这两个字段后端已停用**（`next_streak_day` 恒 0、`streak_bonus_credit` / `streak_bonus_days` 恒 0）。脚本改为：用有效的 `streak_days` 与内置分档表推导「下一档 / 已超最高档」；连续奖励累计积分拿不到时**如实标注「接口未提供」**，绝不显示为「累计 0 分」。
 - **14 天节点为脚本推断**（截图未截到 tooltip）。有官方数值发我，直接改 `STREAK_TIERS`（仅改数据，不动逻辑）。
 
 ---
