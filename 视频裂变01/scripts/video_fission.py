@@ -769,13 +769,18 @@ def assign_names(inputs: list[Path], name_mode: str, drama_name: str | None,
     dmap = drama_map or {}
 
     if name_style == "fprefix":
-        # 每条源各自保留「类型+剧名」（f-编号丢弃），编号从 01 独立开始（drama_map 可覆盖保留段）
+        # 每条源保留「类型+剧名」（f-编号丢弃）；同保留段的多条源共用一条编号序列，
+        # 按顺序接着编，避免不同源撞出同一个文件名互相覆盖（2026-12-29 用户定）
+        keep_offsets: dict[str, int] = {}
         for src in inputs:
             keep = strip_keep_prefix(dmap.get(src.name) or dmap.get(src.stem)
                                      or extract_keep_prefix(src.name))
             if not keep:
                 keep = normalize_name(drama_name or src.stem)
-            names[str(src)] = (normalize_name(keep), 0)
+            keep = normalize_name(keep)
+            off = keep_offsets.get(keep, 0)
+            names[str(src)] = (keep, off)
+            keep_offsets[keep] = off + count
         return names
 
     if name_mode == "drama":
