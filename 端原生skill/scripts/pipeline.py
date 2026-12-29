@@ -196,6 +196,10 @@ def phase_finish(tasks, path, log, budget, root, sub_dir=False, workers=1):
         if (t.get("finish") or {}).get("nums_ok") or not (t.get("crop") or {}).get("ok"):
             continue
         d, hf = ec_api.task_detail(t["taskId"])
+        # 必须等任务 success 才收尾（2026-12-29 踩坑）：任务 running 时 outputs 会陆续追加，
+        # 提前收尾只入库当时那几条，后面的输出全成孤儿（实测 40 条只入库 6 / 20 条）。
+        if d.get("status") != "success":
+            continue
         outs = [o for o in (hf.get("outputs") or []) if o.get("outputId")]
         if not outs:
             continue

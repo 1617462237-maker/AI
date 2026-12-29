@@ -62,7 +62,14 @@ def clean_name(s):
 
 
 def detect_lang(title, lang_raw=None):
-    """飞书「原语言」优先；没有就按剧名判（葡语优先于西语，葡语有 ã/õ/ç 强特征）"""
+    """语种判定：**剧名文字特征优先**（飞书「原语言」经常标错，2026-12-28 实测有泰剧被标西语）。
+    泰文字符 → th；葡语强特征(ã/õ/ç) → pt；再看飞书标注；最后按西语词特征 → es，否则 en。"""
+    t = title or ""
+    if re.search(r"[\u0e00-\u0e7f]", t):
+        return "th"
+    low = " " + t.lower() + " "
+    if any(k in low for k in PT_HINT):
+        return "pt"
     for l in (lang_raw or []):
         s = str(l)
         if "葡" in s:
@@ -75,10 +82,7 @@ def detect_lang(title, lang_raw=None):
             return "th"
         if "印尼" in s:
             return "id"
-    t = " " + (title or "").lower() + " "
-    if any(k in t for k in PT_HINT):
-        return "pt"
-    if any(k in t for k in ES_HINT):
+    if any(k in low for k in ES_HINT):
         return "es"
     return "en"
 
