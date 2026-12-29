@@ -1,0 +1,215 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+把素材消耗监测跑出来的「新起量」剧回填到飞书《漫剧分销每日剧目》的「每日端原生剧目」表。
+
+口径（2026-12-29 用户定）：
+- 表：base AEyqbPw70aJgyEsTpk4cKRjYnqI / table tblBgTEzArMeAFQY（wiki 里的「每日端原生剧目」）
+- 每条新增一行：剧目新增时间 = 起量日；原剧名 = 完整剧名；备注 = "重新剪辑，$<起量当天消耗>"
+- 其余列不填
+- 判重：全表搜完整剧名，只要有一行同剧名且备注非空 -> 跳过（其他人已标过重复）
+- 同剧名已有同日期行 -> 跳过
+
+用法：
+  python scripts/feishu_backfill.py              # 预览，不写
+  python scripts/feishu_backfill.py --apply      # 真写
+  python scripts/feishu_backfill.py --date 2026-12-29   # 指定日期（默认快照最新日）
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+SKILL_DIR = os.path.dirname(SCRIPTS)
+sys.path.insert(0, SCRIPTS)
+
+import spend_monitor as sm
+
+BASE = "AEyqbPw70aJgyEsTpk4cKRjYnqI"
+TABLE = "tblBgTEzArMeAFQY"
+SNAP_DIR = os.path.join(sm.STORE, "snapshots")
+TMP_DIR = os.path.join(SKILL_DIR, "tmp")
+
+
+def find_node():
+    import shutil
+    p = shutil.which("node")
+    if p:
+        return p
+    base = r"C:\Users\HP\.workbuddy\binaries\node\versions"
+    if os.path.isdir(base):
+        for d in sorted(os.listdir(base)):
+            exe = os.path.join(base, d, "node.exe")
+            if os.path.exists(exe):
+                return exe
+    raise RuntimeError("找不到 node.exe")
+
+
+NODE = find_node()
+LARK_RUN = r"C:\Users\HP\.workbuddy\binaries\node\cli-connector-packages\node_modules\@larksuite\cli\scripts\run.js"
+
+
+def lark(*args):
+    cmd = [NODE, LARK_RUN] + list(args) + ["--as", "user"]
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", cwd=SKILL_DIR)
+    if r.returncode != 0:
+        raise RuntimeError("lark-cli 失败: %s\n%s\n%s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {"raw": r.stdout}
+
+
+def load_records():
+    os.makedirs(TMP_DIR, exist_ok=True)
+    out = lark("base", "+record-list", "--base-token", BASE, "--table-id", TABLE,
+               "--format", "ndjson", "--output", "./tmp/endt_all.ndjson",
+               "--overwrite")
+    path = os.path.join(TMP_DIR, "endt_all.ndjson")
+    if out.get("ok") is False or not os.path.exists(path):
+        raise RuntimeError("读表失败: %s" % json.dumps(out, ensure_ascii=False)[:800])
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def norm(s):
+    s = (s or "").strip().lower()
+    for a, b in (("：", ":"), ("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"'),
+                 ("–", "-"), ("—", "-")):
+        s = s.replace(a, b)
+    return s
+
+
+def load_rising(target_date):
+    """从最新快照重算「新起量」：首达 >= $0.1 的日子落在 target_date 或前一天。"""
+    snaps = sorted(f for f in os.listdir(SNAP_DIR) if f.endswith(".json"))
+    if not snaps:
+        raise RuntimeError("没有快照，先跑 scripts/spend_monitor.py")
+    with open(os.path.join(SNAP_DIR, snaps[-1]), encoding="utf-8") as f:
+        snap = json.load(f)
+    rows = snap["rows"]
+    agg = sm.agg_by_drama(rows)
+    days = sorted({r["day"] for r in rows})
+    t = target_date
+    window = {t.isoformat(), (t - dt.timedelta(days=1)).isoformat()}
+    out = []
+    for drama, info in agg.items():
+        dd = info["days"]
+        first_hit = next((d for d in days if dd.get(d, 0) >= 0.1), None)
+        if first_hit in window:
+            out.append({
+                "drama": drama,
+                "first_day": first_hit,
+                "first_spend": round(dd[first_hit], 2),
+                "fmt": info["fmt"],
+                "videos": info["videos"],
+            })
+    out.sort(key=lambda x: -x["first_spend"])
+    return out
+
+
+def build_plan(rising, table_rows):
+    """逐条判：新增 / 跳过。返回 (to_create, skipped)"""
+    idx = {}
+    for r in table_rows:
+        idx.setdefault(norm(r.get("原剧名")), []).append(r)
+
+    to_create, skipped = [], []
+    for c in rising:
+        key = norm(c["drama"])
+        same = idx.get(key, [])
+        noted = [r for r in same if (r.get("备注") or "").strip()]
+        if noted:
+            skipped.append((c, "重复：表内已有备注「%s」（%s）" %
+                            (noted[0]["备注"].strip(), (noted[0].get("剧目新增时间") or "")[:10])))
+            continue
+        same_day = [r for r in same if (r.get("剧目新增时间") or "")[:10] == c["first_day"]]
+        if same_day:
+            skipped.append((c, "重复：表内已有同日期未备注行 %s" % same_day[0]["record_id"]))
+            continue
+        to_create.append({
+            "剧目新增时间": c["first_day"] + "T00:00:00+08:00",
+            "原剧名": c["drama"],
+            "备注": "重新剪辑，$%.2f" % c["first_spend"],
+            "_date": c["first_day"],
+            "_spend": c["first_spend"],
+        })
+    return to_create, skipped
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--date", help="监测日期 YYYY-MM-DD，默认快照最新日")
+    ap.add_argument("--apply", action="store_true", help="真写（默认只预览）")
+    args = ap.parse_args()
+
+    snap_day = args.date or sorted(
+        f for f in os.listdir(SNAP_DIR) if f.endswith(".json"))[-1][:-5]
+    target = dt.date.fromisoformat(snap_day)
+
+    print("监测日:", target, " 快照:", snap_day)
+    rising = load_rising(target)
+    print("\n【监测新起量】%d 部：" % len(rising))
+    for c in rising:
+        print("  %s | 起量日 %s | 当天消耗 $%.2f | %d 条" %
+              (c["drama"], c["first_day"], c["first_spend"], c["videos"]))
+
+    table_rows = load_records()
+    print("\n表内记录数:", len(table_rows))
+    to_create, skipped = build_plan(rising, table_rows)
+
+    print("\n【待新增】%d 条：" % len(to_create))
+    for c in to_create:
+        print("  日期=%s | 原剧名=%s | 备注=%s" % (c["_date"], c["原剧名"], c["备注"]))
+    print("\n【跳过】%d 条：" % len(skipped))
+    for c, why in skipped:
+        print("  %s  -> %s" % (c["drama"], why))
+
+    if not args.apply or not to_create:
+        print("\n（预览模式，未写入；加 --apply 才真写）")
+        return
+
+    payload = {"create_records": [{
+        "剧目新增时间": c["剧目新增时间"],
+        "原剧名": c["原剧名"],
+        "备注": c["备注"],
+    } for c in to_create]}
+    pfile = os.path.join(TMP_DIR, "create_payload.json")
+    with open(pfile, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=1)
+
+    res = lark("base", "+record-batch-create", "--base-token", BASE,
+               "--table-id", TABLE, "--json", "@./tmp/create_payload.json")
+    print("\n写入结果:", json.dumps(res, ensure_ascii=False)[:1500])
+    if not res.get("ok"):
+        raise SystemExit("写入失败")
+
+    # 回读验证
+    after = load_records()
+    print("\n【回读验证】:")
+    ok = 0
+    for c in to_create:
+        hits = [r for r in after
+                if norm(r.get("原剧名")) == norm(c["原剧名"])
+                and (r.get("剧目新增时间") or "")[:10] == c["_date"]
+                and (r.get("备注") or "").strip() == c["备注"]]
+        if hits:
+            ok += 1
+            print("  OK  %s | %s | %s | %s" %
+                  (c["_date"], c["原剧名"], c["备注"], hits[0]["record_id"]))
+        else:
+            print("  FAIL %s | %s" % (c["_date"], c["原剧名"]))
+    print("  验证通过 %d/%d" % (ok, len(to_create)))
+
+
+if __name__ == "__main__":
+    main()
