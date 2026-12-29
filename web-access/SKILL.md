@@ -45,7 +45,8 @@ node "${CLAUDE_SKILL_DIR}/scripts/check-deps.mjs"
 本机 Chrome 159 / Edge 159 的 `chrome://inspect#remote-debugging` 页面上**没有**「Allow remote debugging for this browser instance」选项，toggle 路线不可用。改用独立调试实例：
 
 ```bash
-"/c/Program Files/Google/Chrome/Application/chrome.exe" --remote-debugging-port=9222 \
+# 必须用 cmd /c start 分离启动，否则 bash 后台任务结束时会把整个进程树带走
+cmd //c start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 \
   --user-data-dir="C:\Users\HP\.workbuddy\cdp-profile" --no-first-run --no-default-browser-check about:blank
 ```
 
