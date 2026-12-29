@@ -112,7 +112,39 @@ def extract_keep_prefix(filename: str) -> str:
     cut = len(parts)
     while cut > 2 and _META_SEG_RE.fullmatch(parts[cut - 1]):
         cut -= 1
-    return normalize_name("-".join(parts[:cut]))
+    keep = strip_type_segment("-".join(parts[:cut]))
+    return normalize_name(keep_cn_drama(keep))
+
+
+# 2026-12-29 用户定：保留段只留中文剧名，前面的类型段一律不要
+_TYPE_SEG_RE = re.compile(r"^(?:原片|短切|标题|切片（[^）]*）|切片|长切|混剪)$")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def strip_type_segment(text: str) -> str:
+    """去掉保留段最前面的类型段（原片/短切/标题/切片（xxx）…）。
+
+    例：切片（结构）-玫瑰与子弹 -> 玫瑰与子弹
+    """
+    parts = [p for p in text.split("-") if p.strip()]
+    if len(parts) > 1 and _TYPE_SEG_RE.match(parts[0].strip()):
+        return "-".join(parts[1:])
+    return text
+
+
+def keep_cn_drama(text: str) -> str:
+    """只留中文剧名段：遇到第一个不含中文的纯外文段就截断。
+
+    例：玫瑰与子弹-I Married the Mafia Boss to Escape -> 玫瑰与子弹
+    没有中文时原样返回（如 drama / 印尼素材1217）。
+    """
+    parts = [p for p in text.split("-") if p.strip()]
+    out: list[str] = []
+    for p in parts:
+        if out and not _CJK_RE.search(p):
+            break
+        out.append(p)
+    return "-".join(out) or text
 
 
 def build_fprefix_stem(keep: str, date_tag: str, idx: int = 1,
