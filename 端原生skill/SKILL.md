@@ -230,6 +230,7 @@ post_adint_push {
 | 已裁剪（clips 落库）但任务仍 `awaiting_review`、outputs 空 | 「批量裁剪」落库了但 clip 没提交。回任务页点一次「开始剪辑」；若弹朝向提示先按上一条处理。**别重复裁剪** |
 | 条数比 40 少 | 正常：60 秒下限 + 素材长度筛出来的。**时长参数定死不许调**，有多少出多少（见五章第 7 条） |
 | 条数只有 6、20 条这种异常少，但任务 `success` + outputs 明明 40 条 | **提前收尾**：任务还在 `running` 时 outputs 是陆续追加的，早收尾只入库了当时那几条。修法：`finish` 清空后重跑收尾（`outputs_save` 全传 40 个会把缺的补建，`push_missing` 按号补推）。`pipeline.phase_finish` 已加 `status=="success"` 硬门槛（2026-12-29） |
+| 收工核对还在手搓一次性命令 | 用 `scripts/verify_batch.py --tasks ... --root ... --date ...`，不合格退 1；批循环用 `scripts/run_batch.py`，别再复制 `watch_x.py` |
 | 后台守候进程中途消失 | 驱动被杀/会话切换。重跑 `pipeline.py --phase status` 扫全量，再按缺的那一步补跑；**别整批重跑**（会重推重编号）。收尾幂等：按编号补推 |
 | 片尾值算错（各剧 tail 都一样/像别的剧的） | 测片尾的缓存文件**必须带 materialId**（`src/m<materialId>.mp4`）。用 `p01.mp4` 这种序号名会串剧——序号在不同批次里指向不同素材 |
 | 重剪行飞书填不上/筛不到 | 重剪行是**截短剧名**，`find_record` 要精确+包含取并集再按备注过滤（2026-12-28 已修）。另外重剪任务必须补「语言」列，值复制同剧原始行 |
@@ -261,8 +262,11 @@ post_adint_push {
    - 「开始剪辑」**只点一次**；点完仍 `awaiting_review` 就查是不是弹了朝向提示，别连点（连点出副本）。
 6. 等平台把**分析队列跑空**（`--phase status` 可看；分析没清空就收尾会一直 `pending / 0%`）。
 7. **收尾阶段**：`python scripts/pipeline.py --tasks tasks_x.json --phase finish --budget 900 --root "/海外漫剧/端原生原片/<供应商>/<日期>AI/"`
-   → outputs_save（一次全传）→ 强制命名 1..N → 飞书三列 → 按号补推 → 核对。
-8. 核对：每剧目录文件数 = 输出数、编号 1..N 连续、无 ` (2)`、无下划线；飞书三列回读一致；按十汇报。
+   → outputs_save（一次全传）→ 强制命名 1..N → 飞书三列（重剪再加语言）→ 按号补推 → 核对。
+   - **硬门槛：任务 `status=success` 才收尾**；入库条数必须等于平台输出条数，少了保持 `nums_ok=False` 让下一轮补。
+   - 整批循环用 `python scripts/run_batch.py --tasks tasks_x.json --root ...`（自跑 crop+finish 到完成）。
+8. 核对：`python scripts/verify_batch.py --tasks tasks_x.json --root "/海外漫剧/端原生原片/<供应商>/<日期>AI/" --date <YYMMDD>`
+   → 逐剧打印文件数/编号连续/副本/下划线，并和入库记录对账；**退出码 0 才算这批合格**。
    - **条数不足不是故障**：按实际条数交付，报告写明「N 条（可筛上限）」，**不许调时长去凑 40**。
    - 出现 ` (2)` 副本（extra>0）→ 先报告、列清副本文件名，**等用户决定删留**，不自动删。
 9. **搁置（用户说「搁置/先不动」）**：任务表该条打 `hold=true` + `hold_reason`，守候脚本的完成计数**排除 hold**
@@ -359,6 +363,8 @@ python scripts/scan_feishu.py --watch 7200 --interval 600
 | `scripts/static_tail.py` | 测片尾静帧 T |
 | `scripts/check_aspect.py` | **朝向体检**：建任务前查素材宽高，横屏剧标 `hold` 跳过（平台会拦「模板与原片朝向不一致」） |
 | `scripts/prep_batch.py` | **批前准备（固化版）**：pending.json → 定位素材 → 朝向体检 → 测片尾 → 建任务。以后别再复制 `batch_x.py`：`python scripts/prep_batch.py --pending pending.json --out tasks_x.json --create` |
+| `scripts/run_batch.py` | **批循环（固化版）**：循环跑「裁剪→收尾」直到这批全完成，断点续跑、幂等。以后别再复制 `watch_x.py`：`python scripts/run_batch.py --tasks tasks_x.json --root "/海外漫剧/端原生原片/网眼/261229AI/"` |
+| `scripts/verify_batch.py` | **交付核对（固化版）**：逐剧核对目录文件数、编号连续、有无 ` (2)` 副本/下划线，并与入库条数对账；不合格退 1。收工前必跑 |
 | `scripts/push_ledger.py` | 推送台账（单版本，无国内/国外字段） |
 
 - 任务表（tasks_x.json）每条：`i, title, taskName, taskId, dirName, tail, tail_static, mids, lang, crop, out_mids, out_names, finish`。

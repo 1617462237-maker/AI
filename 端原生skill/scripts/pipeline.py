@@ -168,8 +168,16 @@ def _one_finish(t, root, sub_dir, records, path, tasks, log):
         log("飞书找不到%s记录：%s" % ("「重新剪辑」" if t.get("recut") else "", t["title"][:26]))
     nums, cnt, extra = ec_api.push_missing(mids, names, root, t["dirName"] if sub_dir else None, log=log)
     ok = nums >= set(range(1, len(mids) + 1)) and extra == 0
+    # 入库条数必须等于平台输出条数（2026-12-29 加）：少了说明有条没入库，不能算完成，
+    # 保持 nums_ok=False → 下一轮会重跑收尾（save_outputs 全传补建 + push_missing 按号补推）。
+    raw = [o for o in ((_hf.get("outputs") or [])) if o.get("outputId")]
+    total = len(raw)
+    if total and len(mids) < total:
+        ok = False
+        log("入库 %d 条 < 平台输出 %d 条，需补跑：%s" % (len(mids), total, t["title"][:24]))
     update_task(path, tasks, t, finish={"title": t["title"], "saved": len(mids), "folder": cnt,
-                                       "uniq": len(nums), "extra": extra, "nums_ok": ok})
+                                       "uniq": len(nums), "extra": extra, "nums_ok": ok,
+                                       "platform_outputs": total})
     # 推送台账（每部一行，便于事后核查，不依赖内存）
     try:
         with open(os.path.join(os.path.dirname(path), "push_ledger.jsonl"), "a", encoding="utf-8") as f:
