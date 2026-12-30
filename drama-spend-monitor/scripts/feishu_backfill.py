@@ -145,15 +145,15 @@ def load_rising(target_date):
 
 
 def build_remark(c):
-    """备注（2026-12-30 用户最终定：template/2 = 原片，template/1 = 剪辑素材）。
+    """备注（2026-12-30 用户最终定：template/1 = 原片，template/2 = 剪辑素材）。
 
     统一格式：`重新剪辑，原片，$X，（剪辑素材）$Y`
-    X = 当天 template/2（原片报表）剧级消耗，Y = 当天 template/1（剪辑素材报表）剧级消耗；
+    X = 当天 template/1（原片报表）剧级消耗，Y = 当天 template/2（剪辑素材报表）剧级消耗；
     某源当天没数据显示 $0.00（不是猜，是报表里确实没有）。
     多账号时补一句「主投 <账号>」，让「消耗账号」只填最高那条也不丢信息。
     """
     s = "重新剪辑，原片，$%.2f，（剪辑素材）$%.2f" % (
-        c.get("fis_spend") or 0.0, c.get("raw_spend") or 0.0)
+        c.get("raw_spend") or 0.0, c.get("fis_spend") or 0.0)
     if (c.get("n_acct") or 0) > 1 and c.get("all_acct"):
         others = [n for n, sp in c["all_acct"] if n != c.get("acct")]
         if others:
