@@ -93,8 +93,41 @@ def norm(s):
     return s
 
 
+def normalize_acct(text):
+    """账号列只允许「账号名 空格 id」一种写法。返回去掉多余空格的规范值或 None。"""
+    t = " ".join((text or "").split())
+    if not t:
+        return None
+    return t
+
+
+def best_account(per_acct):
+    """从 {(acct_id, acct_name): spend} 里挑出该作为「消耗账号」的唯一一条。
+
+    用户口径（2026-12-30）：同一部剧被多个账号投过，**只填消耗最高的那个**，不并列、不重复。
+    账号身份以**账号名**为准（同一账号偶尔会带不同 advertiser_id，按名字合并），
+    合并后取消耗最高的那条 id 作为写法，避免同一账号写成两行。
+    """
+    if not per_acct:
+        return None, 0.0, 0
+    by_name = {}
+    for (aid, anm), sp in per_acct.items():
+        nm = (anm or "").strip()
+        key = nm or ("id:" + str(aid))
+        cur = by_name.get(key)
+        if cur is None or sp > cur[0]:
+            by_name[key] = (sp, aid, nm)
+    name, (sp, aid, anm) = max(by_name.items(), key=lambda kv: kv[1][0])
+    return sm.acct_label(aid, anm), sp, len(by_name)
+
+
 def load_rising(target_date):
-    """从最新快照重算「新起量」：首达 >= $0.1 的日子落在 target_date 或前一天。
+    """从最新快照重算「新起量」：首达 >= $0.1 的日子**正好是 target_date**。
+
+    target_date 由默认值给出：快照里最后一个「已完整结束」的日期（最新一天还没跑完，
+    金额偏低会把起量延后一天，所以不认最新一天；一天里较早跑批时就是昨天）。
+    2026-12-30 用户纠正：不许用「最近 2 天内的历史达标日」当新起量——那会把几天前
+    已经登记过的剧反复写成起量，金额还是老那天的（历史重复行的根因）。
 
     返回带 source（raw=端原生短剧级 / fission=裂变素材榜）和 acct（消耗最高的账号）的清单。
     """
@@ -115,20 +148,20 @@ def load_rising(target_date):
     agg = sm.agg_by_drama(rows, players)
     days = sorted({d for info in agg.values() for d in info["days"]})
     t = target_date
-    window = {t.isoformat(), (t - dt.timedelta(days=1)).isoformat()}
+    earn_day = t.isoformat()
     out = []
     for info in agg.values():
         dd = info["days"]
         first_hit = next((d for d in days if dd.get(d, 0) >= 0.1), None)
-        if first_hit in window:
+        if first_hit == earn_day:
             acct_map = info.get("acct", {}).get(first_hit) or \
                 info.get("acct", {}).get(max(dd, key=dd.get)) or {}
-            acct, acct_spend = sm.pick_account(acct_map)
+            acct, acct_spend, n_acct = best_account(acct_map)
             out.append({
                 "drama": info["drama"],
                 "first_day": first_hit,
                 "first_spend": round(dd[first_hit], 2),
-                # 分源金额（备注用）：裂变榜 vs 端原生短剧级
+                # 分源金额（备注用）：剪辑素材榜 vs 原片短剧级
                 "fis_spend": round((info.get("fis") or {}).get(first_hit, 0.0), 2),
                 "raw_spend": round((info.get("rpl") or {}).get(first_hit, 0.0), 2),
                 "fmt": info["fmt"],
@@ -136,9 +169,7 @@ def load_rising(target_date):
                 "source": info.get("source", "fission"),
                 "acct": acct,
                 "acct_spend": acct_spend,
-                "n_acct": len(acct_map),
-                "all_acct": sorted(((sm.acct_label(a, b), s) for (a, b), s in acct_map.items()),
-                                   key=lambda x: -x[1]),
+                "n_acct": n_acct,
             })
     out.sort(key=lambda x: -x["first_spend"])
     return out
@@ -150,15 +181,13 @@ def build_remark(c):
     统一格式：`重新剪辑，原片，$X，（剪辑素材）$Y`
     X = 当天 template/1（原片报表）剧级消耗，Y = 当天 template/2（剪辑素材报表）剧级消耗；
     某源当天没数据显示 $0.00（不是猜，是报表里确实没有）。
-    多账号时补一句「主投 <账号>」，让「消耗账号」只填最高那条也不丢信息。
+    多账号时补一句「另有 N 个账号也投过」——**不再把账号名写进备注**（2026-12-30 用户：
+    消耗账号别重复填写；账号列已经单独填了消耗最高的那个，备注里再写一遍就是重复）。
     """
     s = "重新剪辑，原片，$%.2f，（剪辑素材）$%.2f" % (
         c.get("raw_spend") or 0.0, c.get("fis_spend") or 0.0)
-    if (c.get("n_acct") or 0) > 1 and c.get("all_acct"):
-        others = [n for n, sp in c["all_acct"] if n != c.get("acct")]
-        if others:
-            s += "（主投 %s，另有 %d 个账号也投过）" % (
-                c.get("acct") or "-", len(others))
+    if (c.get("n_acct") or 0) > 1:
+        s += "（另有 %d 个账号也投过）" % ((c.get("n_acct") or 1) - 1)
     return s
 
 
@@ -222,6 +251,9 @@ def pick_cn_name(same_rows):
 def scan_missing(table_rows):
     """备注已写(重新剪辑等)但缺「语言 / 实际发布时间 / 中文剧名 / 消耗账号」的行，
     用同剧名其他记录补；只填空，绝不覆盖已有值。
+
+    2026-12-30 用户补充：同一部剧在表里有多行时，**只补日期最新的那一行**，
+    旧日期的行不再补值（旧行迟早要删，补了就是重复填写）。
     """
     out = []
     for r in table_rows:
@@ -229,6 +261,11 @@ def scan_missing(table_rows):
             continue
         others = [x for x in table_rows if x["record_id"] != r["record_id"]
                   and match_drama(x.get("原剧名"), r.get("原剧名"))]
+        # 同剧名（含自身）按日期倒序，只有最新那行才补
+        same_all = others + [r]
+        newest = max(same_all, key=lambda x: (x.get("剧目新增时间") or "", x["record_id"]))
+        if newest["record_id"] != r["record_id"]:
+            continue
         need = {}
         if not r.get("实际发布时间"):
             v = pick_publish_time(others)
@@ -256,12 +293,12 @@ def scan_missing(table_rows):
 
 
 def pick_account_text(same_rows):
-    """消耗账号：沿用表内同剧名最新一条已有值；查不到留空（监测报表里不按剧给账号，
-    短剧级那份才给，补历史行时不硬猜）。"""
-    cand = [r for r in same_rows if (r.get("消耗账号") or "").strip()]
+    """消耗账号：沿用表内同剧名最新一条已有值（只取一个，不拼接）；
+    查不到留空（监测报表里不按剧给账号，短剧级那份才给，补历史行时不硬猜）。"""
+    cand = [r for r in same_rows if normalize_acct(r.get("消耗账号"))]
     if not cand:
         return None
-    return _sorted_desc(cand)[0]["消耗账号"].strip() or None
+    return normalize_acct(_sorted_desc(cand)[0]["消耗账号"])
 
 
 def build_plan(rising, table_rows):
@@ -300,22 +337,85 @@ def build_plan(rising, table_rows):
             "_source": c.get("source"),
         }
         if c.get("acct"):
-            rec["消耗账号"] = c["acct"]       # 「账号名 id」，用户 2026-12-30 定
+            acct_used = {(r.get("消耗账号") or "").strip()
+                         for r in same if (r.get("消耗账号") or "").strip()}
+            if c["acct"] not in acct_used:   # 同剧名已填过同一账号就不重复写
+                rec["消耗账号"] = c["acct"]       # 「账号名 id」，用户 2026-12-30 定
         to_create.append(rec)
     return to_create, skipped
 
 
+def default_earn_day(snap):
+    """快照里最后一个「已完整结束」的日期。
+
+    最新那一天还没跑完（17:00 抓的当天数据只有半天），金额偏低会让「首次达标日」
+    错误地落到今天；而隔天再看又会落到昨天，同一部剧就被写成两行。
+    所以新起量只认最后一个完整日 = 快照倒数第二天（快照只有一天数据时退回那一天）。
+    """
+    days = set()
+    for k in ("fission", "raw"):
+        for r in ((snap.get(k) or {}).get("rows") or []):
+            if r.get("day"):
+                days.add(r["day"])
+    for p in ((snap.get("raw") or {}).get("playlets") or []):
+        if p.get("day"):
+            days.add(p["day"])
+    days = sorted(days)
+    if not days:
+        raise RuntimeError("快照里没有日期数据")
+    return dt.date.fromisoformat(days[-2] if len(days) > 1 else days[-1])
+
+
+def build_dedupe_plan(table_rows):
+    """同一部剧有多行「备注非空」时，只保留日期最新的那行，其余旧行删掉。
+
+    用户口径（2026-12-30）：重新剪辑只要剪辑最新日期的，旧日期的不要填写。
+    一行都没有重复的剧、以及只有一行备注的剧，绝不动。
+    同一天多行时保留 record_id 靠后的（后写入的）。
+    """
+    groups = {}
+    for r in table_rows:
+        k = sm.canon_key(r.get("原剧名"))
+        if not k:
+            continue
+        groups.setdefault(k, []).append(r)
+    plan = []
+    for k, v in groups.items():
+        noted = [x for x in v if (x.get("备注") or "").strip()]
+        if len(noted) < 2:
+            continue
+        noted.sort(key=lambda x: ((x.get("剧目新增时间") or ""), x["record_id"]), reverse=True)
+        keep, dels = noted[0], noted[1:]
+        plan.append({
+            "drama": keep.get("原剧名"),
+            "keep": {"id": keep["record_id"],
+                     "date": (keep.get("剧目新增时间") or "")[:10],
+                     "remark": keep.get("备注")},
+            "dels": [{"id": d["record_id"],
+                      "date": (d.get("剧目新增时间") or "")[:10],
+                      "remark": d.get("备注")} for d in dels],
+        })
+    plan.sort(key=lambda x: x["drama"] or "")
+    return plan
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--date", help="监测日期 YYYY-MM-DD，默认快照最新日")
+    ap.add_argument("--date", help="监测日期 YYYY-MM-DD（快照用哪天），默认快照最新日")
+    ap.add_argument("--earn-day", help="认定起量的那一天，默认快照里最后一个完整日（通常是昨天）")
     ap.add_argument("--apply", action="store_true", help="真写（默认只预览）")
     args = ap.parse_args()
 
     snap_day = args.date or sorted(
         f for f in os.listdir(SNAP_DIR) if f.endswith(".json"))[-1][:-5]
-    target = dt.date.fromisoformat(snap_day)
+    with open(os.path.join(SNAP_DIR, snap_day + ".json"), encoding="utf-8") as f:
+        snap = json.load(f)
+    if args.earn_day:
+        target = dt.date.fromisoformat(args.earn_day)
+    else:
+        target = default_earn_day(snap)
 
-    print("监测日:", target, " 快照:", snap_day)
+    print("监测日:", snap_day, " 起量认定日:", target.isoformat())
     rising = load_rising(target)
     print("\n【监测新起量】%d 部：" % len(rising))
     for c in rising:
@@ -326,6 +426,7 @@ def main():
     print("\n表内记录数:", len(table_rows))
     to_create, skipped = build_plan(rising, table_rows)
     to_fill = scan_missing(table_rows)
+    to_dedupe = build_dedupe_plan(table_rows)
 
     print("\n【待新增】%d 条：" % len(to_create))
     for c in to_create:
@@ -351,8 +452,15 @@ def main():
               (f["_date"], f["原剧名"], f["备注"], "  ".join(bits)))
     if not to_fill:
         print("  （无）")
+    print("\n【待清理】同剧名重复备注的旧日期行 %d 条（只留最新日期的）：" % len(to_dedupe))
+    for p in to_dedupe:
+        print("  %s | 留 %s(%s) | 删 %s" % (
+            p["drama"], p["keep"]["date"], p["keep"]["id"],
+            ", ".join("%s(%s)" % (d["date"], d["id"]) for d in p["dels"])))
+    if not to_dedupe:
+        print("  （无）")
 
-    if not args.apply or (not to_create and not to_fill):
+    if not args.apply or (not to_create and not to_fill and not to_dedupe):
         print("\n（预览模式，未写入；加 --apply 才真写）")
         return
 
@@ -383,6 +491,17 @@ def main():
         print("\n新增写入结果:", json.dumps(res, ensure_ascii=False)[:1500])
         if not res.get("ok"):
             raise SystemExit("新增写入失败")
+
+    # 先清理旧日期重复备注行，再补全（补全只补最新那行，顺序不能反）
+    if to_dedupe:
+        del_ids = [d["id"] for p in to_dedupe for d in p["dels"]]
+        res0 = lark("base", "+record-delete", "--base-token", BASE,
+                    "--table-id", TABLE,
+                    "--json", json.dumps({"record_id_list": del_ids}, ensure_ascii=False),
+                    "--yes")
+        print("\n清理旧行结果:", json.dumps(res0, ensure_ascii=False)[:800])
+        if not res0.get("ok"):
+            raise SystemExit("清理重复备注旧行失败")
 
     if to_fill:
         upd = {"update_records": {}}
@@ -440,6 +559,18 @@ def main():
         else:
             print("  FILL FAIL", f["record_id"], f["原剧名"])
     print("  补全验证 %d/%d" % (ok2, len(to_fill)))
+
+    if to_dedupe:
+        left = {r["record_id"] for r in after}
+        bad = [d["id"] for p in to_dedupe for d in p["dels"] if d["id"] in left]
+        print("  清理验证 %d/%d" % (len([1 for p in to_dedupe for d in p["dels"]]) - len(bad),
+                                len([1 for p in to_dedupe for d in p["dels"]])))
+        if bad:
+            raise SystemExit("有旧日期重复行未删除: %s" % bad)
+        again = build_dedupe_plan(after)
+        print("  复查重复备注组:", len(again))
+        if again:
+            raise SystemExit("仍有重复备注，需人工复核")
 
 
 if __name__ == "__main__":
