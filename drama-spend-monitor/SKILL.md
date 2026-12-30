@@ -16,13 +16,25 @@ agent_created: true
 
 ## 数据源
 
-报表页（页内嵌 `window.REPORT_DATA`，服务端定时生成，约每小时一次）：
+**两份报表都要抓**（2026-12-30 用户定），都是页内嵌 `window.REPORT_DATA`，服务端定时生成（约每小时一次）：
 
 ```
 https://adinte.ejcop.com/prod-api/open/html?url=<OBS 模板 index.html 地址>
 ```
 
-数据含：今日、昨日、前 2~6 日共 **7 个素材消耗 Top 榜**，每条含 `name / video_id / spend / y_spend / upload_time`，另有账户与日级汇总。**不需要登录**，直接 GET。
+| 代号 | 模板 | 含义 | 备注前缀 |
+|---|---|---|---|
+| `fission` | `.../ad-reports/template/2/index.html` | 裂变素材榜，按素材文件名解析剧名 | `重新剪辑，$金额` |
+| `raw` | `.../ad-reports/template/1/index.html` | 端原生短剧级（含 `playlets_d0~d6`：剧名/中文名/账号/消耗） | `重新剪辑，原片，$金额` |
+
+数据含：今日、昨日、前 2~6 日共 **7 个素材消耗 Top 榜**，每条含 `name / video_id / spend / y_spend / upload_time`；`raw` 报表另有 7 个短剧级榜 `playlets_d0~d6`（`playlet_name / playlet_zh_name / advertiser_id / advertiser_name / spend`）。**不需要登录**，直接 GET。
+
+去重规则：
+
+- 同一天同一部剧若短剧级榜有，**以短剧级为准**（官方按剧聚合），素材榜数字作废，避免双倍。
+- 短剧级榜**只认 `raw` 那份**；`fission` 报表里也有 playlets，但跟素材榜是同一批数据的重复维度，收进来会把「首次达标日」带偏。
+- 剧名聚合统一走 `canon_key()`（去空格/标点/大小写），`The CEO's Secret Twins` 与 `The CEOs Secret Twins` 算一部。
+- `原片-…-HCC-…`、`切片-xxx_BS-xx` 这类原始文件名会解析出中英混写，`canonical()` 只取英文主体，不做翻译。
 
 ## 两条命令（都在本 skill 目录下执行）
 
@@ -30,7 +42,7 @@ https://adinte.ejcop.com/prod-api/open/html?url=<OBS 模板 index.html 地址>
 PY="C:/Users/HP/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
 SK="C:/Users/HP/.workbuddy/skills/drama-spend-monitor"
 
-"$PY" "$SK/scripts/spend_monitor.py"                      # 抓今天 + 判起量 + 更新登记表
+"$PY" "$SK/scripts/spend_monitor.py"                      # 抓两份报表 + 判起量 + 更新登记表
 "$PY" "$SK/scripts/feishu_backfill.py"                    # 预览要写飞书什么（不写）
 "$PY" "$SK/scripts/feishu_backfill.py" --apply            # 真写飞书
 ```
@@ -40,6 +52,7 @@ SK="C:/Users/HP/.workbuddy/skills/drama-spend-monitor"
 - `spend_monitor.py --no-fetch` 用本地快照重算，不联网
 - `spend_monitor.py --min-spend 0.1` 起量门槛（默认 0.1 美元）
 - `spend_monitor.py --re-rise-min 1.0` 再起量的绝对额下限
+- `spend_monitor.py --sources fission` 只抓一份（默认 `fission,raw`）
 - `feishu_backfill.py --date YYYY-MM-DD` 指定监测日，默认快照最新日
 
 ## 口径（2026-12-29 用户定，别改）
@@ -74,24 +87,25 @@ SK="C:/Users/HP/.workbuddy/skills/drama-spend-monitor"
 - wiki `ZG5wwqZeyioegrke5WbcznVKnEe` / sheet `hoVhc2`
 - base `AEyqbPw70aJgyEsTpk4cKRjYnqI` / table `tblBgTEzArMeAFQY`
 
-每条新起量剧**新增一行**，填 6 列：
+每条新起量剧**新增一行**，填 7 列：
 
 | 列 | 值 |
 |---|---|
 | 剧目新增时间 | **起量日**（不是运行日），格式 `YYYY-MM-DDT00:00:00+08:00` |
 | 原剧名 | 完整剧名（原样，不改写） |
-| 备注 | `重新剪辑，$8.80`（`重新剪辑，$` + 起量当天消耗两位小数） |
+| 备注 | **两个源的金额都要写**（2026-12-30 用户定）：裂变源 `重新剪辑，裂变素材$8.80，端原生$0.00`；端原生报表源（`raw`）：`重新剪辑，原片，裂变素材$0.02，端原生$3.29`。前一金额取 template/2 裂变素材榜当天剧级消耗，后一金额取 template/1 端原生短剧级当天消耗；某源当天没数据显示 `$0.00`。多账号时追加 `（主投 <账号>，另有 N 个账号也投过）` |
 | 语言 | 单选：英语 / 西语 / 葡语 / 印尼语 / 泰语 / 日语 / 中文。**优先沿用表内同剧名旧记录已有的语言**；查不到才用剧名粗判（重音字符+西语常用词→西语，ã/õ/ç→葡语，否则英语），去掉猜测问号后写入 |
 | 实际发布时间 | **原剧在平台的上线时间**，不是登记日。一律沿用表内同剧名**最新一条已有值**（带时区 ISO，如 `2026-12-23T16:00:00.000+08:00`）；查不到就**留空，不猜**（监测报表里没有这个数据） |
 | 中文剧名 | 中文译名。沿用表内同剧名最新一条已有值；表里填成 `A,A` 这类自我重复的会去重取一份；查不到就**留空**，不自己翻译 |
+| 消耗账号 | **账号名 + 空格 + 账号id**，如 `GL-AASN-网眼端原生-AI-2 7714610069047902229`。同一部剧被多个账号投过时**只填消耗最高的那个**，其余在备注里说明。数据来自 `raw` 报表的 `playlets_*`；素材榜的 `uploader` 是上传人（人名）不是账号，不能填（2026-12-30 用户定） |
 
 其他列（剪辑人员、是否完成剪辑、易投素材库目录、小组、账户id 等）**一律不填**，不替别人做决定。
 
 ### 顺手补全历史备注行
 
-每次运行会扫全表：凡是**备注已填但缺「语言 / 实际发布时间 / 中文剧名」**的行（包括别人填的「重新剪辑」行），只要同剧名其他记录里有值，就一起补上；只填空，**绝不覆盖已有值**。补全清单在预览里单列一段「待补全」。
+每次运行会扫全表：凡是**备注已填但缺「语言 / 实际发布时间 / 中文剧名 / 消耗账号」**的行（包括别人填的「重新剪辑」行），只要同剧名其他记录里有值，就一起补上；只填空，**绝不覆盖已有值**。补全清单在预览里单列一段「待补全」。
 
-**判重**：全表搜完整剧名（归一化：去空格、小写、全角冒号转半角、弯引号转直引号），只要同剧名**任一行备注非空**就跳过——表里还有其他人在填，已有备注即视为已登记。同剧名的旧日期行（备注为空）保留不动，只新增当天行。
+**判重**：全表搜完整剧名（归一化走 `canon_key()`：去空格、标点、大小写），只要同剧名**任一行备注非空**就跳过——表里还有其他人在填，已有备注即视为已登记。同剧名的旧日期行（备注为空）保留不动，只新增当天行。
 
 写入前必跑预览，确认「待新增 / 跳过」清单再 `--apply`。写完自动回读逐条核对。
 
@@ -104,6 +118,9 @@ SK="C:/Users/HP/.workbuddy/skills/drama-spend-monitor"
 5. `lark-cli` 是 npm wrapper，Windows 下用 `node <...>/node_modules/@larksuite/cli/scripts/run.js` 调用（脚本已内置探测）；`--output` 只接受相对 cwd 的路径且必须加 `--overwrite`。
 6. `lark-cli` 必须 `--as user`，`--as bot` 看不到用户资源。
 7. 剧名里有半角冒号（如 `Lethal Collar: The Mafia Boss's Assassin`），登记表保留原文；**本地 Windows 文件名不能带冒号**，做文件名时自行替换。
+8. `raw` 报表的短剧级榜**一天内会换榜**：早上跑看到的剧，中午可能就从 `playlets_d0` 掉了。所以「今天有账号、明天查不到」是正常现象，别当 bug 去修；账号抓不到就留空，不猜。
+9. `raw` 报表的素材榜里混着 `原片-…-HCC-…`、`切片-xxx_BS-xx` 原始文件名，必须靠 `RE_RAWFILE` / `RE_SLICE` 解析，否则会把整个文件名当剧名登记进去。
+10. 删飞书记录用 `base +record-delete --json '{"record_id_list":[...]}' --yes`，参数名不是 `records`，且必须带 `--yes` 才会执行。
 
 ## 汇报格式
 

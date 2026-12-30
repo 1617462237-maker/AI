@@ -94,41 +94,87 @@ def norm(s):
 
 
 def load_rising(target_date):
-    """从最新快照重算「新起量」：首达 >= $0.1 的日子落在 target_date 或前一天。"""
+    """从最新快照重算「新起量」：首达 >= $0.1 的日子落在 target_date 或前一天。
+
+    返回带 source（raw=端原生短剧级 / fission=裂变素材榜）和 acct（消耗最高的账号）的清单。
+    """
     snaps = sorted(f for f in os.listdir(SNAP_DIR) if f.endswith(".json"))
     if not snaps:
         raise RuntimeError("没有快照，先跑 scripts/spend_monitor.py")
     with open(os.path.join(SNAP_DIR, snaps[-1]), encoding="utf-8") as f:
         snap = json.load(f)
-    rows = snap["rows"]
-    agg = sm.agg_by_drama(rows)
-    days = sorted({r["day"] for r in rows})
+    if "rows" in snap and "fission" not in snap:      # 老格式，只有裂变
+        rows, players = snap["rows"], []
+    else:
+        rows, players = [], []
+        for k in ("fission", "raw"):
+            seg = snap.get(k) or {}
+            rows += seg.get("rows") or []
+        # 短剧级只认 raw：fission 的 playlets 与素材榜重复
+        players = (snap.get("raw") or {}).get("playlets") or []
+    agg = sm.agg_by_drama(rows, players)
+    days = sorted({d for info in agg.values() for d in info["days"]})
     t = target_date
     window = {t.isoformat(), (t - dt.timedelta(days=1)).isoformat()}
     out = []
-    for drama, info in agg.items():
+    for info in agg.values():
         dd = info["days"]
         first_hit = next((d for d in days if dd.get(d, 0) >= 0.1), None)
         if first_hit in window:
+            acct_map = info.get("acct", {}).get(first_hit) or \
+                info.get("acct", {}).get(max(dd, key=dd.get)) or {}
+            acct, acct_spend = sm.pick_account(acct_map)
             out.append({
-                "drama": drama,
+                "drama": info["drama"],
                 "first_day": first_hit,
                 "first_spend": round(dd[first_hit], 2),
+                # 分源金额（备注用）：裂变榜 vs 端原生短剧级
+                "fis_spend": round((info.get("fis") or {}).get(first_hit, 0.0), 2),
+                "raw_spend": round((info.get("rpl") or {}).get(first_hit, 0.0), 2),
                 "fmt": info["fmt"],
                 "videos": info["videos"],
+                "source": info.get("source", "fission"),
+                "acct": acct,
+                "acct_spend": acct_spend,
+                "n_acct": len(acct_map),
+                "all_acct": sorted(((sm.acct_label(a, b), s) for (a, b), s in acct_map.items()),
+                                   key=lambda x: -x[1]),
             })
     out.sort(key=lambda x: -x["first_spend"])
     return out
 
 
+def build_remark(c):
+    """备注（2026-12-30 用户定：两个源的金额都要写，分源标注）。
+
+    裂变：`重新剪辑，裂变素材$X，端原生$Y`
+    原片：`重新剪辑，原片，裂变素材$X，端原生$Y`
+    X = 当天 template/2 裂变素材榜剧级消耗，Y = 当天 template/1 端原生短剧级消耗；
+    某源当天没数据显示 $0.00（不是猜，是报表里确实没有）。
+    多账号时补一句「主投 <账号>」，让「消耗账号」只填最高那条也不丢信息。
+    """
+    bits = ["重新剪辑"]
+    if c.get("source") == "raw":
+        bits.append("原片")
+    bits.append("裂变素材$%.2f" % (c.get("fis_spend") or 0.0))
+    bits.append("端原生$%.2f" % (c.get("raw_spend") or 0.0))
+    s = "，".join(bits)
+    if (c.get("n_acct") or 0) > 1 and c.get("all_acct"):
+        others = [n for n, sp in c["all_acct"] if n != c.get("acct")]
+        if others:
+            s += "（主投 %s，另有 %d 个账号也投过）" % (
+                c.get("acct") or "-", len(others))
+    return s
+
+
 def match_drama(a, b):
-    """剧名匹配：归一化相等，或短名(>=12字符)是长名前缀（表里存在简称写法）。"""
-    a, b = norm(a), norm(b)
-    if not a or not b:
+    """剧名匹配：canon_key 相等（去标点/空格），或短名(>=12字符)是长名前缀（表里存在简称写法）。"""
+    ka, kb = sm.canon_key(a), sm.canon_key(b)
+    if not ka or not kb:
         return False
-    if a == b:
+    if ka == kb:
         return True
-    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    short, long = (ka, kb) if len(ka) <= len(kb) else (kb, ka)
     return len(short) >= 12 and long.startswith(short)
 
 
@@ -179,7 +225,9 @@ def pick_cn_name(same_rows):
 
 
 def scan_missing(table_rows):
-    """备注已写(重新剪辑等)但缺「语言」或「实际发布时间」的行，用同剧名其他记录补。"""
+    """备注已写(重新剪辑等)但缺「语言 / 实际发布时间 / 中文剧名 / 消耗账号」的行，
+    用同剧名其他记录补；只填空，绝不覆盖已有值。
+    """
     out = []
     for r in table_rows:
         if not (r.get("备注") or "").strip():
@@ -199,6 +247,10 @@ def scan_missing(table_rows):
             cn = pick_cn_name(others)
             if cn:
                 need["中文剧名"] = cn
+        if not (r.get("消耗账号") or "").strip():
+            ac = pick_account_text(others)
+            if ac:
+                need["消耗账号"] = ac
         if need:
             out.append({"record_id": r["record_id"],
                         "原剧名": r.get("原剧名"),
@@ -208,18 +260,27 @@ def scan_missing(table_rows):
     return out
 
 
+def pick_account_text(same_rows):
+    """消耗账号：沿用表内同剧名最新一条已有值；查不到留空（监测报表里不按剧给账号，
+    短剧级那份才给，补历史行时不硬猜）。"""
+    cand = [r for r in same_rows if (r.get("消耗账号") or "").strip()]
+    if not cand:
+        return None
+    return _sorted_desc(cand)[0]["消耗账号"].strip() or None
+
+
 def build_plan(rising, table_rows):
     """逐条判：新增 / 跳过。返回 (to_create, skipped)"""
     idx = {}
     for r in table_rows:
-        idx.setdefault(norm(r.get("原剧名")), []).append(r)
+        idx.setdefault(sm.canon_key(r.get("原剧名")), []).append(r)
     # 同剧名记录按登记日倒序，取最近一条的值
     for k in idx:
         idx[k].sort(key=lambda r: (r.get("剧目新增时间") or ""), reverse=True)
 
     to_create, skipped = [], []
     for c in rising:
-        key = norm(c["drama"])
+        key = sm.canon_key(c["drama"])
         same = idx.get(key, [])
         if not same:  # 表里可能是简称，模糊兜底
             same = [r for r in table_rows if match_drama(r.get("原剧名"), c["drama"])]
@@ -232,16 +293,20 @@ def build_plan(rising, table_rows):
         if same_day:
             skipped.append((c, "重复：表内已有同日期未备注行 %s" % same_day[0]["record_id"]))
             continue
-        to_create.append({
+        rec = {
             "剧目新增时间": c["first_day"] + "T00:00:00+08:00",
             "原剧名": c["drama"],
-            "备注": "重新剪辑，$%.2f" % c["first_spend"],
+            "备注": build_remark(c),
             "语言": pick_lang(c["drama"], same),
             "实际发布时间": pick_publish_time(same),
             "中文剧名": pick_cn_name(same),
             "_date": c["first_day"],
             "_spend": c["first_spend"],
-        })
+            "_source": c.get("source"),
+        }
+        if c.get("acct"):
+            rec["消耗账号"] = c["acct"]       # 「账号名 id」，用户 2026-12-30 定
+        to_create.append(rec)
     return to_create, skipped
 
 
@@ -269,9 +334,10 @@ def main():
 
     print("\n【待新增】%d 条：" % len(to_create))
     for c in to_create:
-        print("  日期=%s | 语言=%s | 发布=%s | 中文=%s | 原剧名=%s | 备注=%s" %
+        print("  日期=%s | 语言=%s | 发布=%s | 中文=%s | 账号=%s | 原剧名=%s | 备注=%s" %
               (c["_date"], c.get("语言") or "-", c.get("实际发布时间") or "-",
-               c.get("中文剧名") or "-", c["原剧名"], c["备注"]))
+               c.get("中文剧名") or "-", c.get("消耗账号") or "-",
+               c["原剧名"], c["备注"]))
     print("\n【跳过】%d 条：" % len(skipped))
     for c, why in skipped:
         print("  %s  -> %s" % (c["drama"], why))
@@ -284,6 +350,8 @@ def main():
             bits.append("发布=%s" % f["实际发布时间"])
         if f.get("中文剧名"):
             bits.append("中文=%s" % f["中文剧名"])
+        if f.get("消耗账号"):
+            bits.append("账号=%s" % f["消耗账号"])
         print("  %s | %s | 备注=%s | 补 %s" %
               (f["_date"], f["原剧名"], f["备注"], "  ".join(bits)))
     if not to_fill:
@@ -306,6 +374,8 @@ def main():
             rec["实际发布时间"] = c["实际发布时间"]
         if c.get("中文剧名"):
             rec["中文剧名"] = c["中文剧名"]
+        if c.get("消耗账号"):
+            rec["消耗账号"] = c["消耗账号"]
         records.append(rec)
     res = {"ok": True, "skipped": "无新增"}
     if records:
@@ -323,7 +393,7 @@ def main():
         upd = {"update_records": {}}
         for f in to_fill:
             rec = {}
-            for k in ("语言", "实际发布时间", "中文剧名"):
+            for k in ("语言", "实际发布时间", "中文剧名", "消耗账号"):
                 if k in f:
                     rec[k] = f[k]
             if rec:
@@ -343,15 +413,19 @@ def main():
     ok = 0
     for c in to_create:
         hits = [r for r in after
-                if norm(r.get("原剧名")) == norm(c["原剧名"])
+                if sm.canon_key(r.get("原剧名")) == sm.canon_key(c["原剧名"])
                 and (r.get("剧目新增时间") or "")[:10] == c["_date"]
                 and (r.get("备注") or "").strip() == c["备注"]]
-        if hits:
+        acct_ok = (not c.get("消耗账号")) or any(
+            (h.get("消耗账号") or "").strip() == c["消耗账号"] for h in hits)
+        if hits and acct_ok:
             ok += 1
-            print("  OK  %s | %s | %s | %s" %
-                  (c["_date"], c["原剧名"], c["备注"], hits[0]["record_id"]))
+            print("  OK  %s | %s | %s | 账号=%s | %s" %
+                  (c["_date"], c["原剧名"], c["备注"],
+                   (hits[0].get("消耗账号") or "-"), hits[0]["record_id"]))
         else:
-            print("  FAIL %s | %s" % (c["_date"], c["原剧名"]))
+            print("  FAIL %s | %s%s" % (c["_date"], c["原剧名"],
+                                        "" if hits else "（未查到记录）"))
     print("  新增验证 %d/%d" % (ok, len(to_create)))
 
     ok2 = 0
@@ -364,6 +438,8 @@ def main():
             good = (hit.get("实际发布时间") or "")[:19] == f["实际发布时间"][:19]
         if good and "中文剧名" in f:
             good = (hit.get("中文剧名") or "").strip() == f["中文剧名"].strip()
+        if good and "消耗账号" in f:
+            good = (hit.get("消耗账号") or "").strip() == f["消耗账号"].strip()
         if good:
             ok2 += 1
         else:
