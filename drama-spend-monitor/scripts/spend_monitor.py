@@ -30,12 +30,13 @@ REGISTRY = os.path.join(STORE, "drama_registry.json")
 
 OBS = "https://ad-international.obs.cn-east-3.myhuaweicloud.com/ad-reports/template/"
 
-# 两份报表（2026-12-30 用户定：两处都要监测）
-#   fission = 裂变素材榜（template/2），按素材文件名解析剧名 -> 备注「重新剪辑」
-#   raw     = 端原生短剧级报表（template/1），直接给到剧名/中文名/账号 -> 备注加「原片」
+# 两份报表（2026-12-30 用户最终定：template/2 = 原片，template/1 = 剪辑素材）
+# 注意：内部代号 fission/raw 是历史遗留，与中文标签的对应关系以 URL 为准：
+#   fission = template/2 = 原片报表   -> 备注「原片$X」
+#   raw     = template/1 = 剪辑素材报表 -> 备注「（剪辑素材）$Y」
 SOURCES = {
-    "fission": {"tpl": OBS + "2/index.html", "label": "裂变素材榜", "prefix": "s"},
-    "raw": {"tpl": OBS + "1/index.html", "label": "端原生短剧级", "prefix": "r"},
+    "fission": {"tpl": OBS + "2/index.html", "label": "原片", "prefix": "s"},
+    "raw": {"tpl": OBS + "1/index.html", "label": "剪辑素材", "prefix": "r"},
 }
 
 # 报表里 7 个榜单 -> 相对今天的天数偏移（两份报表同名同结构）
@@ -248,12 +249,12 @@ def agg_by_drama(rows, players=None):
         if d is None:
             d = agg[key] = {"drama": nm, "days": {}, "videos": 0, "fmt": fmt,
                             "source": default_source, "raw_days": set(), "acct": {},
-                            "fis": {}, "rpl": {}}   # 按源分记：fis=裂变素材榜, rpl=端原生短剧级
+                            "fis": {}, "rpl": {}}   # 按源分记：fis=template/2原片, rpl=template/1剪辑素材
         elif len(nm) > len(d["drama"]):
             d["drama"] = nm          # 取信息更全的那条写法
         return d
 
-    # 第一步：素材榜（按源分记，fission 报表的 rows 才是「裂变素材」本身的消耗）
+    # 第一步：素材榜（按源分记：fission=template/2原片，raw=template/1剪辑素材）
     for r in rows:
         d = slot(r["drama"], r["fmt"], r.get("source", "fission"))
         d["days"][r["day"]] = round(d["days"].get(r["day"], 0) + r["spend"], 2)
@@ -391,7 +392,7 @@ def main():
     agg = agg_by_drama(rows, players)
     days = sorted({d for info in agg.values() for d in info["days"]})
     print(f"\n窗口 {days[0]} ~ {days[-1]}，素材/短剧行 {len(rows)}+{len(players)} 条 / {len(agg)} 部剧")
-    print("\n剧级消耗（美元，按窗口合计降序；raw=端原生短剧级）：")
+    print("\n剧级消耗（美元，按窗口合计降序；raw=template/1剪辑素材）：")
     print(f"{'剧名':<58}{'源':>5}{'合计':>9}  " + "  ".join(d[5:] for d in days))
     order = sorted(agg.items(), key=lambda kv: -sum(kv[1]["days"].values()))
     for name, info in order:
@@ -474,7 +475,7 @@ def main():
                 e["acct_spend"] = acct_spend
 
     def _fmt_row(r, mark="★", extra=""):
-        src = "原片" if r.get("source") == "raw" else "裂变"
+        src = "剪辑素材" if r.get("source") == "raw" else "原片"
         ac = (" / 账号 %s $%.2f" % (r["acct"], r["acct_spend"])) if r.get("acct") else ""
         more = ("（共 %d 个账号，取最高）" % r["n_acct"]) if (r.get("n_acct") or 0) > 1 else ""
         return (f"  {mark} {r['drama']}  [{src}/{guess_lang(r['drama'])}]  "

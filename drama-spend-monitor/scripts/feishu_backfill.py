@@ -145,20 +145,15 @@ def load_rising(target_date):
 
 
 def build_remark(c):
-    """备注（2026-12-30 用户定 v2：两个源的金额都写，「原片」= 端原生短剧级）。
+    """备注（2026-12-30 用户最终定：template/2 = 原片，template/1 = 剪辑素材）。
 
-    裂变：`重新剪辑，$X，原片$Y`
-    原片：`重新剪辑，原片$X，裂变$Y`（原片行第一个金额就是端原生，不再重复写「原片，」）
-    X/Y 分别取 template/2 裂变素材榜、template/1 端原生短剧级当天的剧级消耗；
+    统一格式：`重新剪辑，原片，$X，（剪辑素材）$Y`
+    X = 当天 template/2（原片报表）剧级消耗，Y = 当天 template/1（剪辑素材报表）剧级消耗；
     某源当天没数据显示 $0.00（不是猜，是报表里确实没有）。
     多账号时补一句「主投 <账号>」，让「消耗账号」只填最高那条也不丢信息。
     """
-    fv = c.get("fis_spend") or 0.0
-    rv = c.get("raw_spend") or 0.0
-    if c.get("source") == "raw" or (fv == 0.0 and rv > 0.0):
-        s = "重新剪辑，原片$%.2f，裂变$%.2f" % (rv, fv)
-    else:
-        s = "重新剪辑，$%.2f，原片$%.2f" % (fv, rv)
+    s = "重新剪辑，原片，$%.2f，（剪辑素材）$%.2f" % (
+        c.get("fis_spend") or 0.0, c.get("raw_spend") or 0.0)
     if (c.get("n_acct") or 0) > 1 and c.get("all_acct"):
         others = [n for n, sp in c["all_acct"] if n != c.get("acct")]
         if others:
