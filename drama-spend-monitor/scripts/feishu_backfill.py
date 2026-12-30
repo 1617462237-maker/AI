@@ -252,8 +252,10 @@ def scan_missing(table_rows):
     """备注已写(重新剪辑等)但缺「语言 / 实际发布时间 / 中文剧名 / 消耗账号」的行，
     用同剧名其他记录补；只填空，绝不覆盖已有值。
 
-    2026-12-30 用户补充：同一部剧在表里有多行时，**只补日期最新的那一行**，
-    旧日期的行不再补值（旧行迟早要删，补了就是重复填写）。
+    2026-12-30 用户纠正后的口径：
+    - 旧行**保留**，该补的列照补（语言/发布时间/中文剧名）——补全不是重复填写；
+    - 但「消耗账号」只给**日期最新的那一行**填，旧行不填账号（账号属于当次起量，旧行不重复挂）；
+    - 备注完全不动。
     """
     out = []
     for r in table_rows:
@@ -261,11 +263,9 @@ def scan_missing(table_rows):
             continue
         others = [x for x in table_rows if x["record_id"] != r["record_id"]
                   and match_drama(x.get("原剧名"), r.get("原剧名"))]
-        # 同剧名（含自身）按日期倒序，只有最新那行才补
         same_all = others + [r]
         newest = max(same_all, key=lambda x: (x.get("剧目新增时间") or "", x["record_id"]))
-        if newest["record_id"] != r["record_id"]:
-            continue
+        is_newest = newest["record_id"] == r["record_id"]
         need = {}
         if not r.get("实际发布时间"):
             v = pick_publish_time(others)
@@ -279,7 +279,7 @@ def scan_missing(table_rows):
             cn = pick_cn_name(others)
             if cn:
                 need["中文剧名"] = cn
-        if not (r.get("消耗账号") or "").strip():
+        if is_newest and not (r.get("消耗账号") or "").strip():
             ac = pick_account_text(others)
             if ac:
                 need["消耗账号"] = ac
@@ -367,11 +367,12 @@ def default_earn_day(snap):
 
 
 def build_dedupe_plan(table_rows):
-    """同一部剧有多行「备注非空」时，只保留日期最新的那行，其余旧行删掉。
+    """同一部剧有多行备注时，只保留日期最新那一行的「备注 + 消耗账号」，
+    其余旧行**只清空这两个单元格，行本身保留**。
 
-    用户口径（2026-12-30）：重新剪辑只要剪辑最新日期的，旧日期的不要填写。
-    一行都没有重复的剧、以及只有一行备注的剧，绝不动。
-    同一天多行时保留 record_id 靠后的（后写入的）。
+    用户口径（2026-12-30 修正，别再做错）：旧剧的行不能删——中文剧名、语言、发布时间、
+    素材库目录、剪辑人员这些都还有用；只是旧行不要再挂着重复的「重新剪辑」备注和账号。
+    一行都没有重复的剧、只有一行备注的剧，绝不动；其他列一律不碰。
     """
     groups = {}
     for r in table_rows:
@@ -385,15 +386,20 @@ def build_dedupe_plan(table_rows):
         if len(noted) < 2:
             continue
         noted.sort(key=lambda x: ((x.get("剧目新增时间") or ""), x["record_id"]), reverse=True)
-        keep, dels = noted[0], noted[1:]
+        keep, olds = noted[0], noted[1:]
         plan.append({
             "drama": keep.get("原剧名"),
             "keep": {"id": keep["record_id"],
                      "date": (keep.get("剧目新增时间") or "")[:10],
                      "remark": keep.get("备注")},
-            "dels": [{"id": d["record_id"],
-                      "date": (d.get("剧目新增时间") or "")[:10],
-                      "remark": d.get("备注")} for d in dels],
+            "olds": [{"id": o["record_id"],
+                      "date": (o.get("剧目新增时间") or "")[:10],
+                      "remark": o.get("备注"),
+                      "acct": o.get("消耗账号"),
+                      # 只清有值的，避免无关写入
+                      "clear": [f for f, val in (("备注", o.get("备注")),
+                                                 ("消耗账号", o.get("消耗账号")))
+                                if (val or "").strip()]} for o in olds],
         })
     plan.sort(key=lambda x: x["drama"] or "")
     return plan
@@ -452,11 +458,12 @@ def main():
               (f["_date"], f["原剧名"], f["备注"], "  ".join(bits)))
     if not to_fill:
         print("  （无）")
-    print("\n【待清理】同剧名重复备注的旧日期行 %d 条（只留最新日期的）：" % len(to_dedupe))
+    print("\n【待清空】同剧名重复备注的旧行 %d 部（行保留，只清备注+消耗账号）：" % len(to_dedupe))
     for p in to_dedupe:
-        print("  %s | 留 %s(%s) | 删 %s" % (
+        print("  %s | 留 %s(%s) | 清空 %s" % (
             p["drama"], p["keep"]["date"], p["keep"]["id"],
-            ", ".join("%s(%s)" % (d["date"], d["id"]) for d in p["dels"])))
+            ", ".join("%s(%s)：%s" % (d["date"], d["id"], "、".join(d["clear"]))
+                      for d in p["olds"])))
     if not to_dedupe:
         print("  （无）")
 
@@ -492,16 +499,22 @@ def main():
         if not res.get("ok"):
             raise SystemExit("新增写入失败")
 
-    # 先清理旧日期重复备注行，再补全（补全只补最新那行，顺序不能反）
+    # 先把旧行的重复备注/账号清空（行保留），再补全——补全只补最新那行，顺序不能反
     if to_dedupe:
-        del_ids = [d["id"] for p in to_dedupe for d in p["dels"]]
-        res0 = lark("base", "+record-delete", "--base-token", BASE,
-                    "--table-id", TABLE,
-                    "--json", json.dumps({"record_id_list": del_ids}, ensure_ascii=False),
-                    "--yes")
-        print("\n清理旧行结果:", json.dumps(res0, ensure_ascii=False)[:800])
-        if not res0.get("ok"):
-            raise SystemExit("清理重复备注旧行失败")
+        upd0 = {"update_records": {}}
+        for p in to_dedupe:
+            for o in p["olds"]:
+                if not o["clear"]:
+                    continue
+                upd0["update_records"][o["id"]] = {f: None for f in o["clear"]}
+        if upd0["update_records"]:
+            with open(os.path.join(TMP_DIR, "clear_payload.json"), "w", encoding="utf-8") as f:
+                json.dump(upd0, f, ensure_ascii=False, indent=1)
+            res0 = lark("base", "+record-batch-update", "--base-token", BASE,
+                        "--table-id", TABLE, "--json", "@./tmp/clear_payload.json")
+            print("\n旧行清空结果:", json.dumps(res0, ensure_ascii=False)[:800])
+            if not res0.get("ok"):
+                raise SystemExit("清空旧行重复备注/账号失败")
 
     if to_fill:
         upd = {"update_records": {}}
@@ -561,12 +574,19 @@ def main():
     print("  补全验证 %d/%d" % (ok2, len(to_fill)))
 
     if to_dedupe:
-        left = {r["record_id"] for r in after}
-        bad = [d["id"] for p in to_dedupe for d in p["dels"] if d["id"] in left]
-        print("  清理验证 %d/%d" % (len([1 for p in to_dedupe for d in p["dels"]]) - len(bad),
-                                len([1 for p in to_dedupe for d in p["dels"]])))
-        if bad:
-            raise SystemExit("有旧日期重复行未删除: %s" % bad)
+        idx = {r["record_id"]: r for r in after}
+        need = [(o["id"], f) for p in to_dedupe for o in p["olds"] for f in o["clear"]]
+        bad = [(i, f) for i, f in need
+               if i in idx and (idx[i].get(f) or "").strip()]
+        keep_ok = all(p["keep"]["id"] in idx for p in to_dedupe)
+        print("  清空验证 %d/%d | 保留行仍在: %s" %
+              (len(need) - len(bad), len(need), "是" if keep_ok else "否"))
+        rows_kept = all(i in idx for p in to_dedupe for o in p["olds"] for i in [o["id"]])
+        print("  旧行保留 %d/%d" % (
+            sum(1 for p in to_dedupe for o in p["olds"] if o["id"] in idx),
+            sum(1 for p in to_dedupe for o in p["olds"])))
+        if bad or not keep_ok or not rows_kept:
+            raise SystemExit("清空失败: %s" % (bad,))
         again = build_dedupe_plan(after)
         print("  复查重复备注组:", len(again))
         if again:
