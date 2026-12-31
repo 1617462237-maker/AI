@@ -1,0 +1,8 @@
+{
+  "_说明": "20 部剧批量清单模板：一剧一条；slug 唯一；out=输出目录中文剧名；lang 决定结尾语种（英语/印尼语/泰语/西班牙语，默认英语）；src 必须指向该剧自己的 压缩后 目录",
+  "shows": [
+    {"slug": "reborn", "cn": "重生复仇记", "en": "Reborn to Revenge", "src": "//192.168.10.6/e/漫剧管理/兑吧/10.21/Reborn to Revenge-英文/压缩后", "lang": "英语", "out": "重生复仇记"},
+    {"slug": "father", "cn": "父亲之怒", "en": "Father's anger", "src": "//192.168.10.6/e/漫剧管理/甲辰/10.24/Father 's anger-英文/压缩后", "lang": "英语", "out": "父亲之怒"},
+    {"slug": "mechanic", "cn": "他们把全城最好的修车工开了", "en": "They Fired the Best Mechanic in Town", "src": "//192.168.10.6/e/漫剧管理/顺丰/11.3/他们把全城最好的修车工开了-英文/压缩后", "lang": "英语", "out": "他们把全城最好的修车工开了"}
+  ]
+}
